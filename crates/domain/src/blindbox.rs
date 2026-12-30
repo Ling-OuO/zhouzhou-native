@@ -5,8 +5,48 @@ use serde::{Deserialize, Serialize};
 use crate::state::{Song, SongLibrary};
 
 impl Song {
+    pub fn duration_ms(&self) -> Option<u64> {
+        if let Some(millis) = self
+            .extra
+            .get("durationMs")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|millis| *millis > 0)
+        {
+            return Some(millis);
+        }
+        self.extra
+            .get("durationSec")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|seconds| *seconds > 0)
+            .and_then(|seconds| seconds.checked_mul(1000))
+    }
+
     pub fn duration_sec(&self) -> Option<u64> {
-        self.extra.get("durationSec")?.as_u64()
+        self.duration_ms().map(|millis| (millis + 500) / 1000)
+    }
+
+    pub fn duration_source(&self) -> &str {
+        self.extra
+            .get("durationSource")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
+            .unwrap_or_else(|| {
+                if self.duration_ms().is_some() {
+                    "library"
+                } else {
+                    "unknown"
+                }
+            })
+    }
+
+    pub fn ncm_id(&self) -> Option<&str> {
+        self.extra
+            .get("ncmId")
+            .or_else(|| self.extra.get("metadataTrackId"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
     }
 
     pub fn aliases(&self) -> impl Iterator<Item = &str> {
@@ -264,5 +304,32 @@ mod tests {
         assert_eq!(songs[0].tags, ["周杰伦", "流行", "经典"]);
         assert_eq!(songs[1].id, "s_8");
         assert!(songs[1].tags.is_empty());
+    }
+
+    #[test]
+    fn duration_uses_real_millisecond_metadata_before_legacy_seconds() {
+        let song: Song = serde_json::from_value(json!({
+            "id": "1",
+            "title": "晴天",
+            "durationSec": 240,
+            "durationMs": 270738,
+            "durationSource": "netease"
+        }))
+        .unwrap();
+        assert_eq!(song.duration_ms(), Some(270_738));
+        assert_eq!(song.duration_sec(), Some(271));
+        assert_eq!(song.duration_source(), "netease");
+        let legacy: Song = serde_json::from_value(json!({
+            "id": "2",
+            "title": "旧数据",
+            "durationSec": 200
+        }))
+        .unwrap();
+        assert_eq!(legacy.duration_ms(), Some(200_000));
+        assert_eq!(legacy.duration_source(), "library");
+        let unknown: Song = serde_json::from_value(json!({"id": "3", "title": "未知"})).unwrap();
+        assert_eq!(unknown.duration_ms(), None);
+        assert_eq!(unknown.duration_sec(), None);
+        assert_eq!(unknown.duration_source(), "unknown");
     }
 }

@@ -12,6 +12,9 @@ use zhouzhou_domain::{
     SongLibrary, State, Statistics, StatsWindow, StoredEvent,
 };
 
+mod metadata;
+pub use metadata::MetadataResolution;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
@@ -1910,6 +1913,9 @@ impl CoreRuntime {
             .get("cue")
             .filter(|cue| js::truthy(Some(cue)))
             .map(|cue| js::slice_utf16(&js::string(Some(cue)), 200));
+        let duration_ms = song.duration_ms();
+        let duration_source = song.duration_source().to_string();
+        let ncm_id = song.ncm_id().map(str::to_string);
         if let Some(object) = target.as_object_mut() {
             if !(artist.is_empty() && lyricist.is_empty() && composer.is_empty()) {
                 object.insert(
@@ -1923,6 +1929,17 @@ impl CoreRuntime {
                 object.insert("cue".to_string(), Value::String(cue));
             } else {
                 object.remove("cue");
+            }
+            if let Some(duration_ms) = duration_ms {
+                object.insert("durationMs".to_string(), json!(duration_ms));
+            } else {
+                object.remove("durationMs");
+            }
+            object.insert("durationSource".to_string(), Value::String(duration_source));
+            if let Some(ncm_id) = ncm_id {
+                object.insert("ncmId".to_string(), Value::String(ncm_id));
+            } else {
+                object.remove("ncmId");
             }
         }
     }
@@ -2659,30 +2676,7 @@ impl CoreRuntime {
     }
 
     fn apply_song_metadata(extra: &mut Map<String, Value>, body: &Value) {
-        match body.get("durationSec") {
-            Some(Value::Null) => {
-                extra.remove("durationSec");
-            }
-            Some(seconds) if seconds.is_u64() => {
-                extra.insert("durationSec".into(), seconds.clone());
-            }
-            _ => {}
-        }
-        if let Some(aliases) = body.get("aliases").and_then(Value::as_array) {
-            if aliases.iter().all(Value::is_string) {
-                let names = aliases
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .map(Value::from)
-                    .collect();
-                extra.insert("aliases".into(), Value::Array(names));
-            }
-        }
-        if let Some(allowed) = body.get("allowBlindbox").and_then(Value::as_bool) {
-            extra.insert("allowBlindbox".into(), Value::Bool(allowed));
-        }
+        metadata::apply_song_metadata_fields(extra, body);
     }
 
     pub fn library_op(&mut self, body: &Value, now: i64) -> Result<LibraryResponse, String> {

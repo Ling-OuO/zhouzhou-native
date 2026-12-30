@@ -1,0 +1,295 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use zhouzhou_lyrics_provider::{
+    AmllSource, DurationStatus, LyricsProvider, LyricsStatus, NetEaseEndpoints, ProviderConfig,
+    ResolvedLyricsProvider, SongQuery,
+};
+
+struct MockResponse {
+    status: u16,
+    content_type: &'static str,
+    body: String,
+}
+
+impl MockResponse {
+    fn json(body: &str) -> Self {
+        Self {
+            status: 200,
+            content_type: "application/json",
+            body: body.to_string(),
+        }
+    }
+
+    fn xml(body: &str) -> Self {
+        Self {
+            status: 200,
+            content_type: "application/ttml+xml",
+            body: body.to_string(),
+        }
+    }
+
+    fn status(status: u16) -> Self {
+        Self {
+            status,
+            content_type: "text/plain",
+            body: String::new(),
+        }
+    }
+}
+
+async fn spawn_mock(
+    handler: impl Fn(&str) -> MockResponse + Send + Sync + 'static,
+) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let handler = Arc::new(handler);
+    let count_for_server = Arc::clone(&count);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let handler = Arc::clone(&handler);
+            let count = Arc::clone(&count_for_server);
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 8192];
+                let Ok(read) = stream.read(&mut buffer).await else {
+                    return;
+                };
+                if read == 0 {
+                    return;
+                }
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                count.fetch_add(1, Ordering::SeqCst);
+                let response = handler(path);
+                let header = format!(
+                    "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.status,
+                    response.content_type,
+                    response.body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(response.body.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{address}"), count)
+}
+
+fn test_config(base: &str) -> ProviderConfig {
+    ProviderConfig {
+        request_timeout: Duration::from_millis(500),
+        lookup_budget: Duration::from_secs(2),
+        cache_ttl: Duration::from_secs(3600),
+        miss_cache_ttl: Duration::from_secs(60),
+        cache_capacity: 16,
+        netease_min_interval: Duration::ZERO,
+        amll_min_interval: Duration::ZERO,
+        max_response_bytes: 256 * 1024,
+        netease: NetEaseEndpoints {
+            search: format!("{base}/search"),
+            detail: format!("{base}/detail"),
+            lyric: format!("{base}/lyric"),
+        },
+        amll_search: None,
+        amll_raw_template: format!("{base}/raw/{{file}}"),
+        amll_sources: vec![AmllSource::new("mock", format!("{base}/amll/{{id}}.ttml"))],
+        ..ProviderConfig::default()
+    }
+}
+
+const TTML: &str = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:amll="http://www.example.com/ns/amll">
+<head><metadata>
+<amll:meta key="musicName" value="晴天"/><amll:meta key="artists" value="周杰伦"/>
+<amll:meta key="ncmMusicId" value="186016"/>
+</metadata></head>
+<body dur="04:25.541"><div>
+<p begin="00:29.231" end="00:32.723"><span begin="00:29.231" end="00:29.692">故</span><span begin="00:29.692" end="00:30.057">事</span></p>
+<p begin="00:32.723" end="00:36.238"><span begin="00:32.723" end="00:36.238">从出生那年就飘着</span></p>
+</div></body></tt>"#;
+
+#[tokio::test]
+async fn resolves_metadata_duration_and_amll_ttml_with_cache() {
+    let (base, count) = spawn_mock(|path| {
+        if path.starts_with("/search") {
+            MockResponse::json(
+                r#"{"result":{"songs":[
+                    {"id":1,"name":"晴天","duration":270738,"artists":[{"name":"RyaVocal"}],"album":{"name":"翻唱"}},
+                    {"id":186016,"name":"晴天","duration":270738,"artists":[{"name":"周杰伦"}],"album":{"name":"叶惠美"}}
+                ]}}"#,
+            )
+        } else if path.starts_with("/amll/186016.ttml") {
+            MockResponse::xml(TTML)
+        } else {
+            MockResponse::status(404)
+        }
+    })
+    .await;
+    let provider = ResolvedLyricsProvider::new(test_config(&base)).unwrap();
+    let query = SongQuery::new("晴天", Some("周杰伦".to_string()));
+    let lookup = provider.lookup(&query).await;
+    assert_eq!(lookup.metadata.as_ref().unwrap().track_id, "186016");
+    assert_eq!(lookup.metadata.as_ref().unwrap().duration_ms, Some(270_738));
+    assert_eq!(lookup.duration.duration_ms, Some(270_738));
+    assert_eq!(lookup.duration.source, "netease");
+    assert_eq!(lookup.duration.status, DurationStatus::Known);
+    assert!(!lookup.duration.fallback);
+    assert_eq!(lookup.lyrics_status, LyricsStatus::Found);
+    let lyrics = lookup.lyrics.as_ref().unwrap();
+    assert_eq!(lyrics.provider, "amll-ttml-db");
+    assert_eq!(lyrics.format, "ttml");
+    assert!(lyrics.word_synced);
+    assert_eq!(lyrics.lines.len(), 2);
+    assert!(!lookup.cached);
+
+    let requests_before = count.load(Ordering::SeqCst);
+    let cached = provider.lookup(&query).await;
+    assert!(cached.cached);
+    assert_eq!(cached.lyrics.as_ref().unwrap().lines.len(), 2);
+    assert_eq!(count.load(Ordering::SeqCst), requests_before);
+}
+
+#[tokio::test]
+async fn falls_back_to_netease_lrc_when_amll_is_missing() {
+    let (base, _) = spawn_mock(|path| {
+        if path.starts_with("/amll/") {
+            MockResponse::status(404)
+        } else if path.starts_with("/lyric") {
+            MockResponse::json(
+                r#"{"lrc":{"lyric":"[00:01.00]故事的小黄花\n[00:05.00]从出生那年就飘着"},"tlyric":{"lyric":"[00:01.00]The little yellow flower"}}"#,
+            )
+        } else {
+            MockResponse::status(404)
+        }
+    })
+    .await;
+    let provider = ResolvedLyricsProvider::new(test_config(&base)).unwrap();
+    let mut query = SongQuery::new("晴天", Some("周杰伦".to_string()));
+    query.ncm_id = Some("186016".to_string());
+    query.duration_ms = Some(269_000);
+    query.duration_source = Some("library".to_string());
+    let lookup = provider.lookup(&query).await;
+    assert_eq!(lookup.duration.duration_ms, Some(269_000));
+    assert_eq!(lookup.duration.source, "library");
+    assert_eq!(lookup.lyrics_status, LyricsStatus::Found);
+    let lyrics = lookup.lyrics.as_ref().unwrap();
+    assert_eq!(lyrics.provider, "netease");
+    assert_eq!(lyrics.format, "lrc");
+    assert!(!lyrics.word_synced);
+    assert_eq!(lyrics.lines.len(), 2);
+    assert_eq!(
+        lyrics.lines[0].translation.as_deref(),
+        Some("The little yellow flower")
+    );
+}
+
+#[tokio::test]
+async fn amll_hub_search_works_without_netease_and_keeps_unknown_duration_explicit() {
+    let (base, count) = spawn_mock(|path| {
+        if path.starts_with("/search") || path.starts_with("/detail") || path.starts_with("/lyric")
+        {
+            MockResponse::status(404)
+        } else if path.starts_with("/hub-search") {
+            MockResponse::json(
+                r#"{"code":200,"data":{"hits":[{
+                    "id":"song_1","musicNames":["晴天"],"artists":["周杰伦"],"albums":["叶惠美"],
+                    "platformIds":{"ncm":["186016"]},"rawLyricFile":"sample.ttml"
+                }]}}"#,
+            )
+        } else if path.starts_with("/raw/sample.ttml") {
+            MockResponse::xml(TTML)
+        } else {
+            MockResponse::status(404)
+        }
+    })
+    .await;
+    let mut config = test_config(&base);
+    config.amll_search = Some(format!("{base}/hub-search"));
+    config.amll_sources.clear();
+    let provider = ResolvedLyricsProvider::new(config).unwrap();
+    let query = SongQuery::new("晴天", Some("周杰伦".to_string()));
+    let lookup = provider.lookup(&query).await;
+    assert_eq!(lookup.metadata.as_ref().unwrap().provider, "amll-ttml-db");
+    assert_eq!(lookup.duration.status, DurationStatus::Unknown);
+    assert_eq!(lookup.duration.duration_ms, None);
+    assert!(!lookup.duration.fallback);
+    assert!(lookup
+        .duration
+        .note
+        .as_deref()
+        .is_some_and(|note| note.contains("4:00")));
+    assert_eq!(lookup.lyrics_status, LyricsStatus::Found);
+    let requests_before = count.load(Ordering::SeqCst);
+
+    let mut with_duration = query.clone();
+    with_duration.duration_ms = Some(270_738);
+    with_duration.duration_source = Some("library".to_string());
+    let cached = provider.lookup(&with_duration).await;
+    assert!(cached.cached);
+    assert_eq!(cached.duration.duration_ms, Some(270_738));
+    assert_eq!(cached.duration.source, "library");
+    assert_eq!(count.load(Ordering::SeqCst), requests_before);
+}
+
+#[tokio::test]
+async fn timeouts_are_bounded_and_reported() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _stream = stream;
+                tokio::time::sleep(Duration::from_millis(900)).await;
+            });
+        }
+    });
+    let base = format!("http://{address}");
+    let mut config = test_config(&base);
+    config.request_timeout = Duration::from_millis(60);
+    config.lookup_budget = Duration::from_millis(180);
+    config.amll_sources = vec![AmllSource::new("slow", format!("{base}/amll/{{id}}.ttml"))];
+    let provider = ResolvedLyricsProvider::new(config).unwrap();
+    let mut query = SongQuery::new("晴天", Some("周杰伦".to_string()));
+    query.ncm_id = Some("186016".to_string());
+    let started = Instant::now();
+    let lookup = provider.lookup(&query).await;
+    assert!(started.elapsed() < Duration::from_millis(600));
+    assert!(lookup.lyrics.is_none());
+    assert_eq!(lookup.lyrics_status, LyricsStatus::Timeout);
+    assert!(lookup
+        .attempts
+        .iter()
+        .any(|attempt| attempt.status == "timeout"));
+}
+
+#[tokio::test]
+async fn rejects_wrong_artist_candidates_instead_of_fabricating_a_match() {
+    let (base, _) = spawn_mock(|path| {
+        if path.starts_with("/search") {
+            MockResponse::json(
+                r#"{"result":{"songs":[{"id":9,"name":"晴天","duration":180000,"artists":[{"name":"RyaVocal"}]}]}}"#,
+            )
+        } else {
+            MockResponse::status(404)
+        }
+    })
+    .await;
+    let provider = ResolvedLyricsProvider::new(test_config(&base)).unwrap();
+    let query = SongQuery::new("晴天", Some("周杰伦".to_string()));
+    let lookup = provider.lookup(&query).await;
+    assert!(lookup.metadata.is_none());
+    assert!(lookup.lyrics.is_none());
+    assert_eq!(lookup.lyrics_status, LyricsStatus::NotFound);
+    assert_eq!(lookup.duration.status, DurationStatus::Unknown);
+}

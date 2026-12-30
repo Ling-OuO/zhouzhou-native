@@ -6838,6 +6838,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zhouzhou-lyrics-provider"
+version = "0.1.1"
+dependencies = [
+ "async-trait",
+ "reqwest",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "zhouzhou-native"
 version = "0.1.1"
 dependencies = [
@@ -6881,6 +6893,7 @@ name = "zhouzhou-overlay-server"
 version = "0.1.1"
 dependencies = [
  "async-stream",
+ "async-trait",
  "axum 0.8.9",
  "base64 0.22.1",
  "futures-util",
@@ -6898,6 +6911,7 @@ dependencies = [
  "winreg",
  "zhouzhou-application",
  "zhouzhou-domain",
+ "zhouzhou-lyrics-provider",
 ]
 
 [[package]]

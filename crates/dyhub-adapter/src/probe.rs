@@ -189,6 +189,7 @@ impl<T: DyHubTransport> DyHubClient<T> {
         let mut state = self.lock_state();
         state.last_reconnect = None;
         state.last_webhook_check = None;
+        state.last_probe_at = None;
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, ProbeState> {

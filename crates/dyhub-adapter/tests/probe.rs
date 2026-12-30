@@ -216,7 +216,6 @@ async fn reset_background_throttles_allows_forced_retry() {
     client.probe().await;
     client.drain_background().await;
     client.reset_background_throttles();
-    tokio::time::sleep(Duration::from_millis(5)).await;
     client.probe().await;
     client.drain_background().await;
     assert_eq!(

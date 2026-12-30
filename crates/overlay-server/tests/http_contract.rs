@@ -73,6 +73,38 @@ impl HostActions for MockHost {
     }
 }
 
+struct ScenarioHost {
+    sdk: Value,
+    dyhub: Value,
+    obs: Value,
+}
+
+impl HostActions for ScenarioHost {
+    fn window_topmost(&self, _on: bool) -> Result<Value, String> {
+        Err("not-used".to_string())
+    }
+
+    fn obs_sync_bounds(&self, _bounds: &Value) -> Result<Value, String> {
+        Err("not-used".to_string())
+    }
+
+    fn reconnect_dyhub(&self) -> Value {
+        self.dyhub.clone()
+    }
+
+    fn dyhub_status(&self) -> Value {
+        self.dyhub.clone()
+    }
+
+    fn obs_status(&self) -> Value {
+        self.obs.clone()
+    }
+
+    fn danmaku_status(&self) -> Value {
+        self.sdk.clone()
+    }
+}
+
 fn request(method: Method, uri: &str, body: impl Into<Body>) -> Request<Body> {
     Request::builder()
         .method(method)
@@ -86,6 +118,15 @@ async fn response_json(response: axum::response::Response) -> (StatusCode, Value
     let status = response.status();
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+fn find_check<'a>(body: &'a Value, id: &str) -> &'a Value {
+    body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == id)
+        .unwrap_or_else(|| panic!("missing diagnostic check {id}: {body}"))
 }
 
 #[tokio::test]
@@ -415,6 +456,269 @@ async fn health_includes_legacy_danmaku_timestamp_keys_and_json_headers() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["lastDanmakuAt"]["userscript"], Value::Null);
     assert_eq!(body["lastDanmakuAt"]["dyhub"], Value::Null);
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        body["platform"],
+        format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    );
+    assert_eq!(body["diagnosticsEndpoint"], "/diagnostics");
+}
+
+#[tokio::test]
+async fn diagnostics_report_capabilities_redact_credentials_and_separate_playback() {
+    let data = tempfile::tempdir().unwrap();
+    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let mut runtime = CoreRuntime::fresh(
+        json!({
+            "anchor": {"roomId": "728800"},
+            "dyhubSecret": "super-secret-token-123",
+            "dyhubUrl": "http://dyuser:dypass@127.0.0.1:8757?token=abc",
+            "autoStartOnLive": true,
+            "overlayFit": true
+        }),
+        SongLibrary::default(),
+        1_000,
+    );
+    runtime
+        .perform_action("addSong", json!({"value": "晴天"}), 1_000)
+        .unwrap();
+    let host = Arc::new(ScenarioHost {
+        sdk: json!({
+            "state": "live",
+            "connected": true,
+            "collector": "douyin-sdk",
+            "label": "SDK 已连接 · 收到弹幕",
+            "detail": "connected with super-secret-token-123 at http://u:p@host?token=abc",
+            "roomId": "728800",
+            "resolvedRoomId": "7725019966017915675",
+            "received": 3,
+            "lastAt": 100,
+            "lastMessage": "小舟：隐私弹幕内容",
+            "recentMessages": [{"text": "隐私弹幕内容"}],
+            "recentEvents": [{"text": "隐私弹幕内容"}]
+        }),
+        dyhub: json!({
+            "configured": true,
+            "reachable": true,
+            "status": "live",
+            "step": "listening",
+            "msgs": 5,
+            "startedAt": 1_000,
+            "webhook": "ok",
+            "webhookReRegistered": 201,
+            "baseUrl": "http://dyuser:dypass@127.0.0.1:8757/private-path?token=abc#frag",
+            "roomId": "728800",
+            "lastReconnectResult": 202
+        }),
+        obs: json!({
+            "configured": true,
+            "reachable": true,
+            "processRunning": true,
+            "scene": "Main",
+            "overlay": true,
+            "overlaySize": [1080, 1920],
+            "vcam": true
+        }),
+    });
+    let context = ServerContext::new(
+        Arc::new(Mutex::new(runtime)),
+        assets,
+        data.path().to_path_buf(),
+    )
+    .with_host(host);
+    let router = build_router(context);
+
+    let response = router
+        .oneshot(request(Method::GET, "/diagnostics", Body::empty()))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/json; charset=utf-8"
+    );
+    let (status, body) = response_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schemaVersion"], 1);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["status"], "warn");
+    assert_eq!(body["service"]["name"], "zhouzhou-radio");
+    assert_eq!(body["service"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(body["service"]["platform"]["os"], std::env::consts::OS);
+    assert_eq!(body["service"]["platform"]["arch"], std::env::consts::ARCH);
+    assert_eq!(body["configuration"]["roomConfigured"], true);
+    assert_eq!(body["configuration"]["dyhubSecretConfigured"], true);
+
+    assert_eq!(body["danmakuSdk"]["status"], "connected");
+    assert_eq!(body["danmakuSdk"]["connected"], true);
+    assert_eq!(body["danmakuSdk"]["received"], 3);
+    assert_eq!(body["danmakuSdk"]["resolved"], true);
+    assert!(body["danmakuSdk"].get("roomId").is_none());
+    assert!(body["danmakuSdk"].get("lastMessage").is_none());
+    assert_eq!(body["dyhub"]["reachable"], true);
+    assert_eq!(body["dyhub"]["status"], "live");
+    assert_eq!(body["dyhub"]["endpointOrigin"], "http://127.0.0.1:8757");
+    assert!(body["dyhub"].get("roomId").is_none());
+    assert_eq!(body["obs"]["reachable"], true);
+    assert_eq!(body["obs"]["overlay"], true);
+    assert_eq!(body["obs"]["overlaySize"], json!([1080, 1920]));
+
+    let sdk_connector = &body["connectors"]["douyinSdk"];
+    assert_eq!(sdk_connector["supported"], true);
+    assert_eq!(sdk_connector["compatibility"]["status"], "compatible");
+    assert!(sdk_connector["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("chat-events")));
+    let obs_connector = &body["connectors"]["obs"];
+    assert_eq!(obs_connector["compatibility"]["status"], "compatible");
+    assert!(obs_connector["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("overlay-fit")));
+    assert_eq!(body["ingress"]["endpoint"], "/ingest/danmaku");
+    assert_eq!(body["ingress"]["dyhubSignature"], "hmac-sha256-required");
+
+    assert_eq!(body["queue"]["queued"], 1);
+    assert_eq!(body["playback"]["confirmed"], false);
+    assert_eq!(body["playback"]["connected"], true);
+    assert_eq!(body["playback"]["queued"], 1);
+    assert!(body["playback"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("真实播放已确认"));
+    assert_eq!(find_check(&body, "playback.confirmation")["status"], "warn");
+    assert_eq!(find_check(&body, "connector.danmaku-sdk")["status"], "ok");
+    assert_eq!(find_check(&body, "connector.dyhub")["status"], "ok");
+    assert_eq!(find_check(&body, "connector.obs")["status"], "ok");
+
+    let serialized = body.to_string();
+    for forbidden in [
+        "super-secret-token-123",
+        "dyuser",
+        "dypass",
+        "token=abc",
+        "private-path",
+        "隐私弹幕内容",
+        "728800",
+        "7725019966017915675",
+        "\"dyhubSecret\":",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "diagnostics leaked {forbidden}: {serialized}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_handle_unconfigured_and_offline_connectors_without_500() {
+    let app = test_app(json!({}));
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(Method::GET, "/diagnostics", Body::empty()))
+        .await
+        .unwrap();
+    let (status, body) = response_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["status"], "warn");
+    assert_eq!(body["danmakuSdk"]["status"], "unavailable");
+    assert_eq!(body["dyhub"]["configured"], false);
+    assert_eq!(body["dyhub"]["status"], "not-configured");
+    assert_eq!(body["obs"]["configured"], false);
+    assert_eq!(body["obs"]["reachable"], false);
+    assert_eq!(body["obs"]["error"], "obs-websocket-not-configured");
+    assert_eq!(body["playback"]["confirmed"], false);
+    assert_eq!(find_check(&body, "service.http")["status"], "ok");
+    for (id, expected) in [
+        ("connector.danmaku-sdk", "warn"),
+        ("connector.dyhub", "warn"),
+        ("connector.obs", "warn"),
+        ("playback.confirmation", "warn"),
+    ] {
+        let check = find_check(&body, id);
+        assert_eq!(check["status"], expected);
+        assert!(
+            check["fix"]
+                .as_str()
+                .is_some_and(|fix| !fix.trim().is_empty()),
+            "{id} must include an actionable fix: {check}"
+        );
+    }
+    for check in body["checks"].as_array().unwrap() {
+        let check_status = check["status"].as_str().unwrap();
+        assert!(matches!(check_status, "ok" | "warn" | "error"));
+        if check_status != "ok" {
+            assert!(check["fix"].as_str().is_some_and(|fix| !fix.is_empty()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_classify_obs_incompatibility_and_offline_dyhub() {
+    let data = tempfile::tempdir().unwrap();
+    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let runtime = CoreRuntime::fresh(
+        json!({
+            "anchor": {"roomId": "12345"},
+            "dyhubSecret": "secret-abc"
+        }),
+        SongLibrary::default(),
+        1_000,
+    );
+    let host = Arc::new(ScenarioHost {
+        sdk: json!({
+            "state": "connecting",
+            "connected": false,
+            "detail": "secret-abc should never be returned",
+            "received": 0
+        }),
+        dyhub: json!({
+            "configured": true,
+            "reachable": false,
+            "status": "unknown",
+            "error": "connection refused with secret-abc"
+        }),
+        obs: json!({
+            "configured": true,
+            "reachable": false,
+            "processRunning": true,
+            "error": "OBS WebSocket protocol error: OBS WebSocket protocol is too old",
+            "password": "secret-abc"
+        }),
+    });
+    let router = build_router(
+        ServerContext::new(
+            Arc::new(Mutex::new(runtime)),
+            assets,
+            data.path().to_path_buf(),
+        )
+        .with_host(host),
+    );
+
+    let response = router
+        .oneshot(request(Method::GET, "/diagnostics", Body::empty()))
+        .await
+        .unwrap();
+    let (status, body) = response_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["status"], "error");
+    assert_eq!(body["obs"]["error"], "obs-websocket-protocol-too-old");
+    assert_eq!(
+        body["connectors"]["obs"]["compatibility"]["status"],
+        "incompatible"
+    );
+    assert_eq!(body["dyhub"]["status"], "unreachable");
+    assert_eq!(body["dyhub"]["error"], "dyhub-unreachable");
+    let obs_check = find_check(&body, "connector.obs");
+    assert_eq!(obs_check["status"], "error");
+    assert!(obs_check["fix"].as_str().unwrap().contains("升级 OBS"));
+    assert_eq!(find_check(&body, "connector.dyhub")["status"], "warn");
+    assert_eq!(find_check(&body, "connector.danmaku-sdk")["status"], "warn");
+    assert!(!body.to_string().contains("secret-abc"));
+    assert!(!body.to_string().contains("connection refused"));
 }
 
 #[tokio::test]

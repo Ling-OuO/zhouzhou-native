@@ -29,6 +29,7 @@ pub struct NativeHost {
     handle: Handle,
     core: Arc<AsyncMutex<CoreRuntime>>,
     obs: Option<ObsClient>,
+    obs_discovery_error: Option<String>,
     dyhub: std::sync::Mutex<Option<Arc<DyHubClient<ReqwestTransport>>>>,
     listener_control: std::sync::Mutex<Option<watch::Sender<ListenerCommand>>>,
     listener_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -41,11 +42,15 @@ impl NativeHost {
         overlay_url: impl Into<String>,
     ) -> Self {
         let overlay_url = overlay_url.into();
-        let obs = ObsClient::discover(Some(&overlay_url)).unwrap_or_default();
+        let (obs, obs_discovery_error) = match ObsClient::discover(Some(&overlay_url)) {
+            Ok(obs) => (obs, None),
+            Err(_) => (None, Some("obs-websocket-configuration-error".to_string())),
+        };
         Self {
             handle,
             core,
             obs,
+            obs_discovery_error,
             dyhub: std::sync::Mutex::new(None),
             listener_control: std::sync::Mutex::new(None),
             listener_task: std::sync::Mutex::new(None),
@@ -902,7 +907,10 @@ impl HostActions for NativeHost {
 
     fn obs_sync_bounds(&self, bounds: &Value) -> Result<Value, String> {
         let Some(obs) = &self.obs else {
-            return Err("obs-websocket-not-configured".to_string());
+            return Err(self
+                .obs_discovery_error
+                .clone()
+                .unwrap_or_else(|| "obs-websocket-not-configured".to_string()));
         };
         let bounds: OverlayBounds = serde_json::from_value(bounds.clone())
             .map_err(|error| format!("invalid-overlay-bounds: {error}"))?;
@@ -914,6 +922,7 @@ impl HostActions for NativeHost {
     fn reconnect_dyhub(&self) -> Value {
         let Some(dyhub) = self.current_dyhub() else {
             return json!({
+                "configured": false,
                 "reachable": false,
                 "status": "not-configured",
                 "error": "dyhub-room-not-configured"
@@ -923,9 +932,10 @@ impl HostActions for NativeHost {
         let mut value = serde_json::to_value(self.block_on(dyhub.probe()))
             .unwrap_or_else(|_| json!({"reachable": false, "error": "dyhub-status-serialization"}));
         if let Some(object) = value.as_object_mut() {
+            object.insert("configured".to_string(), Value::Bool(true));
             object.insert(
                 "baseUrl".to_string(),
-                Value::String(dyhub.config().base_url.clone()),
+                Value::String(sanitize_endpoint_url(&dyhub.config().base_url)),
             );
             object.insert(
                 "roomId".to_string(),
@@ -938,6 +948,7 @@ impl HostActions for NativeHost {
     fn dyhub_status(&self) -> Value {
         let Some(dyhub) = self.current_dyhub() else {
             return json!({
+                "configured": false,
                 "reachable": false,
                 "status": "not-configured",
                 "error": "dyhub-room-not-configured"
@@ -946,9 +957,10 @@ impl HostActions for NativeHost {
         let mut value = serde_json::to_value(self.block_on(dyhub.probe()))
             .unwrap_or_else(|_| json!({"reachable": false, "error": "dyhub-status-serialization"}));
         if let Some(object) = value.as_object_mut() {
+            object.insert("configured".to_string(), Value::Bool(true));
             object.insert(
                 "baseUrl".to_string(),
-                Value::String(dyhub.config().base_url.clone()),
+                Value::String(sanitize_endpoint_url(&dyhub.config().base_url)),
             );
             object.insert(
                 "roomId".to_string(),
@@ -961,15 +973,21 @@ impl HostActions for NativeHost {
     fn obs_status(&self) -> Value {
         let process_running = is_obs_running().unwrap_or(false);
         let Some(obs) = &self.obs else {
+            let error = self
+                .obs_discovery_error
+                .as_deref()
+                .unwrap_or("obs-websocket-not-configured");
             return json!({
+                "configured": self.obs_discovery_error.is_some(),
                 "reachable": false,
                 "processRunning": process_running,
-                "error": "obs-websocket-not-configured"
+                "error": error
             });
         };
         let status = self.block_on(obs.status());
         let mut value = status.to_legacy_json();
         if let Some(object) = value.as_object_mut() {
+            object.insert("configured".to_string(), Value::Bool(true));
             object.insert("processRunning".to_string(), Value::Bool(process_running));
         }
         value
@@ -978,6 +996,36 @@ impl HostActions for NativeHost {
     fn danmaku_status(&self) -> Value {
         self.block_on(async { self.core.lock().await.danmaku_status().clone() })
     }
+}
+
+fn sanitize_endpoint_url(raw: &str) -> String {
+    let raw = raw.trim();
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return "<invalid>".to_string();
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return "<invalid>".to_string();
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, host_port)| host_port)
+        .unwrap_or(authority);
+    if host_port.is_empty() {
+        return "<invalid>".to_string();
+    }
+    let tail = &rest[authority_end..];
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..path_end];
+    if host_port
+        .chars()
+        .chain(path.chars())
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return "<invalid>".to_string();
+    }
+    format!("{scheme}://{host_port}{path}")
 }
 
 #[cfg(test)]
@@ -1027,5 +1075,66 @@ mod tests {
             connected_status_detail(&web_rid, "websocket connected"),
             "websocket connected"
         );
+    }
+
+    fn test_host(
+        settings: Value,
+        obs_discovery_error: Option<&str>,
+    ) -> (NativeHost, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let core = Arc::new(AsyncMutex::new(CoreRuntime::fresh(
+            settings,
+            zhouzhou_domain::SongLibrary::default(),
+            1_000,
+        )));
+        let host = NativeHost {
+            handle: runtime.handle().clone(),
+            core,
+            obs: None,
+            obs_discovery_error: obs_discovery_error.map(str::to_string),
+            dyhub: std::sync::Mutex::new(None),
+            listener_control: std::sync::Mutex::new(None),
+            listener_task: std::sync::Mutex::new(None),
+        };
+        (host, runtime)
+    }
+
+    #[test]
+    fn sanitizes_configured_endpoint_credentials() {
+        assert_eq!(
+            sanitize_endpoint_url("http://user:pass@127.0.0.1:8757/base?token=abc#frag"),
+            "http://127.0.0.1:8757/base"
+        );
+        assert_eq!(sanitize_endpoint_url("ftp://127.0.0.1"), "<invalid>");
+        assert_eq!(sanitize_endpoint_url("not-a-url"), "<invalid>");
+    }
+
+    #[test]
+    fn unconfigured_dyhub_status_is_explainable_and_does_not_echo_secret() {
+        let (host, _runtime) = test_host(json!({"dyhubSecret":"top-secret-value"}), None);
+        let status = host.dyhub_status();
+        assert_eq!(status["configured"], false);
+        assert_eq!(status["reachable"], false);
+        assert_eq!(status["status"], "not-configured");
+        assert_eq!(status["error"], "dyhub-room-not-configured");
+        assert!(!status.to_string().contains("top-secret-value"));
+    }
+
+    #[test]
+    fn obs_status_distinguishes_missing_and_invalid_configuration() {
+        let (missing, _runtime) = test_host(json!({}), None);
+        let missing = missing.obs_status();
+        assert_eq!(missing["configured"], false);
+        assert_eq!(missing["reachable"], false);
+        assert_eq!(missing["error"], "obs-websocket-not-configured");
+
+        let (invalid, _runtime) = test_host(json!({}), Some("obs-websocket-configuration-error"));
+        let invalid = invalid.obs_status();
+        assert_eq!(invalid["configured"], true);
+        assert_eq!(invalid["reachable"], false);
+        assert_eq!(invalid["error"], "obs-websocket-configuration-error");
     }
 }

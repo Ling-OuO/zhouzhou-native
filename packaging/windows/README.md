@@ -58,18 +58,34 @@ the working set in MiB. Two SVG samples must differ while minimized. Leave the w
   -Executable .\target\debug\zhouzhou-radio.exe
 ```
 
+脚本先读取 `GET /health` 与 `GET /diagnostics`，把服务端检查项
+（`ok` / `warn` / `error`）与本机检查项合并输出，并给出每项的修复建议；
+旧版服务没有 `/diagnostics` 时自动回退到 `/health` 兼容摘要。结果会写入
+`diagnostics-summary.json`、`checks.json` 与 `repairs.json`。
+
+`-Fix` 仅在条件明确匹配时执行安全的自动修复：DyHub 已配置且可达但状态异常时
+调用 `POST /fix/reconnect`，OBS 已连接但叠层检查未通过时调用
+`POST /obs/sync-bounds`；修复后自动重查一次并输出 `diagnostics-after-summary.json`。
+脚本不会修改 `settings.json`、OBS 配置或强制重启进程。
+
+`/diagnostics` 会明确区分采集连接与真实播放：`playback.confirmed` 始终为
+`false`，`connector.*` 检查通过只代表已连接，`queue` 中的计数只代表已入队。
+“已连接”“已入队”“状态机开始计时”都不等于真实播放已确认，仍需在
+OBS/直播伴侣人工确认画面与声音。
+
 默认输出到临时目录的 ZIP。脚本只记录白名单元数据：
 
 - OS、CPU、内存、相关进程；
 - 指定可执行文件版本与 SHA-256；
 - 数据文件是否存在、大小、修改时间及哈希；
 - 设置中的有限非敏感开关/数值与非空布尔状态；
-- `/health` 的白名单摘要；
+- `/health` 与 `/diagnostics` 的白名单摘要、连接器能力/兼容性与检查项；
 - OBS WebSocket 配置是否存在、端口与是否配置密码。
 
 默认不复制 SQLite、设置/曲库/会话内容、用户上传图片、OBS 密码、Webhook
-密钥或房间 ID。`-IncludeRawLogs` 是显式选项，只额外复制三个诊断日志并写入
-醒目警告；日志仍可能包含房间/观众信息，分享前必须人工检查。
+密钥或房间 ID；诊断接口只输出脱敏后的端点 origin 与固定错误分类码，不返回
+原始异常文本、弹幕内容或签名。`-IncludeRawLogs` 是显式选项，只额外复制三个
+诊断日志并写入醒目警告；日志仍可能包含房间/观众信息，分享前必须人工检查。
 
 ## 原版数据迁移
 

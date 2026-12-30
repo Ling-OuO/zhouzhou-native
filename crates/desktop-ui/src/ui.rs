@@ -126,6 +126,7 @@
         in-out property <bool> overlay-hidden: false;
         in-out property <bool> locked: false;
         in-out property <string> queue-signature: "";
+        in-out property <string> suspended-signature: "";
         in-out property <string> pending-signature: "";
         in-out property <string> workflow-signature: "";
         in-out property <string> sung-signature: "";
@@ -210,6 +211,7 @@
         in-out property <string> hotkey-warning: "";
 
         in-out property <[QueueRow]> queue-model;
+        in-out property <[QueueRow]> suspended-model;
         in-out property <[PendingRow]> pending-model;
         in property <[WorkflowRow]> all-workflow;
         pure callback filter-workflow([WorkflowRow], string) -> [WorkflowRow];
@@ -271,6 +273,8 @@
         callback move-queue-requested(string, int);
         callback rename-queue-requested(string, string);
         callback remove-queue-requested(string);
+        callback suspend-queue-requested(string);
+        callback resume-queue-requested(string);
         callback restore-requested();
         callback new-session-requested();
         callback export-session-requested(string);
@@ -705,7 +709,7 @@
                                                 quiet: true;
                                                 compact: true;
                                                 danger: true;
-                                                enabled: queue-panel.waiting-count > 0;
+                                                enabled: queue-panel.waiting-count > 0 || root.suspended-model.length > 0;
                                                 clicked => { root.confirm-action = "clear"; }
                                             }
                                         }
@@ -902,12 +906,63 @@
                                                         }
                                                         ActionButton {
                                                             width: 48px;
+                                                            label: "挂起";
+                                                            compact: true;
+                                                            quiet: true;
+                                                            clicked => { root.suspend-queue-requested(row.id); }
+                                                        }
+                                                        ActionButton {
+                                                            width: 48px;
                                                             label: "移除";
                                                             compact: true;
                                                             quiet: true;
                                                             danger: true;
                                                             clicked => { root.remove-queue-requested(row.id); }
                                                         }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.suspended-model.length > 0 : Card {
+                                        HorizontalLayout {
+                                            SectionTitle { text: "已挂起"; vertical-alignment: center; }
+                                            Hint { text: root.suspended-model.length + " 首"; vertical-alignment: center; }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            Hint { text: "说「回来」或点恢复，回到队尾"; vertical-alignment: center; }
+                                        }
+                                        VerticalLayout {
+                                            for row in root.suspended-model : Rectangle {
+                                                height: 52px;
+                                                border-radius: 8px;
+                                                background: DesignTokens.surface;
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    spacing: 8px;
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        spacing: 2px;
+                                                        min-width: 0px;
+                                                        horizontal-stretch: 1;
+                                                        Label { text: row.title; wrap: no-wrap; overflow: elide; min-width: 0px; }
+                                                        Hint { text: row.meta == "" ? row.detail : row.meta; wrap: no-wrap; overflow: elide; min-width: 0px; }
+                                                    }
+                                                    ActionButton {
+                                                        width: 56px;
+                                                        label: "恢复";
+                                                        compact: true;
+                                                        quiet: true;
+                                                        clicked => { root.resume-queue-requested(row.id); }
+                                                    }
+                                                    ActionButton {
+                                                        width: 48px;
+                                                        label: "移除";
+                                                        compact: true;
+                                                        quiet: true;
+                                                        danger: true;
+                                                        clicked => { root.remove-queue-requested(row.id); }
                                                     }
                                                 }
                                             }
@@ -1199,7 +1254,7 @@
                                 SectionTitle { text: "待唱  ·  " + root.waiting-count + " 首"; vertical-alignment: center; }
                                 Hint { text: root.queue-start == 1 ? (root.paused-song ? "休息中  ·  " : "演唱中  ·  ") + root.current-title : "拖动序号调整演唱顺序"; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
                                 ActionButton { label: "点歌记录"; clicked => { root.workflow-filter = "all"; root.tab = 1; } }
-                                ActionButton { label: "清空队列"; danger: true; enabled: root.waiting-count > 0; clicked => { root.confirm-action = "clear"; } }
+                                ActionButton { label: "清空队列"; danger: true; enabled: root.waiting-count > 0 || root.suspended-model.length > 0; clicked => { root.confirm-action = "clear"; } }
                             }
                             HorizontalLayout { height: 36px; spacing: 12px;
                                 TextField { horizontal-stretch: 1; placeholder: "输入歌名、别名或盲盒标签"; text <=> root.song-entry; submitted => { if root.song-entry != "" { root.add-song-requested(root.song-entry); root.song-entry = ""; } } }
@@ -1263,6 +1318,53 @@
                                                     ActionButton { compact: true; label: "下移"; enabled: song.can-down; clicked => { root.move-queue-requested(song.id, song.position + 1); } }
                                                     if song.editable : ActionButton { compact: true; label: "改名"; clicked => { root.rename-queue-id = song.id; root.rename-queue-title = song.title; } }
                                                     if !song.editable : ActionButton { compact: true; label: "揭晓"; enabled: song.id == root.current-id && !root.is-break && !root.is-singing; clicked => { root.hotkey-requested("F3"); } }
+                                                    ActionButton { compact: true; label: "挂起"; clicked => { root.suspend-queue-requested(song.id); } }
+                                                    ActionButton { compact: true; label: "移除"; danger: true; clicked => { root.remove-queue-requested(song.id); } }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if root.suspended-model.length > 0 : Rectangle {
+                                height: 188px;
+                                background: DesignTokens.subtle;
+                                border-radius: 12px;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        height: 24px;
+                                        spacing: 8px;
+                                        SectionTitle { text: "已挂起 · " + root.suspended-model.length + " 首"; vertical-alignment: center; }
+                                        Hint { text: "说「回来 / 恢复排队」或点恢复，回到队尾"; horizontal-stretch: 1; vertical-alignment: center; wrap: no-wrap; overflow: elide; }
+                                    }
+                                    ScrollView {
+                                        vertical-stretch: 1;
+                                        min-height: 0px;
+                                        horizontal-scrollbar-policy: always-off;
+                                        content-width: self.visible-width;
+                                        VerticalLayout {
+                                            alignment: start;
+                                            spacing: 6px;
+                                            for song in root.suspended-model : Rectangle {
+                                                height: 52px;
+                                                border-radius: 8px;
+                                                background: DesignTokens.surface;
+                                                HorizontalLayout {
+                                                    padding-left: 12px;
+                                                    padding-right: 8px;
+                                                    spacing: 8px;
+                                                    Hint { text: song.index; width: 36px; vertical-alignment: center; }
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        spacing: 2px;
+                                                        Label { text: song.title; overflow: elide; }
+                                                        Hint { text: song.meta == "" ? song.detail : song.meta; wrap: no-wrap; overflow: elide; }
+                                                    }
+                                                    ActionButton { compact: true; label: "恢复"; clicked => { root.resume-queue-requested(song.id); } }
                                                     ActionButton { compact: true; label: "移除"; danger: true; clicked => { root.remove-queue-requested(song.id); } }
                                                 }
                                             }

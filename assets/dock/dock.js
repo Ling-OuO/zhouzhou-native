@@ -11,8 +11,8 @@ async function svgText(name) { if (iconText.has(name)) return iconText.get(name)
 function setIcon(node, name) { const span = node.classList && node.classList.contains('ic') ? node : node.querySelector('.ic'); if (!span) return; span.dataset.icon = name; const t = iconText.get(name); if (t) span.innerHTML = t; else svgText(name).then((x) => { if (span.dataset.icon === name) span.innerHTML = x; }); }
 async function fillIcons() { for (const s of document.querySelectorAll('.ic[data-icon]:empty')) { try { s.innerHTML = await svgText(s.dataset.icon); } catch {} } }
 const icon = (name) => { const s = el('span', 'ic'); s.dataset.icon = name; svgText(name).then((x) => { if (s.dataset.icon === name) s.innerHTML = x; }).catch(() => {}); return s; };
-const ACT = { F1: '开始 / 下一首', F2: '休息 / 继续', F3: '盲盒抽', F4: '撤销', F5: '跳过 / 重唱', F6: '通过', F7: '拒绝', addSong: '手动加歌', addBlindbox: '加入盲盒', moveItem: '调整顺序', removeItem: '移除', approve: '通过', reject: '拒绝', reset: '重置本场', restore: '恢复上一场', exportRecap: '导出复盘' };
-const ERR = { 'not-live': '还没开始开播', 'already-drawn': '这个盲盒已经抽过了（想换：按 F5 跳过）', 'queue-empty': '队列为空', 'no-pending': '没有待确认', 'break': '休息中，先按 F2 继续', 'not-idle': '正在唱，先按 F1 唱完', 'not-blindbox': '当前不是盲盒', 'nothing-to-undo': '没有可撤销的操作', 'no-match': '曲库里没有匹配该标签的歌', 'exhausted': '该标签已全部抽过', 'empty': '内容为空', 'nothing-to-restore': '没有可恢复的上一场' };
+const ACT = { F1: '开始 / 下一首', F2: '休息 / 继续', F3: '盲盒抽', F4: '撤销', F5: '跳过 / 重唱', F6: '通过', F7: '拒绝', addSong: '手动加歌', addBlindbox: '加入盲盒', moveItem: '调整顺序', removeItem: '移除', suspendItem: '挂起', resumeItem: '恢复排队', approve: '通过', reject: '拒绝', reset: '重置本场', restore: '恢复上一场', exportRecap: '导出复盘' };
+const ERR = { 'not-live': '还没开始开播', 'already-drawn': '这个盲盒已经抽过了（想换：按 F5 跳过）', 'queue-empty': '队列为空', 'no-pending': '没有待确认', 'break': '休息中，先按 F2 继续', 'not-idle': '正在唱，先按 F1 唱完', 'not-blindbox': '当前不是盲盒', 'nothing-to-undo': '没有可撤销的操作', 'no-match': '曲库里没有匹配该标签的歌', 'exhausted': '该标签已全部抽过', 'empty': '内容为空', 'not-found': '找不到这首歌，可能已被移除或恢复', 'nothing-to-restore': '没有可恢复的上一场' };
 
 async function postAction(name, args) {
   const r = await fetch('/action', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, args }) });
@@ -107,21 +107,32 @@ function render() {
     li.append(ok, no); return li; })); }
   $('pending-empty').hidden = s.pending.length > 0; $('approve-all').hidden = s.pending.length < 2;
   // 队列
+  const suspended = s.suspended || [];
   const ql = $('queue-list'); const qsig = s.queue.map((q) => q.itemId + q.title).join(',');
   if (ql.dataset.sig !== qsig) { ql.dataset.sig = qsig; ql.replaceChildren(...s.queue.map((q, i) => {
     const li = el('li', i === 0 ? 'current' : null);
     const val = el('span', 'val editable', (q.kind === 'blindbox' && !q.songId ? '盲盒 · ' + q.value : q.title)); val.title = '点击改名'; val.addEventListener('click', () => { const v = prompt('修改歌曲名：', q.title || q.value); if (v === null || !v.trim()) return; postAction('renameItem', { itemId: q.itemId, title: v.trim() }).then((r) => { if (r.ok) toast('已改名', 'check'); }); });
     li.append(el('span', 'idx', String(i + 1)), val, el('span', 'src', q.nick || '手动'));
     const mk = (name, title, fn) => { const b = el('button', 'rowbtn'); b.title = title; b.append(icon(name)); b.addEventListener('click', fn); return b; };
-    li.append(mk('arrow-up', '上移', () => postAction('moveItem', { itemId: q.itemId, toIndex: i - 1 })), mk('arrow-down', '下移', () => postAction('moveItem', { itemId: q.itemId, toIndex: i + 1 })), mk('trash', '移除', () => postAction('removeItem', { itemId: q.itemId })));
+    li.append(mk('arrow-up', '上移', () => postAction('moveItem', { itemId: q.itemId, toIndex: i - 1 })), mk('arrow-down', '下移', () => postAction('moveItem', { itemId: q.itemId, toIndex: i + 1 })), mk('sleep', '挂起（暂离）', () => postAction('suspendItem', { itemId: q.itemId })), mk('trash', '移除', () => postAction('removeItem', { itemId: q.itemId })));
     return li; })); }
-  $('queue-empty').hidden = s.queue.length > 0;
+  // 已挂起
+  const sl = $('suspended-list'); const susig = suspended.map((q) => q.itemId + q.title).join(',');
+  if (sl.dataset.sig !== susig) { sl.dataset.sig = susig; sl.replaceChildren(...suspended.map((q) => {
+    const li = el('li');
+    const val = el('span', 'val', (q.kind === 'blindbox' && !q.songId ? '盲盒 · ' + q.value : q.title));
+    li.append(el('span', 'idx', '挂起'), val, el('span', 'src', q.nick || '手动'));
+    const mk = (name, title, fn) => { const b = el('button', 'rowbtn'); b.title = title; b.append(icon(name)); b.addEventListener('click', fn); return b; };
+    li.append(mk('play', '恢复排队（回到队尾）', () => postAction('resumeItem', { itemId: q.itemId })), mk('trash', '移除', () => postAction('removeItem', { itemId: q.itemId })));
+    return li; })); }
+  $('suspended-card').hidden = suspended.length === 0; $('suspended-count').textContent = suspended.length;
+  $('queue-empty').hidden = s.queue.length > 0 || suspended.length > 0;
   const sd = $('sung-dock'); const ssig = s.sung.map((x) => x.title).join('|');
   if (sd.dataset.sig !== ssig) { sd.dataset.sig = ssig; sd.replaceChildren(...s.sung.slice(-30).reverse().map((x, i) => { const li = el('li'); li.append(el('span', 'idx', String(s.sung.length - i)), el('span', 'val', x.title), el('span', 'src', fmt.mmss(x.ms))); return li; })); }
   renderLibrary();
   renderSettings(st);
   // 观众点歌统计（PROP-09）
-  const stats = {}; for (const x of [...s.sung, ...s.queue]) if (x.nick) { stats[x.nick] = stats[x.nick] || { ok: 0, pending: 0 }; stats[x.nick].ok++; } for (const p of s.pending) if (p.nick) { stats[p.nick] = stats[p.nick] || { ok: 0, pending: 0 }; stats[p.nick].pending++; }
+  const stats = {}; for (const x of [...s.sung, ...s.queue, ...suspended]) if (x.nick) { stats[x.nick] = stats[x.nick] || { ok: 0, pending: 0 }; stats[x.nick].ok++; } for (const p of s.pending) if (p.nick) { stats[p.nick] = stats[p.nick] || { ok: 0, pending: 0 }; stats[p.nick].pending++; }
   const fs = $('fan-stats'); const rows = Object.entries(stats).sort((a, b) => (b[1].ok + b[1].pending) - (a[1].ok + a[1].pending));
   const fsig = JSON.stringify(rows); if (fs && fs.dataset.sig !== fsig) { fs.dataset.sig = fsig; fs.replaceChildren(...(rows.length ? rows.map(([nick, v]) => { const r = el('div', 'field'); const l = el('div', 'lab'); l.append(el('b', null, nick)); r.append(l); const rt = el('span'); rt.append(el('span', 'badge', '已排 ' + v.ok)); if (v.pending) rt.append(el('span', 'badge dup', '待确认 ' + v.pending)); r.append(rt); return r; }) : [el('div', 'empty', '还没人点歌')])); }
   scheduleStatistics();

@@ -61,10 +61,13 @@
   </section>
 
   <section class="page" data-page="queue">
-    <div class="card"><h3><span class="ic " data-icon="list"></span>队列 <span class="hint">↑↓ 调整顺序 · ✕ 移除</span></h3>
+    <div class="card"><h3><span class="ic " data-icon="list"></span>队列 <span class="hint">↑↓ 调整顺序 · 挂起 · ✕ 移除</span></h3>
       <ul id="queue-list" class="list"></ul><div id="queue-empty" class="empty"><span class="ic " data-icon="sleep"></span>队列是空的</div>
       <div class="form-row"><input id="add-song" placeholder="手动加歌：歌名"><button class="btn small primary" data-action="addSong"><span class="ic " data-icon="plus"></span>加入</button></div>
       <div class="form-row"><input id="add-tag" placeholder="盲盒标签（如 流行）"><button class="btn small" data-action="addBlindbox"><span class="ic " data-icon="dice"></span>加入盲盒</button></div>
+    </div>
+    <div class="card" id="suspended-card" hidden><h3><span class="ic " data-icon="sleep"></span>已挂起 <span class="hint"><span id="suspended-count">0</span> 首 · 点歌人说「回来 / 恢复排队」或点恢复，回到队尾</span></h3>
+      <ul id="suspended-list" class="list"></ul>
     </div>
     <div class="card"><h3><span class="ic " data-icon="clock"></span>已唱</h3><ol id="sung-dock" class="list"></ol></div>
   </section>

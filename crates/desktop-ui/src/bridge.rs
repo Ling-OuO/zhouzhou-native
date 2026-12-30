@@ -16,6 +16,8 @@ pub enum ConsoleCommand {
     MoveQueueItem { item_id: String, to_index: i32 },
     RenameQueueItem { item_id: String, title: String },
     RemoveQueueItem(String),
+    SuspendQueueItem(String),
+    ResumeQueueItem(String),
     ClearQueue,
     RestoreLastSession,
     NewSession,
@@ -90,6 +92,8 @@ impl ConsoleBridge for ConsoleBackend {
                 self.rename_queue_item(&item_id, &title, now_ms)
             }
             ConsoleCommand::RemoveQueueItem(item_id) => self.remove_queue_item(&item_id, now_ms),
+            ConsoleCommand::SuspendQueueItem(item_id) => self.suspend_queue_item(&item_id, now_ms),
+            ConsoleCommand::ResumeQueueItem(item_id) => self.resume_queue_item(&item_id, now_ms),
             ConsoleCommand::ClearQueue => self.clear_queue(now_ms),
             ConsoleCommand::RestoreLastSession => self.restore_last_session(now_ms),
             ConsoleCommand::NewSession => self.new_session(now_ms),
@@ -196,6 +200,29 @@ mod tests {
         let snapshot = ConsoleBridge::snapshot(&backend, 1_100).unwrap();
         assert_eq!(snapshot.queue_count, 1);
         assert_eq!(snapshot.queue[0].title, "晴天");
+    }
+
+    #[test]
+    fn bridge_suspends_and_resumes_queue_items() {
+        let (_runtime, backend) = backend();
+        bridge_dispatch(&backend, ConsoleCommand::AddSong("晴天".into()));
+        let snapshot = ConsoleBridge::snapshot(&backend, 1_100).unwrap();
+        let item_id = snapshot.queue[0].id.clone();
+        assert_eq!(
+            bridge_dispatch(&backend, ConsoleCommand::SuspendQueueItem(item_id.clone())),
+            "已挂起，等待恢复"
+        );
+        let snapshot = ConsoleBridge::snapshot(&backend, 1_200).unwrap();
+        assert_eq!(snapshot.queue_count, 0);
+        assert_eq!(snapshot.suspended.len(), 1);
+        assert_eq!(snapshot.suspended[0].id, item_id);
+        assert_eq!(
+            bridge_dispatch(&backend, ConsoleCommand::ResumeQueueItem(item_id)),
+            "已恢复到队列末尾"
+        );
+        let snapshot = ConsoleBridge::snapshot(&backend, 1_300).unwrap();
+        assert_eq!(snapshot.queue_count, 1);
+        assert!(snapshot.suspended.is_empty());
     }
 
     #[test]

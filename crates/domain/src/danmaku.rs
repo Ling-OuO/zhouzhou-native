@@ -33,6 +33,15 @@ pub enum Decision {
     Locked,
     PerUserCap,
     DuplicateSong,
+    Suspended,
+    Resumed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HoldCommand {
+    Suspend,
+    Resume,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -112,6 +121,94 @@ pub fn parse_command(text: &str) -> Option<ParsedCommand> {
     None
 }
 
+const HOLD_PREFIXES: &[&str] = &[
+    "我先", "先", "我", "要", "得", "想", "那就", "那", "帮我", "麻烦",
+];
+const HOLD_SUFFIXES: &[&str] = &[
+    "一下下",
+    "一下子",
+    "一下",
+    "一会儿",
+    "一会",
+    "了",
+    "啦",
+    "吧",
+    "哈",
+    "哦",
+    "呀",
+    "啊",
+    "呢",
+];
+const SUSPEND_CORES: &[&str] = &[
+    "暂离",
+    "暂缓",
+    "挂起",
+    "暂时离开",
+    "暂时挂起",
+    "暂停排队",
+    "暂不排队",
+];
+const RESUME_CORES: &[&str] = &[
+    "回来",
+    "恢复挂起",
+    "取消挂起",
+    "恢复排队",
+    "取消暂离",
+    "恢复暂缓",
+    "不挂了",
+    "继续排队",
+];
+
+/// Recognizes short "hold my queued song" phrases such as 暂离 / 暂缓 / 挂起
+/// and the matching "I'm back" phrases. Only the exact phrase (optionally
+/// wrapped in polite prefixes/suffixes) matches, so ordinary chat is ignored.
+pub fn parse_hold_command(text: &str) -> Option<HoldCommand> {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join("");
+    let mut value = collapsed
+        .trim_matches(|character: char| {
+            character.is_whitespace()
+                || matches!(
+                    character,
+                    '!' | '！' | '。' | '.' | '~' | '～' | ',' | '，' | '?' | '？'
+                )
+        })
+        .to_string();
+    if value.is_empty() {
+        return None;
+    }
+    loop {
+        if SUSPEND_CORES.contains(&value.as_str()) {
+            return Some(HoldCommand::Suspend);
+        }
+        if RESUME_CORES.contains(&value.as_str()) {
+            return Some(HoldCommand::Resume);
+        }
+        let before = value.len();
+        for prefix in HOLD_PREFIXES {
+            if let Some(rest) = value.strip_prefix(prefix) {
+                if !rest.is_empty() {
+                    value = rest.to_string();
+                    break;
+                }
+            }
+        }
+        if value.len() == before {
+            for suffix in HOLD_SUFFIXES {
+                if let Some(rest) = value.strip_suffix(suffix) {
+                    if !rest.is_empty() {
+                        value = rest.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        if value.len() == before {
+            break;
+        }
+    }
+    None
+}
+
 fn setting<'a>(settings: &'a Value, key: &str) -> Option<&'a Value> {
     settings.get(key)
 }
@@ -185,6 +282,34 @@ impl DanmakuRouter {
                     };
                 }
             }
+        }
+        if let Some(hold) = parse_hold_command(&input.text) {
+            let nick = js::slice_utf16(input.nick.as_deref().unwrap_or("").trim(), 40);
+            if nick.is_empty() {
+                return RouteResult {
+                    decision: Decision::Ignored,
+                    events: vec![],
+                };
+            }
+            let (items, event_kind, decision) = match hold {
+                HoldCommand::Suspend => (&state.queue, "queue_suspend", Decision::Suspended),
+                HoldCommand::Resume => (&state.suspended, "queue_resume", Decision::Resumed),
+            };
+            let events = items
+                .iter()
+                .filter(|item| item.nick.as_deref().map(str::trim) == Some(nick.as_str()))
+                .map(|item| PendingEvent {
+                    kind: event_kind.to_string(),
+                    p: json!({"itemId": item.item_id, "nick": nick, "by": "danmaku"}),
+                })
+                .collect::<Vec<_>>();
+            if events.is_empty() {
+                return RouteResult {
+                    decision: Decision::Ignored,
+                    events: vec![],
+                };
+            }
+            return RouteResult { decision, events };
         }
         if state.locked || setting(settings, "acceptRequests") == Some(&Value::Bool(false)) {
             return RouteResult {
@@ -499,5 +624,105 @@ mod tests {
             router.route(&input, &settings, &state, 4000).decision,
             Decision::Pending
         );
+    }
+
+    #[test]
+    fn parses_hold_and_resume_phrases_only() {
+        for phrase in [
+            "暂离",
+            "我先暂离",
+            "暂缓一下吧",
+            "挂起",
+            "先暂离一下",
+            "暂时离开一会儿",
+            "我暂时挂起啦",
+        ] {
+            assert_eq!(
+                parse_hold_command(phrase),
+                Some(HoldCommand::Suspend),
+                "{phrase}"
+            );
+        }
+        for phrase in [
+            "回来",
+            "我回来了",
+            "恢复排队",
+            "取消挂起",
+            "继续排队吧",
+            "先恢复挂起一下",
+            "不挂了",
+            "我先不挂了",
+        ] {
+            assert_eq!(
+                parse_hold_command(phrase),
+                Some(HoldCommand::Resume),
+                "{phrase}"
+            );
+        }
+        for phrase in [
+            "普通聊天",
+            "排队 暂离",
+            "今天天气不错",
+            "暂离是什么意思",
+            "我先去吃饭",
+        ] {
+            assert_eq!(parse_hold_command(phrase), None, "{phrase}");
+        }
+    }
+
+    #[test]
+    fn routes_hold_command_to_matching_viewer_queue_items() {
+        let mut router = DanmakuRouter::new();
+        let mut state = State::initial(json!({}));
+        let mut first = queued_song();
+        first.nick = Some("小舟".into());
+        let mut second = queued_song();
+        second.item_id = "q2".into();
+        second.nick = Some("小舟".into());
+        let mut other = queued_song();
+        other.item_id = "q3".into();
+        other.nick = Some("别人".into());
+        state.queue.extend([first, second, other]);
+
+        let input = DanmakuInput {
+            nick: Some("小舟".into()),
+            text: "我先暂离一下".into(),
+            ..Default::default()
+        };
+        let result = router.route(&input, &json!({}), &state, 1000);
+        assert_eq!(result.decision, Decision::Suspended);
+        assert_eq!(result.events.len(), 2);
+        assert_eq!(result.events[0].kind, "queue_suspend");
+        assert_eq!(result.events[0].p["itemId"], "q1");
+        assert_eq!(result.events[0].p["by"], "danmaku");
+        assert_eq!(result.events[1].p["itemId"], "q2");
+
+        let stranger = DanmakuInput {
+            nick: Some("路人".into()),
+            text: "暂离".into(),
+            ..Default::default()
+        };
+        let result = router.route(&stranger, &json!({}), &state, 1000);
+        assert_eq!(result.decision, Decision::Ignored);
+        assert!(result.events.is_empty());
+
+        let paused = json!({"acceptRequests": false});
+        let result = router.route(&input, &paused, &state, 1000);
+        assert_eq!(result.decision, Decision::Suspended);
+
+        let mut suspended_state = state.clone();
+        let held = suspended_state.queue.remove(0);
+        suspended_state.queue.remove(0);
+        suspended_state.suspended.push(held);
+        let resume = DanmakuInput {
+            nick: Some("小舟".into()),
+            text: "我回来了".into(),
+            ..Default::default()
+        };
+        let result = router.route(&resume, &json!({}), &suspended_state, 1000);
+        assert_eq!(result.decision, Decision::Resumed);
+        assert_eq!(result.events.len(), 1);
+        assert_eq!(result.events[0].kind, "queue_resume");
+        assert_eq!(result.events[0].p["itemId"], "q1");
     }
 }

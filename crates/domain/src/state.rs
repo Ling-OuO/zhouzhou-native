@@ -63,6 +63,8 @@ pub struct Item {
     pub at: i64,
     #[serde(default)]
     pub song_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -173,6 +175,8 @@ pub struct State {
     pub n: i64,
     #[serde(default)]
     pub queue: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suspended: Vec<Item>,
     #[serde(default)]
     pub pending: Vec<Request>,
     #[serde(default)]
@@ -210,6 +214,7 @@ impl State {
             x: 0,
             n: 0,
             queue: Vec::new(),
+            suspended: Vec::new(),
             pending: Vec::new(),
             current: None,
             sung: Vec::new(),

@@ -22,6 +22,8 @@ pub const UNDOABLE: &[&str] = &[
     "queue_clear",
     "queue_move",
     "queue_rename",
+    "queue_suspend",
+    "queue_resume",
     "song_start",
     "song_finish",
     "song_skip",
@@ -56,14 +58,14 @@ impl PendingEvent {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Timers {
+    pub break_ms: i64,
+    pub is_empty: bool,
     pub song_ms: i64,
     pub total_ms: i64,
     pub wall_ms: i64,
-    pub break_ms: i64,
-    pub is_empty: bool,
 }
 
 pub type DrawFn<'a> = dyn Fn(&str, &[String], &SongLibrary) -> DrawOutcome + 'a;
@@ -156,6 +158,7 @@ fn make_item(
         source: source.to_string(),
         at,
         song_id: None,
+        suspended_at: None,
     }
 }
 
@@ -313,7 +316,12 @@ pub fn apply_event(state: &mut State, event: &StoredEvent) {
         }
         "queue_rename" => {
             let item_id = js::string(field(p, "itemId"));
-            if let Some(item) = state.queue.iter_mut().find(|item| item.item_id == item_id) {
+            if let Some(item) = state
+                .queue
+                .iter_mut()
+                .chain(state.suspended.iter_mut())
+                .find(|item| item.item_id == item_id)
+            {
                 item.title = js::slice_utf16(&js::string(field(p, "title")), 60);
                 if item.kind == ItemKind::Song {
                     item.value = item.title.clone();
@@ -328,20 +336,31 @@ pub fn apply_event(state: &mut State, event: &StoredEvent) {
                 .is_some_and(|current| current.item_id == item_id);
             let before = state.queue.len();
             state.queue.retain(|item| item.item_id != item_id);
-            if state.queue.len() < before {
+            let before_suspended = state.suspended.len();
+            state.suspended.retain(|item| item.item_id != item_id);
+            let removed_from_queue = state.queue.len() < before;
+            let removed_from_suspended = state.suspended.len() < before_suspended;
+            if removed_from_queue || removed_from_suspended {
                 state.n = (state.n - 1).max(0);
             }
-            if was_current {
-                if state.status == Status::Singing {
+            if removed_from_queue && was_current {
+                if state.song.started_at.is_some() {
                     state.total.acc += song_ms_at(state, t);
                 }
-                state.status = Status::Idle;
+                if state.status == Status::Break {
+                    state.break_state.resume_to = Status::Idle;
+                } else {
+                    state.status = Status::Idle;
+                }
                 state.song = SongTimer::default();
             }
         }
         "queue_clear" => {
-            state.n = (state.n - state.queue.len() as i64).max(0);
+            state.n = (state.n - state.queue.len() as i64 - state.suspended.len() as i64).max(0);
             for item in std::mem::take(&mut state.queue) {
+                return_to_pool(state, &item);
+            }
+            for item in std::mem::take(&mut state.suspended) {
                 return_to_pool(state, &item);
             }
             if state.status == Status::Singing {
@@ -350,6 +369,38 @@ pub fn apply_event(state: &mut State, event: &StoredEvent) {
             state.status = Status::Idle;
             state.song = SongTimer::default();
             state.reveal = None;
+        }
+        "queue_suspend" => {
+            let item_id = js::string(field(p, "itemId"));
+            if let Some(index) = state.queue.iter().position(|item| item.item_id == item_id) {
+                let was_current = index == 0;
+                let mut item = state.queue.remove(index);
+                if was_current {
+                    if state.song.started_at.is_some() {
+                        state.total.acc += song_ms_at(state, t);
+                    }
+                    if state.status == Status::Break {
+                        state.break_state.resume_to = Status::Idle;
+                    } else {
+                        state.status = Status::Idle;
+                    }
+                    state.song = SongTimer::default();
+                }
+                item.suspended_at = Some(t);
+                state.suspended.push(item);
+            }
+        }
+        "queue_resume" => {
+            let item_id = js::string(field(p, "itemId"));
+            if let Some(index) = state
+                .suspended
+                .iter()
+                .position(|item| item.item_id == item_id)
+            {
+                let mut item = state.suspended.remove(index);
+                item.suspended_at = None;
+                state.queue.push(item);
+            }
         }
         "queue_move" => {
             let item_id = js::string(field(p, "itemId"));
@@ -579,7 +630,12 @@ pub fn apply_action(
                 return err("empty");
             }
             let item_id = args.get("itemId").and_then(Value::as_str).unwrap_or("");
-            if !state.queue.iter().any(|item| item.item_id == item_id) {
+            if !state
+                .queue
+                .iter()
+                .chain(state.suspended.iter())
+                .any(|item| item.item_id == item_id)
+            {
                 return err("not-found");
             }
             ok(vec![PendingEvent::new(
@@ -613,13 +669,38 @@ pub fn apply_action(
             if state.status == Status::Break {
                 return err("break");
             }
-            if state.queue.is_empty() {
+            if state.queue.is_empty() && state.suspended.is_empty() {
                 return err("queue-empty");
             }
-            let ids: Vec<_> = state.queue.iter().map(|item| &item.item_id).collect();
+            let ids: Vec<_> = state
+                .queue
+                .iter()
+                .chain(state.suspended.iter())
+                .map(|item| &item.item_id)
+                .collect();
             ok(vec![PendingEvent::new(
                 "queue_clear",
                 json!({"itemIds": ids}),
+            )])
+        }
+        "suspendItem" => {
+            let item_id = args.get("itemId").and_then(Value::as_str).unwrap_or("");
+            if !state.queue.iter().any(|item| item.item_id == item_id) {
+                return err("not-found");
+            }
+            ok(vec![PendingEvent::new(
+                "queue_suspend",
+                json!({"itemId": item_id}),
+            )])
+        }
+        "resumeItem" => {
+            let item_id = args.get("itemId").and_then(Value::as_str).unwrap_or("");
+            if !state.suspended.iter().any(|item| item.item_id == item_id) {
+                return err("not-found");
+            }
+            ok(vec![PendingEvent::new(
+                "queue_resume",
+                json!({"itemId": item_id}),
             )])
         }
         "F1" | "consoleNext" => {
@@ -1042,5 +1123,173 @@ mod tests {
             panic!("expected success");
         };
         assert_eq!(pending[0].p["targetSeq"], 3);
+    }
+
+    #[test]
+    fn queue_suspend_moves_current_song_and_resets_timer() {
+        let events = vec![
+            event(1, 1_000, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 2_000, "queue_add", json!({"kind":"song","value":"B"})),
+            event(3, 3_000, "song_start", json!({"itemId":"q_1"})),
+            event(4, 10_000, "queue_suspend", json!({"itemId":"q_1"})),
+        ];
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue[0].item_id, "q_2");
+        assert_eq!(state.suspended.len(), 1);
+        assert_eq!(state.suspended[0].item_id, "q_1");
+        assert_eq!(state.suspended[0].suspended_at, Some(10_000));
+        assert_eq!(state.status, Status::Idle);
+        assert_eq!(state.song, SongTimer::default());
+        assert_eq!(state.total.acc, 7_000);
+        assert_eq!(state.n, 2);
+        assert_eq!(
+            state.current.as_ref().map(|item| item.item_id.as_str()),
+            Some("q_2")
+        );
+
+        let mut resumed = events.clone();
+        resumed.push(event(5, 20_000, "queue_resume", json!({"itemId":"q_1"})));
+        let state = fold(&resumed, json!({}), None);
+        assert!(state.suspended.is_empty());
+        assert_eq!(
+            state
+                .queue
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q_2", "q_1"]
+        );
+        assert_eq!(state.queue[1].suspended_at, None);
+    }
+
+    #[test]
+    fn suspending_non_current_item_keeps_performance_running() {
+        let events = vec![
+            event(1, 1_000, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 2_000, "queue_add", json!({"kind":"song","value":"B"})),
+            event(3, 3_000, "song_start", json!({"itemId":"q_1"})),
+            event(4, 8_000, "queue_suspend", json!({"itemId":"q_2"})),
+        ];
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.status, Status::Singing);
+        assert_eq!(state.song.started_at, Some(3_000));
+        assert_eq!(state.total.acc, 0);
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.suspended[0].item_id, "q_2");
+        assert_eq!(state.suspended[0].suspended_at, Some(8_000));
+    }
+
+    #[test]
+    fn suspending_current_song_during_break_resumes_to_idle() {
+        let events = vec![
+            event(1, 1_000, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 2_000, "song_start", json!({"itemId":"q_1"})),
+            event(3, 5_000, "break_start", json!({})),
+            event(4, 7_000, "queue_suspend", json!({"itemId":"q_1"})),
+            event(5, 9_000, "break_end", json!({})),
+        ];
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.status, Status::Idle);
+        assert_eq!(state.total.acc, 3_000);
+        assert_eq!(state.song, SongTimer::default());
+        assert!(state.queue.is_empty());
+        assert_eq!(state.suspended[0].item_id, "q_1");
+    }
+
+    #[test]
+    fn suspended_items_support_remove_clear_rename_and_undo() {
+        let base = vec![
+            event(1, 1_000, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 2_000, "queue_add", json!({"kind":"song","value":"B"})),
+            event(3, 3_000, "queue_suspend", json!({"itemId":"q_1"})),
+        ];
+        let state = fold(&base, json!({}), None);
+        let outcome = apply_action(
+            &state,
+            "renameItem",
+            &json!({"itemId":"q_1","title":"新标题"}),
+            &ActionContext::new(&base),
+        );
+        assert!(outcome.is_ok(), "{outcome:?}");
+
+        let outcome = apply_action(
+            &state,
+            "resumeItem",
+            &json!({"itemId":"q_1"}),
+            &ActionContext::new(&base),
+        );
+        let ActionOutcome::Ok { events: pending } = outcome else {
+            panic!("resumeItem failed");
+        };
+        assert_eq!(pending[0].kind, "queue_resume");
+        assert_eq!(pending[0].p["itemId"], "q_1");
+        let outcome = apply_action(
+            &state,
+            "resumeItem",
+            &json!({"itemId":"q_2"}),
+            &ActionContext::new(&base),
+        );
+        assert!(!outcome.is_ok());
+
+        let mut removed = base.clone();
+        removed.push(event(4, 4_000, "queue_remove", json!({"itemId":"q_1"})));
+        let state = fold(&removed, json!({}), None);
+        assert!(state.suspended.is_empty());
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.n, 1);
+
+        let state = fold(&base, json!({}), None);
+        let outcome = apply_action(
+            &state,
+            "consoleClear",
+            &json!({}),
+            &ActionContext::new(&base),
+        );
+        let ActionOutcome::Ok { events: pending } = outcome else {
+            panic!("consoleClear failed");
+        };
+        assert_eq!(pending[0].kind, "queue_clear");
+        assert_eq!(pending[0].p["itemIds"], json!(["q_2", "q_1"]));
+
+        let mut undone = base.clone();
+        undone.push(event(4, 4_000, "undo", json!({"targetSeq":3})));
+        let state = fold(&undone, json!({}), None);
+        assert_eq!(state.suspended.len(), 0);
+        assert_eq!(
+            state
+                .queue
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q_1", "q_2"]
+        );
+    }
+
+    #[test]
+    fn suspend_item_action_requires_queued_item() {
+        let events = vec![
+            event(1, 1_000, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 2_000, "queue_add", json!({"kind":"song","value":"B"})),
+        ];
+        let state = fold(&events, json!({}), None);
+        let outcome = apply_action(
+            &state,
+            "suspendItem",
+            &json!({"itemId":"q_1"}),
+            &ActionContext::new(&events),
+        );
+        let ActionOutcome::Ok { events: pending } = outcome else {
+            panic!("suspendItem failed");
+        };
+        assert_eq!(pending[0].kind, "queue_suspend");
+        assert_eq!(pending[0].p["itemId"], "q_1");
+        let outcome = apply_action(
+            &state,
+            "suspendItem",
+            &json!({"itemId":"missing"}),
+            &ActionContext::new(&events),
+        );
+        assert!(!outcome.is_ok());
     }
 }

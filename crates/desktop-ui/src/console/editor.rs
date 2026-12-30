@@ -495,8 +495,8 @@ fn merge_draft(target: &mut Value, patch: Value) {
 }
 
 fn preview_state_key(snapshot: &ConsoleSnapshot) -> u64 {
-    if snapshot.revision != 0 {
-        return snapshot.revision;
+    if snapshot.state_revision != 0 {
+        return snapshot.state_revision;
     }
     let mut hasher = DefaultHasher::new();
     snapshot.overlay.state.hash(&mut hasher);
@@ -847,20 +847,20 @@ mod tests {
     }
 
     #[test]
-    fn preview_state_key_prefers_revision_and_falls_back_to_state_hash() {
+    fn preview_state_key_prefers_state_revision_and_falls_back_to_state_hash() {
         let view = json!({
             "state": {"status": "idle", "settings": {"layout": {"panel": {"form": "walkman"}}}},
             "timers": {},
             "serverTime": 10000
         });
         let mut snapshot = build_snapshot(&view, &SongLibrary::default());
-        snapshot.revision = 42;
+        snapshot.state_revision = 42;
         let revision_key = preview_state_key(&snapshot);
         assert_eq!(revision_key, 42);
         snapshot.overlay.state["status"] = json!("singing");
         assert_eq!(preview_state_key(&snapshot), revision_key);
 
-        snapshot.revision = 0;
+        snapshot.state_revision = 0;
         let hashed = preview_state_key(&snapshot);
         snapshot.overlay.state["status"] = json!("break");
         assert_ne!(preview_state_key(&snapshot), hashed);
@@ -1058,7 +1058,7 @@ mod tests {
             "serverTime": 10000
         });
         let mut snapshot = build_snapshot(&view, &SongLibrary::default());
-        snapshot.revision = 9;
+        snapshot.state_revision = 9;
         sync(&ui, &snapshot);
         let source_key = draft.get_preview_source_key();
         assert_eq!(source_key, format!("{:016x}", 9_u64));
@@ -1067,7 +1067,7 @@ mod tests {
         view["timers"]["songMs"] = json!(4000);
         view["serverTime"] = json!(12000);
         let mut updated = build_snapshot(&view, &SongLibrary::default());
-        updated.revision = 9;
+        updated.state_revision = 9;
         sync(&ui, &updated);
         assert_eq!(draft.get_preview_source_key(), source_key);
         draft.invoke_tick_preview(0);

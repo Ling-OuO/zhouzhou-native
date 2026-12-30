@@ -500,6 +500,28 @@ fn install_callbacks(
     });
 
     let weak = ui.as_weak();
+    let bridge_for_suspend = Arc::clone(&bridge);
+    ui.on_suspend_queue_requested(move |item_id| {
+        execute(
+            &weak,
+            bridge_for_suspend.as_ref(),
+            ConsoleCommand::SuspendQueueItem(item_id.to_string()),
+            refresh_after_dispatch,
+        );
+    });
+
+    let weak = ui.as_weak();
+    let bridge_for_resume = Arc::clone(&bridge);
+    ui.on_resume_queue_requested(move |item_id| {
+        execute(
+            &weak,
+            bridge_for_resume.as_ref(),
+            ConsoleCommand::ResumeQueueItem(item_id.to_string()),
+            refresh_after_dispatch,
+        );
+    });
+
+    let weak = ui.as_weak();
     let bridge_for_rename = Arc::clone(&bridge);
     ui.on_rename_queue_requested(move |item_id, title| {
         let title = title.trim().to_string();
@@ -993,6 +1015,7 @@ fn apply_snapshot(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot, hotkey_warning
 
     let ModelSignatures {
         queue,
+        suspended,
         pending,
         workflow,
         sung,
@@ -1005,6 +1028,10 @@ fn apply_snapshot(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot, hotkey_warning
     if ui.get_queue_signature() != queue {
         ui.set_queue_model(queue_rows(snapshot));
         ui.set_queue_signature(queue.into());
+    }
+    if ui.get_suspended_signature() != suspended {
+        ui.set_suspended_model(suspended_rows(snapshot));
+        ui.set_suspended_signature(suspended.into());
     }
     if ui.get_pending_signature() != pending {
         ui.set_pending_model(pending_rows(snapshot));
@@ -1103,6 +1130,28 @@ fn queue_rows(snapshot: &ConsoleSnapshot) -> ModelRc<QueueRow> {
             can_up: item.can_move_up,
             can_down: item.can_move_down,
             current: item.is_current,
+            editable: item.editable,
+            blindbox: item.kind_key == "blindbox",
+            drawn: item.kind_key == "blindbox" && item.editable,
+        })
+        .collect::<Vec<_>>();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn suspended_rows(snapshot: &ConsoleSnapshot) -> ModelRc<QueueRow> {
+    let rows = snapshot
+        .suspended
+        .iter()
+        .map(|item| QueueRow {
+            id: item.id.clone().into(),
+            index: item.index_label.clone().into(),
+            title: item.title.clone().into(),
+            meta: item.meta.clone().into(),
+            detail: item.detail.clone().into(),
+            position: item.position,
+            can_up: false,
+            can_down: false,
+            current: false,
             editable: item.editable,
             blindbox: item.kind_key == "blindbox",
             drawn: item.kind_key == "blindbox" && item.editable,
@@ -1447,6 +1496,7 @@ fn format_event_time(at: i64) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ModelSignatures {
     queue: String,
+    suspended: String,
     pending: String,
     workflow: String,
     sung: String,
@@ -1460,6 +1510,7 @@ struct ModelSignatures {
 fn model_signatures(snapshot: &ConsoleSnapshot, selected_id: &str) -> ModelSignatures {
     ModelSignatures {
         queue: queue_signature(snapshot),
+        suspended: suspended_signature(snapshot),
         pending: pending_signature(snapshot),
         workflow: workflow_signature(snapshot),
         sung: sung_signature(snapshot),
@@ -1483,9 +1534,6 @@ fn revision_signature(prefix: &str, revision: u64) -> String {
 }
 
 fn queue_signature(snapshot: &ConsoleSnapshot) -> String {
-    if snapshot.revision != 0 {
-        return revision_signature("q", snapshot.revision);
-    }
     content_signature("q", |hasher| {
         snapshot.queue.len().hash(hasher);
         for item in &snapshot.queue {
@@ -1494,10 +1542,16 @@ fn queue_signature(snapshot: &ConsoleSnapshot) -> String {
     })
 }
 
+fn suspended_signature(snapshot: &ConsoleSnapshot) -> String {
+    content_signature("h", |hasher| {
+        snapshot.suspended.len().hash(hasher);
+        for item in &snapshot.suspended {
+            item.hash(hasher);
+        }
+    })
+}
+
 fn pending_signature(snapshot: &ConsoleSnapshot) -> String {
-    if snapshot.revision != 0 {
-        return revision_signature("p", snapshot.revision);
-    }
     content_signature("p", |hasher| {
         snapshot.pending.len().hash(hasher);
         for item in &snapshot.pending {
@@ -1512,11 +1566,6 @@ fn workflow_signature(snapshot: &ConsoleSnapshot) -> String {
         .as_ref()
         .map(|item| item.id.as_str())
         .unwrap_or("");
-    if snapshot.revision != 0 {
-        let mut hasher = DefaultHasher::new();
-        current_id.hash(&mut hasher);
-        return format!("w:r{}:{:016x}", snapshot.revision, hasher.finish());
-    }
     content_signature("w", |hasher| {
         snapshot.workflow.total_count.hash(hasher);
         snapshot.workflow.pending_count.hash(hasher);
@@ -1534,9 +1583,6 @@ fn workflow_signature(snapshot: &ConsoleSnapshot) -> String {
 }
 
 fn sung_signature(snapshot: &ConsoleSnapshot) -> String {
-    if snapshot.revision != 0 {
-        return revision_signature("s", snapshot.revision);
-    }
     content_signature("s", |hasher| {
         snapshot.sung.len().hash(hasher);
         for item in &snapshot.sung {
@@ -1589,9 +1635,6 @@ fn library_tags_signature(snapshot: &ConsoleSnapshot) -> String {
 }
 
 fn danmaku_signature(snapshot: &ConsoleSnapshot) -> String {
-    if snapshot.revision != 0 {
-        return revision_signature("d", snapshot.revision);
-    }
     content_signature("d", |hasher| {
         snapshot.danmaku_events.len().hash(hasher);
         for event in &snapshot.danmaku_events {
@@ -1606,15 +1649,6 @@ fn danmaku_signature(snapshot: &ConsoleSnapshot) -> String {
 
 fn stats_signature(snapshot: &ConsoleSnapshot) -> String {
     let statistics = &snapshot.statistics;
-    if snapshot.revision != 0 {
-        return format!(
-            "st:r{}:{}:{}:{}",
-            snapshot.revision,
-            statistics.week_start_ms,
-            statistics.week_end_ms,
-            statistics.week_label
-        );
-    }
     content_signature("st", |hasher| {
         statistics.week_start_ms.hash(hasher);
         statistics.week_end_ms.hash(hasher);
@@ -1640,9 +1674,6 @@ fn stats_signature(snapshot: &ConsoleSnapshot) -> String {
 }
 
 fn sessions_signature(snapshot: &ConsoleSnapshot) -> String {
-    if snapshot.revision != 0 {
-        return revision_signature("ss", snapshot.revision);
-    }
     content_signature("ss", |hasher| {
         snapshot.sessions.len().hash(hasher);
         for session in &snapshot.sessions {
@@ -1772,6 +1803,23 @@ mod tests {
         assert_eq!(ticked_signatures.danmaku, changed_signatures.danmaku);
         assert_eq!(ticked_signatures.stats, changed_signatures.stats);
         assert_eq!(ticked_signatures.sessions, changed_signatures.sessions);
+
+        view["state"]["suspended"] = json!([{
+            "itemId": "q9",
+            "kind": "song",
+            "value": "稻香",
+            "title": "稻香"
+        }]);
+        let held = build_snapshot(&view, &SongLibrary::default());
+        let held_signatures = model_signatures(&held, "");
+        assert_ne!(changed_signatures.suspended, held_signatures.suspended);
+        assert_eq!(changed_signatures.queue, held_signatures.queue);
+        let rows = suspended_rows(&held);
+        assert_eq!(rows.row_count(), 1);
+        assert_eq!(rows.row_data(0).unwrap().title, "稻香");
+        assert!(!rows.row_data(0).unwrap().current);
+        assert!(!rows.row_data(0).unwrap().can_up);
+        assert!(!rows.row_data(0).unwrap().can_down);
     }
 
     #[test]
@@ -1893,7 +1941,7 @@ mod tests {
     }
 
     #[test]
-    fn revision_fast_path_rebuilds_only_affected_domains() {
+    fn content_signatures_ignore_revision_and_isolate_domains() {
         let view = json!({
             "revision": 7,
             "libraryRevision": 3,
@@ -1909,7 +1957,7 @@ mod tests {
         });
         let snapshot = build_snapshot(&view, &SongLibrary::default());
         let base = model_signatures(&snapshot, "");
-        assert_eq!(base.queue, "q:r7");
+        assert!(base.queue.starts_with("q:"));
         assert_eq!(base.library_tags, "lt:r3");
 
         let mut same_revision_view = view.clone();
@@ -1918,7 +1966,15 @@ mod tests {
             &build_snapshot(&same_revision_view, &SongLibrary::default()),
             "",
         );
-        assert_eq!(base, same_revision);
+        assert_ne!(base.queue, same_revision.queue);
+        assert_eq!(base.pending, same_revision.pending);
+        assert_eq!(base.workflow, same_revision.workflow);
+        assert_eq!(base.sung, same_revision.sung);
+        assert_eq!(base.danmaku, same_revision.danmaku);
+        assert_eq!(base.stats, same_revision.stats);
+        assert_eq!(base.sessions, same_revision.sessions);
+        assert_eq!(base.library, same_revision.library);
+        assert_eq!(base.library_tags, same_revision.library_tags);
 
         let mut next_revision_view = view.clone();
         next_revision_view["revision"] = json!(8);
@@ -1926,15 +1982,7 @@ mod tests {
             &build_snapshot(&next_revision_view, &SongLibrary::default()),
             "",
         );
-        assert_ne!(base.queue, next_revision.queue);
-        assert_ne!(base.pending, next_revision.pending);
-        assert_ne!(base.workflow, next_revision.workflow);
-        assert_ne!(base.sung, next_revision.sung);
-        assert_ne!(base.danmaku, next_revision.danmaku);
-        assert_ne!(base.stats, next_revision.stats);
-        assert_ne!(base.sessions, next_revision.sessions);
-        assert_eq!(base.library, next_revision.library);
-        assert_eq!(base.library_tags, next_revision.library_tags);
+        assert_eq!(base, next_revision);
 
         let mut next_library_view = view.clone();
         next_library_view["libraryRevision"] = json!(4);

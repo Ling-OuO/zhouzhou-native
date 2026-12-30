@@ -20,7 +20,10 @@ pub use blindbox::{
     candidates, draw_with_rng, fuzzy, matches_tag, next_id, norm, parse_bulk, DrawOutcome,
     RandomSource,
 };
-pub use danmaku::{parse_command, DanmakuInput, DanmakuRouter, Decision, ParsedCommand};
+pub use danmaku::{
+    parse_command, parse_hold_command, DanmakuInput, DanmakuRouter, Decision, HoldCommand,
+    ParsedCommand,
+};
 pub use overlay_scene::{build_walkman_scene, SceneRect, WalkmanScene};
 pub use recap::recap_markdown;
 pub use reducer::{

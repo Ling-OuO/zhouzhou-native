@@ -247,6 +247,7 @@ pub struct ConsoleSnapshot {
     pub status_detail: String,
     pub session_id: String,
     pub revision: u64,
+    pub state_revision: u64,
     pub library_revision: u64,
     pub has_started: bool,
     pub is_live: bool,
@@ -272,6 +273,7 @@ pub struct ConsoleSnapshot {
     pub break_text: String,
     pub current: Option<CurrentItem>,
     pub queue: Vec<QueueItemData>,
+    pub suspended: Vec<QueueItemData>,
     pub pending: Vec<PendingItemData>,
     pub sung: Vec<SungItemData>,
     pub library: Arc<[LibraryItemData]>,
@@ -388,8 +390,53 @@ pub(crate) fn build_snapshot_with_library_items(
     library: &SongLibrary,
     library_items: Arc<[LibraryItemData]>,
 ) -> ConsoleSnapshot {
-    let state = view.get("state").unwrap_or(&Value::Null);
-    let timers = view.get("timers").unwrap_or(&Value::Null);
+    build_snapshot_from_view(&SnapshotView::from_view(view), library, library_items)
+}
+
+pub(crate) struct SnapshotView<'a> {
+    pub state: &'a Value,
+    pub timers: &'a Value,
+    pub last: &'a Value,
+    pub danmaku: &'a Value,
+    pub workflow: &'a Value,
+    pub walkman: &'a Value,
+    pub revision: u64,
+    pub state_revision: u64,
+    pub library_revision: u64,
+    pub server_time: i64,
+}
+
+impl<'a> SnapshotView<'a> {
+    pub fn from_view(view: &'a Value) -> Self {
+        static NULL: Value = Value::Null;
+        SnapshotView {
+            state: view.get("state").unwrap_or(&NULL),
+            timers: view.get("timers").unwrap_or(&NULL),
+            last: view.get("last").unwrap_or(&NULL),
+            danmaku: view.get("danmaku").unwrap_or(&NULL),
+            workflow: view.get("workflow").unwrap_or(&NULL),
+            walkman: view.pointer("/render/walkman").unwrap_or(&NULL),
+            revision: view.get("revision").and_then(Value::as_u64).unwrap_or(0),
+            state_revision: view
+                .get("stateRevision")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            library_revision: view
+                .get("libraryRevision")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            server_time: view.get("serverTime").and_then(Value::as_i64).unwrap_or(0),
+        }
+    }
+}
+
+pub(crate) fn build_snapshot_from_view(
+    view: &SnapshotView<'_>,
+    library: &SongLibrary,
+    library_items: Arc<[LibraryItemData]>,
+) -> ConsoleSnapshot {
+    let state = view.state;
+    let timers = view.timers;
 
     let started_at = state.get("startedAt").and_then(Value::as_i64).unwrap_or(0);
     let ended_at = state.get("endedAt").and_then(Value::as_i64).unwrap_or(0);
@@ -413,17 +460,28 @@ pub(crate) fn build_snapshot_with_library_items(
         .unwrap_or(false);
 
     let current = state.get("current").and_then(parse_current_item);
-    let queue_values = state
-        .get("queue")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let queue_len = queue_values.len();
+    let queue_values = state.get("queue").and_then(Value::as_array);
+    let queue_len = queue_values.map(Vec::len).unwrap_or(0);
     let queue = queue_values
-        .iter()
-        .enumerate()
-        .map(|(index, value)| parse_queue_item(value, index, queue_len))
-        .collect::<Vec<_>>();
+        .map(|values| {
+            values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| parse_queue_item(value, index, queue_len))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let suspended = state
+        .get("suspended")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| parse_suspended_item(value, index))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let pending = state
         .get("pending")
         .and_then(Value::as_array)
@@ -436,18 +494,18 @@ pub(crate) fn build_snapshot_with_library_items(
         })
         .unwrap_or_default();
     let pending_count = pending.len() as i32;
-    let sung_values = state
-        .get("sung")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let sung_len = sung_values.len();
+    let sung_values = state.get("sung").and_then(Value::as_array);
+    let sung_len = sung_values.map(Vec::len).unwrap_or(0);
     let sung = sung_values
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(index, value)| parse_sung_item(value, index))
-        .collect::<Vec<_>>();
+        .map(|values| {
+            values
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(index, value)| parse_sung_item(value, index))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
 
     let wall_ms = timer_value(timers, "wallMs");
     let song_ms = timer_value(timers, "songMs");
@@ -467,9 +525,9 @@ pub(crate) fn build_snapshot_with_library_items(
     let settings_value = state.get("settings").unwrap_or(&Value::Null);
     let settings = parse_settings(settings_value);
     let room_id = settings.room_id.clone();
-    let danmaku = view.get("danmaku").unwrap_or(&Value::Null);
+    let danmaku = view.danmaku;
     let danmaku_events = parse_danmaku_events(danmaku);
-    let workflow = parse_workflow(view.get("workflow").unwrap_or(&Value::Null));
+    let workflow = parse_workflow(view.workflow);
     let (danmaku_status_label, danmaku_status_detail) = if room_id.trim().is_empty() {
         (
             danmaku
@@ -497,8 +555,8 @@ pub(crate) fn build_snapshot_with_library_items(
                 .unwrap_or_else(|| format!("房间 {room_id} · 正在连接 SDK")),
         )
     };
-    let overlay = parse_overlay(view, state, timers);
-    let restore = parse_restore(view.get("last"));
+    let overlay = parse_overlay(view.walkman, state, timers);
+    let restore = parse_restore(Some(view.last));
 
     let f1_label = if is_singing {
         "完成当前歌曲"
@@ -521,11 +579,9 @@ pub(crate) fn build_snapshot_with_library_items(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        revision: view.get("revision").and_then(Value::as_u64).unwrap_or(0),
-        library_revision: view
-            .get("libraryRevision")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        revision: view.revision,
+        state_revision: view.state_revision,
+        library_revision: view.library_revision,
         has_started,
         is_live,
         is_ended,
@@ -563,13 +619,14 @@ pub(crate) fn build_snapshot_with_library_items(
         break_text: format_duration(break_ms),
         current,
         queue,
+        suspended,
         pending,
         sung,
         library: library_items,
         restore,
         settings,
         overlay,
-        server_time: view.get("serverTime").and_then(Value::as_i64).unwrap_or(0),
+        server_time: view.server_time,
         start_button_label: if is_ended {
             "开始新场次".to_string()
         } else {
@@ -1100,6 +1157,14 @@ fn parse_queue_item(value: &Value, index: usize, len: usize) -> QueueItemData {
     }
 }
 
+fn parse_suspended_item(value: &Value, index: usize) -> QueueItemData {
+    let mut item = parse_queue_item(value, index, 0);
+    item.is_current = false;
+    item.can_move_up = false;
+    item.can_move_down = false;
+    item
+}
+
 struct ParsedItem {
     id: String,
     kind_key: String,
@@ -1286,7 +1351,7 @@ fn parse_restore(value: Option<&Value>) -> Option<RestoreSummary> {
     })
 }
 
-fn parse_overlay(view: &Value, state: &Value, timers: &Value) -> OverlaySnapshot {
+fn parse_overlay(walkman_scene: &Value, state: &Value, timers: &Value) -> OverlaySnapshot {
     let layout = state.pointer("/settings/layout").unwrap_or(&Value::Null);
     let panel = layout.get("panel").unwrap_or(&Value::Null);
     let reveal = layout.get("reveal").unwrap_or(&Value::Null);
@@ -1328,10 +1393,11 @@ fn parse_overlay(view: &Value, state: &Value, timers: &Value) -> OverlaySnapshot
         ambient_on: bool_value(ambient, "on", false),
         ambient_kind: string_value(ambient, "kind", "snow"),
         layout: layout.clone(),
-        walkman_scene: view
-            .pointer("/render/walkman")
-            .cloned()
-            .unwrap_or_else(|| json!({})),
+        walkman_scene: if walkman_scene.is_null() {
+            json!({})
+        } else {
+            walkman_scene.clone()
+        },
         state: state.clone(),
         timers: timers.clone(),
     }
@@ -1628,6 +1694,35 @@ mod tests {
         assert!(snapshot.queue[0].editable);
         assert!(!snapshot.queue[1].editable);
         assert!(snapshot.queue[2].editable);
+    }
+
+    #[test]
+    fn snapshot_parses_suspended_items_separately_from_queue() {
+        let view = json!({
+            "state": {
+                "queue": [{"itemId": "q1", "kind": "song", "value": "晴天", "title": "晴天"}],
+                "suspended": [
+                    {"itemId": "q2", "kind": "song", "value": "稻香", "title": "稻香", "nick": "小舟", "suspendedAt": 500},
+                    {"itemId": "q3", "kind": "blindbox", "value": "流行", "title": ""}
+                ],
+                "pending": [],
+                "sung": [],
+                "settings": {}
+            },
+            "timers": {"wallMs": 0, "songMs": 0, "totalMs": 0, "breakMs": 0},
+            "last": null,
+            "serverTime": 1
+        });
+        let snapshot = build_snapshot(&view, &SongLibrary::default());
+        assert_eq!(snapshot.queue.len(), 1);
+        assert_eq!(snapshot.suspended.len(), 2);
+        assert_eq!(snapshot.suspended[0].title, "稻香");
+        assert_eq!(snapshot.suspended[0].meta, "点歌：小舟");
+        assert!(!snapshot.suspended[0].is_current);
+        assert!(!snapshot.suspended[0].can_move_up);
+        assert!(!snapshot.suspended[0].can_move_down);
+        assert_eq!(snapshot.suspended[1].title, "待揭晓 · 流行");
+        assert!(!snapshot.suspended[1].editable);
     }
 
     #[test]

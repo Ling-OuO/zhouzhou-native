@@ -18,8 +18,8 @@ use crate::hotkeys::{
     HotkeyRegistry,
 };
 use crate::model::{
-    build_library_items, build_snapshot_with_library_items, parse_danmaku_events,
-    snapshot_sessions, snapshot_statistics, ConsoleSnapshot, LibraryItemData,
+    build_library_items, build_snapshot_from_view, snapshot_sessions, snapshot_statistics,
+    ConsoleSnapshot, LibraryItemData, SnapshotView,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,41 +322,32 @@ impl ConsoleBackend {
             .read()
             .ok()
             .and_then(|cache| cache.clone());
-        let (
-            view,
-            library,
-            stats,
-            last_danmaku,
-            danmaku_status,
-            statistics,
-            sessions,
-            library_revision,
-        ) = self.read_runtime(|runtime| {
-            let view = runtime.view(now_ms);
-            let library_revision = runtime.library_revision();
-            let library = if cached_library
-                .as_ref()
-                .is_some_and(|cache| cache.revision == library_revision)
-            {
-                None
-            } else {
-                Some(Arc::new(runtime.library().clone()))
-            };
-            let statistics = runtime.statistics(now_ms).ok();
-            let sessions = runtime
-                .managed_sessions(now_ms)
-                .unwrap_or_else(|_| vec![runtime.current_session(now_ms)]);
-            (
-                view,
-                library,
-                runtime.danmaku_stats(),
-                runtime.last_danmaku_at().clone(),
-                runtime.danmaku_status().clone(),
-                statistics,
-                sessions,
-                library_revision,
-            )
-        });
+        let (parts, library, stats, last_danmaku, statistics, sessions, library_revision) = self
+            .read_runtime(|runtime| {
+                let parts = runtime.view_parts(now_ms);
+                let library_revision = runtime.library_revision();
+                let library = if cached_library
+                    .as_ref()
+                    .is_some_and(|cache| cache.revision == library_revision)
+                {
+                    None
+                } else {
+                    Some(Arc::new(runtime.library().clone()))
+                };
+                let statistics = runtime.statistics(now_ms).ok();
+                let sessions = runtime
+                    .managed_sessions(now_ms)
+                    .unwrap_or_else(|_| vec![runtime.current_session(now_ms)]);
+                (
+                    parts,
+                    library,
+                    runtime.danmaku_stats(),
+                    runtime.last_danmaku_at().clone(),
+                    statistics,
+                    sessions,
+                    library_revision,
+                )
+            });
         let cached_library = match (library, cached_library) {
             (Some(library), _) => {
                 let entry = CachedLibrary {
@@ -393,8 +384,20 @@ impl ConsoleBackend {
                 entry
             }
         };
-        let mut snapshot = build_snapshot_with_library_items(
-            &view,
+        let slices = SnapshotView {
+            state: &parts.state,
+            timers: &parts.timers,
+            last: &parts.last,
+            danmaku: &parts.danmaku,
+            workflow: &parts.workflow,
+            walkman: &parts.walkman,
+            revision: parts.revision,
+            state_revision: parts.state_revision,
+            library_revision: parts.library_revision,
+            server_time: parts.server_time,
+        };
+        let mut snapshot = build_snapshot_from_view(
+            &slices,
             cached_library.library.as_ref(),
             Arc::clone(&cached_library.items),
         );
@@ -413,6 +416,7 @@ impl ConsoleBackend {
             .unwrap_or(i64::from(snapshot.pending_count))
             .clamp(0, i64::from(i32::MAX)) as i32;
         snapshot.danmaku_last_at = last_danmaku.values().copied().max().unwrap_or(0);
+        let danmaku_status: &Value = &parts.danmaku;
         snapshot.danmaku_last_message = danmaku_status
             .get("lastMessage")
             .and_then(Value::as_str)
@@ -437,7 +441,6 @@ impl ConsoleBackend {
         if let Some(detail) = danmaku_status.get("detail").and_then(Value::as_str) {
             snapshot.danmaku_status_detail = detail.to_string();
         }
-        snapshot.danmaku_events = parse_danmaku_events(&danmaku_status);
         Ok(snapshot)
     }
 
@@ -546,6 +549,26 @@ impl ConsoleBackend {
         let item_id = required_text(item_id, "队列项目编号")?;
         self.perform("removeItem", json!({"itemId": item_id}), now_ms)?;
         Ok(receipt("removeItem", "已从队列移除"))
+    }
+
+    pub fn suspend_queue_item(
+        &self,
+        item_id: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let item_id = required_text(item_id, "队列项目编号")?;
+        self.perform("suspendItem", json!({"itemId": item_id}), now_ms)?;
+        Ok(receipt("suspendItem", "已挂起，等待恢复"))
+    }
+
+    pub fn resume_queue_item(
+        &self,
+        item_id: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let item_id = required_text(item_id, "队列项目编号")?;
+        self.perform("resumeItem", json!({"itemId": item_id}), now_ms)?;
+        Ok(receipt("resumeItem", "已恢复到队列末尾"))
     }
 
     pub fn move_queue_item(

@@ -454,6 +454,7 @@ fn accumulate_session(
     let undone = undone_sequences(events);
     let mut pending: Vec<Request> = Vec::new();
     let mut queue: Vec<QueueItem> = Vec::new();
+    let mut suspended: Vec<QueueItem> = Vec::new();
 
     for event in events {
         let weekly = event.t >= window.start_ms && event.t < window.end_ms;
@@ -520,7 +521,11 @@ fn accumulate_session(
             "queue_rename" => {
                 let item_id = string_field(&event.p, "itemId");
                 let title = js::slice_utf16(&string_field(&event.p, "title"), 60);
-                if let Some(item) = queue.iter_mut().find(|item| item.item_id == item_id) {
+                if let Some(item) = queue
+                    .iter_mut()
+                    .chain(suspended.iter_mut())
+                    .find(|item| item.item_id == item_id)
+                {
                     if item.kind == ItemKind::Song {
                         if let Some(old_title) = item.request_title.clone() {
                             aggregate.transfer_request_title(
@@ -543,9 +548,27 @@ fn accumulate_session(
             "queue_remove" => {
                 let item_id = string_field(&event.p, "itemId");
                 queue.retain(|item| item.item_id != item_id);
+                suspended.retain(|item| item.item_id != item_id);
             }
             // 与 reducer 一致，itemIds 是清空时的队列快照，待审核请求仍可通过。
-            "queue_clear" => queue.clear(),
+            "queue_clear" => {
+                queue.clear();
+                suspended.clear();
+            }
+            "queue_suspend" => {
+                let item_id = string_field(&event.p, "itemId");
+                if let Some(index) = queue.iter().position(|item| item.item_id == item_id) {
+                    let item = queue.remove(index);
+                    suspended.push(item);
+                }
+            }
+            "queue_resume" => {
+                let item_id = string_field(&event.p, "itemId");
+                if let Some(index) = suspended.iter().position(|item| item.item_id == item_id) {
+                    let item = suspended.remove(index);
+                    queue.push(item);
+                }
+            }
             "queue_move" => {
                 let item_id = string_field(&event.p, "itemId");
                 if let Some(index) = queue.iter().position(|item| item.item_id == item_id) {
@@ -1088,6 +1111,41 @@ mod tests {
         assert_eq!(song(&restored, "乙").unwrap().sung, 1);
         events.push(event(9, 180, "undo", json!({"targetSeq":8})));
         assert_eq!(compute(&[], "s1", &events), advanced);
+    }
+
+    #[test]
+    fn suspended_song_resumes_to_tail_and_keeps_request_attribution() {
+        let events = vec![
+            event(
+                1,
+                100,
+                "request_auto",
+                json!({"requestId":"a","nick":"小舟","value":"甲"}),
+            ),
+            event(2, 110, "queue_add", json!({"value":"乙"})),
+            event(3, 120, "song_start", json!({"itemId":"q_1"})),
+            event(4, 130, "queue_suspend", json!({"itemId":"q_1"})),
+            event(5, 140, "song_start", json!({"itemId":"q_2"})),
+            event(
+                6,
+                150,
+                "song_finish",
+                json!({"itemId":"q_2","nextItemId":null}),
+            ),
+            event(7, 160, "queue_resume", json!({"itemId":"q_1"})),
+            event(8, 170, "song_start", json!({"itemId":"q_1"})),
+            event(
+                9,
+                180,
+                "song_finish",
+                json!({"itemId":"q_1","nextItemId":null}),
+            ),
+        ];
+        let stats = compute(&[], "s1", &events);
+        assert_eq!(stats.total_sung, 2);
+        assert_eq!(fan(&stats, "小舟").unwrap().sung, 1);
+        assert_eq!(song(&stats, "甲").unwrap().sung, 1);
+        assert_eq!(song(&stats, "乙").unwrap().sung, 1);
     }
 
     #[test]

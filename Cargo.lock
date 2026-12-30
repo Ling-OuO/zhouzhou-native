@@ -6736,7 +6736,7 @@ dependencies = [
 
 [[package]]
 name = "zhouzhou-application"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "rand 0.9.5",
@@ -6748,7 +6748,7 @@ dependencies = [
 
 [[package]]
 name = "zhouzhou-configuration"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -6757,7 +6757,7 @@ dependencies = [
 
 [[package]]
 name = "zhouzhou-danmaku-interface"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6771,7 +6771,7 @@ dependencies = [
 
 [[package]]
 name = "zhouzhou-desktop-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "image",
@@ -6786,7 +6786,7 @@ dependencies = [
 
 [[package]]
 name = "zhouzhou-domain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -6798,7 +6798,7 @@ dependencies = [
 
 [[package]]
 name = "zhouzhou-douyin-sdk-adapter"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "douyin-live-sdk",
  "serde",
@@ -6808,7 +6808,7 @@ dependencies = [
 
 [[package]]
 name = "zhouzhou-dyhub-adapter"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6828,7 +6828,7 @@ dependencies = [
 
 [[package]]
 name = "zhouzhou-event-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -6839,7 +6839,7 @@ dependencies = [
 
 [[package]]
 name = "zhouzhou-native"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum 0.8.9",
  "douyin-live-sdk",
@@ -6862,7 +6862,7 @@ dependencies = [
 
 [[package]]
 name = "zhouzhou-obs-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6878,7 +6878,7 @@ dependencies = [
 
 [[package]]
 name = "zhouzhou-overlay-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-stream",
  "axum 0.8.9",
@@ -6902,7 +6902,7 @@ dependencies = [
 
 [[package]]
 name = "zhouzhou-platform-windows"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows",
 ]

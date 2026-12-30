@@ -585,6 +585,12 @@ fn accumulate_session(
             }
             // 跳过或完成时，nextItemId 只表示下一首开唱，本次只消费队首。
             "song_skip" => {
+                let item_id = string_field(&event.p, "itemId");
+                if !item_id.is_empty()
+                    && queue.first().map(|item| item.item_id.as_str()) != Some(item_id.as_str())
+                {
+                    continue;
+                }
                 if !queue.is_empty() {
                     queue.remove(0);
                 }
@@ -596,6 +602,12 @@ fn accumulate_session(
                 }
             }
             "song_finish" => {
+                let item_id = string_field(&event.p, "itemId");
+                if !item_id.is_empty()
+                    && queue.first().map(|item| item.item_id.as_str()) != Some(item_id.as_str())
+                {
+                    continue;
+                }
                 if queue.is_empty() {
                     continue;
                 }
@@ -1111,6 +1123,26 @@ mod tests {
         assert_eq!(song(&restored, "乙").unwrap().sung, 1);
         events.push(event(9, 180, "undo", json!({"targetSeq":8})));
         assert_eq!(compute(&[], "s1", &events), advanced);
+    }
+
+    #[test]
+    fn stale_finish_and_skip_do_not_consume_the_wrong_song() {
+        let mut events = vec![
+            event(1, 100, "queue_add", json!({"itemId":"q_1","value":"甲"})),
+            event(2, 110, "queue_add", json!({"itemId":"q_2","value":"乙"})),
+            event(3, 120, "song_start", json!({"itemId":"q_1"})),
+            event(4, 130, "song_finish", json!({"itemId":"q_old"})),
+            event(5, 140, "song_skip", json!({"itemId":"q_old"})),
+        ];
+        let stale = compute(&[], "s1", &events);
+        assert_eq!(stale.total_sung, 0);
+        assert!(stale.songs.is_empty());
+
+        events.push(event(6, 150, "song_finish", json!({"itemId":"q_1"})));
+        let stats = compute(&[], "s1", &events);
+        assert_eq!(stats.total_sung, 1);
+        assert_eq!(song(&stats, "甲").unwrap().sung, 1);
+        assert!(song(&stats, "乙").is_none());
     }
 
     #[test]

@@ -119,6 +119,7 @@ pub struct ServerEvent {
 pub struct ViewParts {
     pub state: Arc<Value>,
     pub timers: Value,
+    pub playback: Value,
     pub last: Value,
     pub danmaku: Arc<Value>,
     pub workflow: Arc<Value>,
@@ -135,6 +136,7 @@ struct ViewRef<'a> {
     danmaku: &'a Value,
     last: &'a Value,
     library_revision: u64,
+    playback: &'a Value,
     render: ViewRenderRef<'a>,
     revision: u64,
     server_time: i64,
@@ -206,6 +208,33 @@ struct CachedSessionEntries {
     base_now: i64,
     entries: Vec<(ManagedSession, Vec<StoredEvent>)>,
     fallback_created: Vec<usize>,
+}
+
+pub const IDEMPOTENCY_TTL_MS: i64 = 5 * 60 * 1000;
+const IDEMPOTENCY_META_KEY: &str = "_idempotency";
+const MAX_IDEMPOTENCY_KEY_CHARS: usize = 128;
+
+#[derive(Clone, Debug)]
+struct IdempotencyEntry {
+    action: String,
+    fingerprint: String,
+    at: i64,
+    seq: i64,
+    response: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IdempotencyMeta {
+    key: String,
+    action: String,
+    fingerprint: String,
+    at: i64,
+    session_id: String,
+    #[serde(default)]
+    event_seqs: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    response: Option<Value>,
 }
 
 struct BuiltSession {
@@ -356,6 +385,7 @@ pub struct CoreRuntime {
     random: Box<dyn RandomSource + Send>,
     last_action_at: Option<i64>,
     last_danmaku_at: HashMap<String, i64>,
+    idempotency: HashMap<String, IdempotencyEntry>,
     danmaku_stats: Map<String, Value>,
     dedup_dropped: u64,
     danmaku_status: Arc<Value>,
@@ -429,6 +459,164 @@ fn restored_from_events(events: &[StoredEvent]) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
+}
+
+fn normalize_idempotency_key(key: Option<&str>) -> Result<Option<String>, String> {
+    let Some(key) = key else {
+        return Ok(None);
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        return Ok(None);
+    }
+    if key.chars().count() > MAX_IDEMPOTENCY_KEY_CHARS {
+        return Err("idempotency key is too long".to_string());
+    }
+    Ok(Some(key.to_string()))
+}
+
+fn take_idempotency_key_from_args(args: &mut Value) -> Option<String> {
+    let object = args.as_object_mut()?;
+    match object.remove("idempotencyKey")? {
+        Value::String(key) => Some(key),
+        _ => None,
+    }
+}
+
+fn resolve_idempotency_key(
+    explicit: Option<&str>,
+    from_args: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(key) = normalize_idempotency_key(explicit)? {
+        return Ok(Some(key));
+    }
+    normalize_idempotency_key(from_args)
+}
+
+fn write_canonical_json(value: &Value, output: &mut String) {
+    match value {
+        Value::Null => output.push_str("null"),
+        Value::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
+        Value::Number(value) => output.push_str(&value.to_string()),
+        Value::String(value) => {
+            output.push_str(&serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string()));
+        }
+        Value::Array(values) => {
+            output.push('[');
+            for (index, value) in values.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                write_canonical_json(value, output);
+            }
+            output.push(']');
+        }
+        Value::Object(values) => {
+            let mut entries: Vec<_> = values.iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(right.0));
+            output.push('{');
+            for (index, (key, value)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                output.push_str(&serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string()));
+                output.push(':');
+                write_canonical_json(value, output);
+            }
+            output.push('}');
+        }
+    }
+}
+
+fn action_fingerprint(name: &str, args: &Value) -> String {
+    let mut canonical = String::new();
+    write_canonical_json(args, &mut canonical);
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in name
+        .as_bytes()
+        .iter()
+        .copied()
+        .chain(std::iter::once(0))
+        .chain(canonical.bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn attach_idempotency_meta(event: &mut StoredEvent, meta: &IdempotencyMeta) {
+    if !event.p.is_object() {
+        event.p = json!({});
+    }
+    if let Some(object) = event.p.as_object_mut() {
+        object.insert(
+            IDEMPOTENCY_META_KEY.to_string(),
+            serde_json::to_value(meta).unwrap_or(Value::Null),
+        );
+    }
+}
+
+fn strip_idempotency_meta(mut event: StoredEvent) -> StoredEvent {
+    if let Some(object) = event.p.as_object_mut() {
+        object.remove(IDEMPOTENCY_META_KEY);
+    }
+    event
+}
+
+fn idempotency_entries_from_events(
+    session_id: &str,
+    events: &[StoredEvent],
+) -> HashMap<String, IdempotencyEntry> {
+    let by_seq: HashMap<i64, &StoredEvent> =
+        events.iter().map(|event| (event.seq, event)).collect();
+    let mut entries: HashMap<String, IdempotencyEntry> = HashMap::new();
+    for event in events {
+        let Some(raw_meta) = event.p.get(IDEMPOTENCY_META_KEY) else {
+            continue;
+        };
+        let Ok(meta) = serde_json::from_value::<IdempotencyMeta>(raw_meta.clone()) else {
+            continue;
+        };
+        if meta.session_id != session_id {
+            continue;
+        }
+        let response = if let Some(response) = meta.response.clone() {
+            response
+        } else {
+            let mut stored = Vec::with_capacity(meta.event_seqs.len());
+            let mut complete = true;
+            for seq in &meta.event_seqs {
+                if let Some(found) = by_seq.get(seq) {
+                    stored.push(strip_idempotency_meta((*found).clone()));
+                } else {
+                    complete = false;
+                    break;
+                }
+            }
+            if !complete {
+                continue;
+            }
+            json!({"ok": true, "events": stored})
+        };
+        let replace = match entries.get(&meta.key) {
+            Some(existing) => (meta.at, event.seq) >= (existing.at, existing.seq),
+            None => true,
+        };
+        if replace {
+            entries.insert(
+                meta.key.clone(),
+                IdempotencyEntry {
+                    action: meta.action,
+                    fingerprint: meta.fingerprint,
+                    at: meta.at,
+                    seq: event.seq,
+                    response,
+                },
+            );
+        }
+    }
+    entries
 }
 
 fn workflow_string(value: &Value, key: &str) -> String {
@@ -729,27 +917,39 @@ fn workflow_snapshot_from_events(
                 }
             }
             "song_start" | "song_resing" => {
+                let starting = kind == "song_start";
                 let item_id = workflow_optional_string(payload, "itemId").or_else(|| {
                     items
                         .iter()
-                        .rev()
-                        .find(|item| item.status == "accepted")
+                        .find(|item| item.status == if starting { "accepted" } else { "playing" })
                         .map(|item| item.item_id.clone())
                 });
                 if let Some(item_id) = item_id {
                     if let Some(index) = workflow_find_item_index(&items, &by_item_id, &item_id) {
-                        workflow_set_status(&mut items[index], "playing", event.t, None);
+                        let eligible =
+                            items[index].status == if starting { "accepted" } else { "playing" };
+                        if eligible {
+                            workflow_set_status(&mut items[index], "playing", event.t, None);
+                        }
                     }
                 }
             }
             "song_finish" | "song_skip" => {
                 let skipping = kind == "song_skip";
                 let current_index = match workflow_optional_string(payload, "itemId") {
-                    Some(id) => workflow_find_item_index(&items, &by_item_id, &id),
+                    Some(id) => {
+                        workflow_find_item_index(&items, &by_item_id, &id).filter(|index| {
+                            let status = items[*index].status.as_str();
+                            if skipping {
+                                matches!(status, "playing" | "accepted")
+                            } else {
+                                status == "playing"
+                            }
+                        })
+                    }
                     None => items
                         .iter()
                         .enumerate()
-                        .rev()
                         .find(|(_, item)| {
                             item.status == "playing" || (skipping && item.status == "accepted")
                         })
@@ -758,10 +958,19 @@ fn workflow_snapshot_from_events(
                 if let Some(index) = current_index {
                     let status = if skipping { "skipped" } else { "completed" };
                     workflow_set_status(&mut items[index], status, event.t, None);
-                }
-                if let Some(next_id) = payload.get("nextItemId").and_then(Value::as_str) {
-                    if let Some(index) = workflow_find_item_index(&items, &by_item_id, next_id) {
-                        workflow_set_status(&mut items[index], "playing", event.t, None);
+                    if let Some(next_id) = payload.get("nextItemId").and_then(Value::as_str) {
+                        if let Some(next_index) =
+                            workflow_find_item_index(&items, &by_item_id, next_id)
+                        {
+                            if next_index != index && items[next_index].status == "accepted" {
+                                workflow_set_status(
+                                    &mut items[next_index],
+                                    "playing",
+                                    event.t,
+                                    None,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1112,6 +1321,16 @@ pub fn fold_total_ms(events: &[StoredEvent]) -> i64 {
                 pause_start = None;
             }
             "song_finish" | "song_skip" | "queue_clear" => {
+                if event.kind != "queue_clear" {
+                    if let (Some(event_item), Some(current)) = (
+                        event.p.get("itemId").and_then(Value::as_str),
+                        current_item.as_deref(),
+                    ) {
+                        if event_item != current {
+                            continue;
+                        }
+                    }
+                }
                 if event.kind == "song_finish" {
                     if let Some(started) = started_at {
                         accumulated += (pause_start.unwrap_or(t) - started - paused_acc).max(0);
@@ -1128,9 +1347,18 @@ pub fn fold_total_ms(events: &[StoredEvent]) -> i64 {
                 pause_start = None;
             }
             "song_resing" => {
-                if let Some(started) = started_at {
-                    accumulated += (pause_start.unwrap_or(t) - started - paused_acc).max(0);
+                let Some(started) = started_at else {
+                    continue;
+                };
+                if let (Some(event_item), Some(current)) = (
+                    event.p.get("itemId").and_then(Value::as_str),
+                    current_item.as_deref(),
+                ) {
+                    if event_item != current {
+                        continue;
+                    }
                 }
+                accumulated += (pause_start.unwrap_or(t) - started - paused_acc).max(0);
                 started_at = Some(t);
                 if let Some(item_id) = event.p.get("itemId").and_then(Value::as_str) {
                     current_item = Some(item_id.to_string());
@@ -1331,6 +1559,7 @@ impl CoreRuntime {
             danmaku_stats.insert(key.to_string(), json!(0));
         }
         danmaku_stats.insert("lastDecision".to_string(), Value::Null);
+        let idempotency = idempotency_entries_from_events(&session_id, &events);
         Self {
             settings,
             defaults,
@@ -1342,6 +1571,7 @@ impl CoreRuntime {
             random,
             last_action_at: None,
             last_danmaku_at: HashMap::new(),
+            idempotency,
             danmaku_stats,
             dedup_dropped: 0,
             danmaku_status: Arc::new(json!({
@@ -1457,6 +1687,7 @@ impl CoreRuntime {
         self.events = events;
         self.session_id = session_id;
         self.last = last;
+        self.idempotency = idempotency_entries_from_events(&self.session_id, &self.events);
         self.mark_dirty(true);
     }
 
@@ -1711,6 +1942,7 @@ impl CoreRuntime {
     pub fn view_parts(&self, now: i64) -> ViewParts {
         let state = self.state_arc();
         let timers = serde_json::to_value(derive_timers(&state, now)).unwrap_or(Value::Null);
+        let playback = serde_json::to_value(state.playback_confirmation()).unwrap_or(Value::Null);
         let state_value = self.view_state_value_arc();
         let empty_layout = json!({});
         let layout = state.settings.get("layout").unwrap_or(&empty_layout);
@@ -1719,6 +1951,7 @@ impl CoreRuntime {
         ViewParts {
             state: state_value,
             timers,
+            playback,
             last: self.last_value(),
             danmaku: Arc::clone(&self.danmaku_status),
             workflow,
@@ -1737,6 +1970,7 @@ impl CoreRuntime {
         let mut view = Map::with_capacity(10);
         view.insert("state".to_string(), (*parts.state).clone());
         view.insert("timers".to_string(), parts.timers);
+        view.insert("playback".to_string(), parts.playback);
         view.insert("last".to_string(), parts.last);
         view.insert("danmaku".to_string(), (*parts.danmaku).clone());
         view.insert("workflow".to_string(), (*parts.workflow).clone());
@@ -1754,6 +1988,7 @@ impl CoreRuntime {
             danmaku: &parts.danmaku,
             last: &parts.last,
             library_revision: parts.library_revision,
+            playback: &parts.playback,
             render: ViewRenderRef {
                 walkman: &parts.walkman,
             },
@@ -1770,11 +2005,13 @@ impl CoreRuntime {
     pub fn render_view(&self, now: i64) -> Value {
         let state = self.state_arc();
         let timers = serde_json::to_value(derive_timers(&state, now)).unwrap_or(Value::Null);
+        let playback = serde_json::to_value(state.playback_confirmation()).unwrap_or(Value::Null);
         let mut state_value = (*self.state_value_arc()).clone();
         self.inject_current_credit(&mut state_value);
-        let mut view = Map::with_capacity(2);
+        let mut view = Map::with_capacity(3);
         view.insert("state".to_string(), state_value);
         view.insert("timers".to_string(), timers);
+        view.insert("playback".to_string(), playback);
         Value::Object(view)
     }
 
@@ -2260,13 +2497,14 @@ impl CoreRuntime {
         if source_id == self.session_id {
             return Err("不能恢复当前正在使用的场次".to_string());
         }
-        let Some((_, mut events)) = self
+        let Some((_, events)) = self
             .session_entries(now)?
             .into_iter()
             .find(|(session, _)| session.session_id == source_id)
         else {
             return Err(format!("场次不存在：{source_id}"));
         };
+        let mut events: Vec<StoredEvent> = events.into_iter().map(strip_idempotency_meta).collect();
         if events.is_empty() {
             return Err("该场次没有可恢复的记录".to_string());
         }
@@ -2284,16 +2522,17 @@ impl CoreRuntime {
             p: json!({"fromSessionId": source_id}),
         });
         let session_id = self.next_session_id(now)?;
-        self.mark_dirty(false);
         let old_id = self.session_id.clone();
         if let Some(persistence) = self.persistence.as_mut() {
             persistence.replace_session(&session_id, &events)?;
             persistence.set_last(None)?;
             persistence.dismiss_last(&old_id)?;
         }
+        self.mark_dirty(false);
         self.session_id = session_id.clone();
         self.events = events;
         self.last = None;
+        self.idempotency.clear();
         self.push(now);
         Ok(session_id)
     }
@@ -2416,27 +2655,26 @@ impl CoreRuntime {
         };
         let old_id = self.session_id.clone();
         let session_id = self.next_session_id(now)?;
-        self.mark_dirty(false);
         let event = StoredEvent {
             seq: 1,
             t: now,
             kind: "session_new".to_string(),
             p: json!({"sessionId": session_id, "startedAt": now}),
         };
-        self.session_id = session_id;
-        self.events = vec![event];
-        if keep_last {
-            self.last = previous;
-        } else {
-            self.last = None;
-        }
+        let events = vec![event];
+        let next_last = if keep_last { previous } else { None };
         if let Some(persistence) = self.persistence.as_mut() {
-            persistence.replace_session(&self.session_id, &self.events)?;
-            persistence.set_last(self.last.as_ref())?;
+            persistence.replace_session(&session_id, &events)?;
+            persistence.set_last(next_last.as_ref())?;
             if !keep_last {
                 persistence.dismiss_last(&old_id)?;
             }
         }
+        self.mark_dirty(false);
+        self.session_id = session_id;
+        self.events = events;
+        self.last = next_last;
+        self.idempotency.clear();
         self.push(now);
         Ok(())
     }
@@ -2446,35 +2684,49 @@ impl CoreRuntime {
             return Ok(false);
         };
         let session_id = self.next_session_id(now)?;
-        self.mark_dirty(false);
-        let mut events = last.events.clone();
+        let mut events: Vec<StoredEvent> = last
+            .events
+            .iter()
+            .cloned()
+            .map(strip_idempotency_meta)
+            .collect();
+        let next_seq = events
+            .iter()
+            .map(|event| event.seq)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| "事件序号溢出".to_string())?;
         let event = StoredEvent {
-            seq: events.len() as i64 + 1,
+            seq: next_seq,
             t: now,
             kind: "session_restore".to_string(),
             p: json!({"fromSessionId": last.session_id}),
         };
         events.push(event);
-        self.session_id = session_id;
-        self.events = events;
-        self.last = None;
         if let Some(persistence) = self.persistence.as_mut() {
-            persistence.replace_session(&self.session_id, &self.events)?;
+            persistence.replace_session(&session_id, &events)?;
             persistence.set_last(None)?;
             persistence.dismiss_last(&last.session_id)?;
         }
+        self.mark_dirty(false);
+        self.session_id = session_id;
+        self.events = events;
+        self.last = None;
+        self.idempotency.clear();
         self.push(now);
         Ok(true)
     }
 
     pub fn dismiss_restore(&mut self, now: i64) -> Result<(), String> {
-        let old = self.last.take().map(|last| last.session_id);
+        let old = self.last.as_ref().map(|last| last.session_id.clone());
         if let Some(session_id) = old {
-            self.mark_dirty(false);
             if let Some(persistence) = self.persistence.as_mut() {
                 persistence.set_last(None)?;
                 persistence.dismiss_last(&session_id)?;
             }
+            self.mark_dirty(false);
+            self.last = None;
         }
         self.push(now);
         Ok(())
@@ -2484,32 +2736,88 @@ impl CoreRuntime {
         &mut self,
         pending: &[PendingEvent],
         now: i64,
+        idempotency: Option<IdempotencyMeta>,
     ) -> Result<Vec<StoredEvent>, String> {
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let first_seq = self
+            .events
+            .iter()
+            .map(|event| event.seq)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| "事件序号溢出".to_string())?;
         let mut stored = Vec::with_capacity(pending.len());
-        for event in pending {
-            let next_seq = self.events.len() as i64 + 1;
-            let event = StoredEvent {
-                seq: next_seq,
+        for (offset, event) in pending.iter().enumerate() {
+            let seq = first_seq
+                .checked_add(offset as i64)
+                .ok_or_else(|| "事件序号溢出".to_string())?;
+            stored.push(StoredEvent {
+                seq,
                 t: now,
                 kind: event.kind.clone(),
                 p: event.p.clone(),
-            };
-            self.events.push(event.clone());
-            stored.push(event);
+            });
+        }
+        if let Some(mut meta) = idempotency {
+            meta.event_seqs = stored.iter().map(|event| event.seq).collect();
+            if let Some(first) = stored.first_mut() {
+                attach_idempotency_meta(first, &meta);
+            }
         }
         if let Some(persistence) = self.persistence.as_mut() {
             persistence.append_events(&self.session_id, &stored)?;
         }
-        Ok(stored)
+        self.events.extend(stored.iter().cloned());
+        Ok(stored.into_iter().map(strip_idempotency_meta).collect())
     }
 
     pub fn perform_action(
         &mut self,
         name: &str,
-        mut args: Value,
+        args: Value,
         now: i64,
     ) -> Result<ActionResponse, String> {
+        self.perform_action_with_idempotency_key(name, args, now, None)
+    }
+
+    pub fn perform_action_with_idempotency_key(
+        &mut self,
+        name: &str,
+        mut args: Value,
+        now: i64,
+        idempotency_key: Option<&str>,
+    ) -> Result<ActionResponse, String> {
         self.last_action_at = Some(now);
+        let args_key = take_idempotency_key_from_args(&mut args);
+        let key = match resolve_idempotency_key(idempotency_key, args_key.as_deref()) {
+            Ok(key) => key,
+            Err(_) => {
+                return Ok(ActionResponse {
+                    ok: false,
+                    body: json!({"ok": false, "error": "invalid-idempotency-key"}),
+                });
+            }
+        };
+        let fingerprint = action_fingerprint(name, &args);
+        if let Some(key) = key.as_deref() {
+            if let Some(existing) = self.idempotency.get(key) {
+                if now.saturating_sub(existing.at) < IDEMPOTENCY_TTL_MS {
+                    if existing.action == name && existing.fingerprint == fingerprint {
+                        return Ok(ActionResponse {
+                            ok: true,
+                            body: existing.response.clone(),
+                        });
+                    }
+                    return Ok(ActionResponse {
+                        ok: false,
+                        body: json!({"ok": false, "error": "idempotency-conflict"}),
+                    });
+                }
+            }
+        }
         match name {
             "reset" => {
                 self.reset(now, false)?;
@@ -2581,19 +2889,42 @@ impl CoreRuntime {
                 return Ok(ActionResponse { ok: false, body });
             }
         };
-        let events_changed = !pending.is_empty();
+        let meta = if pending.is_empty() {
+            None
+        } else {
+            key.as_deref().map(|key| IdempotencyMeta {
+                key: key.to_string(),
+                action: name.to_string(),
+                fingerprint: fingerprint.clone(),
+                at: now,
+                session_id: self.session_id.clone(),
+                event_seqs: Vec::new(),
+                response: None,
+            })
+        };
+        let stored = self.append_pending(&pending, now, meta)?;
+        let events_changed = !stored.is_empty();
         if events_changed {
             self.mark_dirty(false);
         }
-        let stored = match self.append_pending(&pending, now) {
-            Ok(stored) => stored,
-            Err(error) => {
-                if !events_changed {
-                    self.mark_dirty(false);
-                }
-                return Err(error);
+        let first_seq = stored.first().map(|event| event.seq).unwrap_or(0);
+        let response_body = json!({"ok": true, "events": stored});
+        if events_changed {
+            if let Some(key) = key.as_deref() {
+                self.idempotency
+                    .retain(|_, entry| now.saturating_sub(entry.at) < IDEMPOTENCY_TTL_MS);
+                self.idempotency.insert(
+                    key.to_string(),
+                    IdempotencyEntry {
+                        action: name.to_string(),
+                        fingerprint,
+                        at: now,
+                        seq: first_seq,
+                        response: response_body.clone(),
+                    },
+                );
             }
-        };
+        }
         if matches!(name, "endStream" | "endSession") {
             if let Some(object) = self.settings.as_object_mut() {
                 object.insert("autoStartBlockedAt".to_string(), json!(now));
@@ -2616,7 +2947,7 @@ impl CoreRuntime {
         self.push(now);
         Ok(ActionResponse {
             ok: true,
-            body: json!({"ok": true, "events": stored}),
+            body: response_body,
         })
     }
 
@@ -2847,8 +3178,8 @@ impl CoreRuntime {
         if result.events.is_empty() {
             return Ok(json!({"ok": true, "decision": decision}));
         }
+        let stored = self.append_pending(&result.events, now, None)?;
         self.mark_dirty(false);
-        let stored = self.append_pending(&result.events, now)?;
         let accepted = self
             .danmaku_stats
             .get("accepted")
@@ -2882,7 +3213,7 @@ impl CoreRuntime {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use zhouzhou_domain::{Badge, ItemKind};
+    use zhouzhou_domain::{Badge, ItemKind, Status};
 
     #[test]
     fn partial_layout_preserves_nested_fields_and_broadcasts_after_a_legacy_action() {
@@ -3319,7 +3650,7 @@ mod tests {
         }
     }
 
-    fn runtime_with_persistence(persistence: CountingPersistence) -> CoreRuntime {
+    fn runtime_with_persistence(persistence: impl RuntimePersistence + 'static) -> CoreRuntime {
         CoreRuntime::from_parts(
             json!({}),
             json!({}),
@@ -3437,7 +3768,9 @@ mod tests {
         assert_eq!(full["state"]["queue"][0]["credit"]["artist"], "周杰伦");
 
         let rendered = runtime.render_view(2_500);
-        assert_eq!(rendered.as_object().unwrap().len(), 2);
+        assert_eq!(rendered.as_object().unwrap().len(), 3);
+        assert_eq!(rendered["playback"]["confirmed"], false);
+        assert_eq!(rendered["playback"]["state"], "idle");
         assert_eq!(rendered["state"]["current"]["credit"]["artist"], "周杰伦");
         assert!(rendered["state"]["queue"][0].get("credit").is_none());
         assert!(rendered.get("workflow").is_none());
@@ -3469,7 +3802,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_cache_updates_fallback_timestamps_and_events() {
+    fn workflow_cache_tracks_confirmed_completion_and_invalidates_on_new_session() {
         let events = vec![
             StoredEvent {
                 seq: 1,
@@ -3485,9 +3818,15 @@ mod tests {
             },
             StoredEvent {
                 seq: 3,
+                t: 2_500,
+                kind: "song_start".into(),
+                p: json!({"itemId":"q_2"}),
+            },
+            StoredEvent {
+                seq: 4,
                 t: 3_000,
                 kind: "song_finish".into(),
-                p: json!({}),
+                p: json!({"itemId":"q_2"}),
             },
         ];
         let runtime = CoreRuntime::from_parts(
@@ -3508,7 +3847,9 @@ mod tests {
             .unwrap();
         assert_eq!(first.generated_at, 10_000);
         assert_eq!(first_item.status, "completed");
-        assert_eq!(first_item.finished_at, Some(10_000));
+        assert_eq!(first_item.started_at, Some(2_500));
+        assert_eq!(first_item.finished_at, Some(3_000));
+        assert_eq!(first_item.updated_at, 3_000);
 
         let second = runtime.workflow_status(20_000);
         let second_item = second
@@ -3517,8 +3858,8 @@ mod tests {
             .find(|item| item.item_id == "q_2")
             .unwrap();
         assert_eq!(second.generated_at, 20_000);
-        assert_eq!(second_item.finished_at, Some(20_000));
-        assert_eq!(second_item.updated_at, 20_000);
+        assert_eq!(second_item.finished_at, Some(3_000));
+        assert_eq!(second_item.updated_at, 3_000);
 
         let mut runtime = make_runtime();
         runtime
@@ -3531,6 +3872,54 @@ mod tests {
         assert_eq!(playing.completed_count, 0);
         runtime.new_session(6_000).unwrap();
         assert!(runtime.workflow_status(7_000).items.is_empty());
+    }
+
+    #[test]
+    fn unconfirmed_finish_keeps_workflow_accepted_and_state_idle() {
+        let events = vec![
+            StoredEvent {
+                seq: 1,
+                t: 1_000,
+                kind: "session_new".into(),
+                p: json!({"sessionId":"s1","startedAt":1_000}),
+            },
+            StoredEvent {
+                seq: 2,
+                t: 2_000,
+                kind: "queue_add".into(),
+                p: json!({"itemId":"q_2","kind":"song","value":"歌"}),
+            },
+            StoredEvent {
+                seq: 3,
+                t: 3_000,
+                kind: "song_finish".into(),
+                p: json!({"itemId":"q_2"}),
+            },
+        ];
+        let runtime = CoreRuntime::from_parts(
+            json!({}),
+            json!({}),
+            SongLibrary::default(),
+            events,
+            "s1".into(),
+            None,
+            Box::new(SequenceRandom::new(vec![])),
+            None,
+        );
+        let workflow = runtime.workflow_status(10_000);
+        let item = workflow
+            .items
+            .iter()
+            .find(|item| item.item_id == "q_2")
+            .unwrap();
+        assert_eq!(item.status, "accepted");
+        assert_eq!(item.finished_at, None);
+        assert_eq!(workflow.accepted_count, 1);
+        assert_eq!(workflow.completed_count, 0);
+        let state = runtime.state();
+        assert_eq!(state.status, Status::Idle);
+        assert!(state.sung.is_empty());
+        assert_eq!(runtime.view(10_000)["playback"]["confirmed"], false);
     }
 
     #[test]
@@ -3942,5 +4331,363 @@ mod tests {
             decoded["state"]["queue"],
             runtime.view(2_000)["state"]["queue"]
         );
+    }
+
+    #[test]
+    fn idempotent_actions_dedupe_conflict_expire_and_survive_restart() {
+        let mut runtime = make_runtime();
+        let add_args = json!({"value":"晴天"});
+        let first = runtime
+            .perform_action_with_idempotency_key(
+                "addSong",
+                add_args.clone(),
+                2_000,
+                Some("enqueue-1"),
+            )
+            .unwrap();
+        assert!(first.ok);
+        assert_eq!(first.body["events"].as_array().unwrap().len(), 1);
+        assert_eq!(first.body["events"][0]["type"], "queue_add");
+        assert!(first.body["events"][0]["p"].get("_idempotency").is_none());
+        assert!(runtime.events()[1].p.get("_idempotency").is_some());
+        assert_eq!(runtime.state().queue.len(), 1);
+        assert_eq!(runtime.events().len(), 2);
+
+        let duplicate = runtime
+            .perform_action_with_idempotency_key(
+                "addSong",
+                add_args.clone(),
+                2_100,
+                Some("enqueue-1"),
+            )
+            .unwrap();
+        assert!(duplicate.ok);
+        assert_eq!(duplicate.body, first.body);
+        assert_eq!(runtime.state().queue.len(), 1);
+        assert_eq!(runtime.events().len(), 2);
+
+        let conflict = runtime
+            .perform_action_with_idempotency_key(
+                "addSong",
+                json!({"value":"稻香"}),
+                2_200,
+                Some("enqueue-1"),
+            )
+            .unwrap();
+        assert!(!conflict.ok);
+        assert_eq!(conflict.body["error"], "idempotency-conflict");
+        assert_eq!(runtime.state().queue.len(), 1);
+
+        let conflict_action = runtime
+            .perform_action_with_idempotency_key(
+                "addBlindbox",
+                add_args.clone(),
+                2_200,
+                Some("enqueue-1"),
+            )
+            .unwrap();
+        assert!(!conflict_action.ok);
+        assert_eq!(conflict_action.body["error"], "idempotency-conflict");
+
+        let started = runtime
+            .perform_action_with_idempotency_key("F1", json!({}), 3_000, Some("start-1"))
+            .unwrap();
+        assert!(started.ok);
+        assert_eq!(started.body["events"].as_array().unwrap().len(), 2);
+        assert_eq!(runtime.state().status, Status::Singing);
+        assert_eq!(runtime.state().song.started_at, Some(3_000));
+        let events_after_start = runtime.events().len();
+
+        let duplicate_start = runtime
+            .perform_action_with_idempotency_key("F1", json!({}), 3_100, Some("start-1"))
+            .unwrap();
+        assert!(duplicate_start.ok);
+        assert_eq!(duplicate_start.body, started.body);
+        assert_eq!(runtime.state().status, Status::Singing);
+        assert_eq!(runtime.state().song.started_at, Some(3_000));
+        assert_eq!(runtime.events().len(), events_after_start);
+
+        let encoded = serde_json::to_string(runtime.events()).unwrap();
+        let decoded: Vec<StoredEvent> = serde_json::from_str(&encoded).unwrap();
+        let mut restarted = CoreRuntime::from_parts(
+            json!({"autoApproveLevel":5}),
+            json!({}),
+            SongLibrary::default(),
+            decoded,
+            runtime.session_id().to_string(),
+            None,
+            Box::new(SequenceRandom::new(vec![0, 0, 0, 0])),
+            None,
+        );
+        assert_eq!(restarted.state().status, Status::Singing);
+        assert_eq!(restarted.state().song.started_at, Some(3_000));
+        assert_eq!(restarted.view(4_000)["playback"]["confirmed"], true);
+
+        let duplicate_after_restart = restarted
+            .perform_action_with_idempotency_key(
+                "addSong",
+                add_args.clone(),
+                3_200,
+                Some("enqueue-1"),
+            )
+            .unwrap();
+        assert!(duplicate_after_restart.ok);
+        assert_eq!(duplicate_after_restart.body, first.body);
+        assert_eq!(restarted.state().queue.len(), 1);
+        assert_eq!(restarted.events().len(), events_after_start);
+
+        let duplicate_start_after_restart = restarted
+            .perform_action_with_idempotency_key("F1", json!({}), 3_300, Some("start-1"))
+            .unwrap();
+        assert!(duplicate_start_after_restart.ok);
+        assert_eq!(duplicate_start_after_restart.body, started.body);
+        assert_eq!(restarted.state().status, Status::Singing);
+        assert_eq!(restarted.events().len(), events_after_start);
+
+        let expired_at = 3_000 + IDEMPOTENCY_TTL_MS;
+        let replayed = restarted
+            .perform_action_with_idempotency_key("addSong", add_args, expired_at, Some("enqueue-1"))
+            .unwrap();
+        assert!(replayed.ok);
+        assert_eq!(restarted.state().queue.len(), 2);
+        assert!(restarted.events().len() > events_after_start);
+        assert_ne!(replayed.body, first.body);
+    }
+
+    #[test]
+    fn idempotency_key_inside_args_is_stripped_before_fingerprinting() {
+        let mut runtime = make_runtime();
+        let first = runtime
+            .perform_action(
+                "addSong",
+                json!({"value":"晴天","idempotencyKey":"args-key"}),
+                2_000,
+            )
+            .unwrap();
+        assert!(first.ok);
+        assert!(first.body["events"][0]["p"].get("idempotencyKey").is_none());
+        let duplicate = runtime
+            .perform_action(
+                "addSong",
+                json!({"idempotencyKey":"args-key","value":"晴天"}),
+                2_100,
+            )
+            .unwrap();
+        assert!(duplicate.ok);
+        assert_eq!(duplicate.body, first.body);
+        assert_eq!(runtime.state().queue.len(), 1);
+        assert_eq!(runtime.events().len(), 2);
+    }
+
+    #[test]
+    fn restart_replay_preserves_live_singing_queue_suspended_pending_and_timers() {
+        let mut runtime = make_runtime();
+        runtime
+            .perform_action("startStream", json!({}), 2_000)
+            .unwrap();
+        runtime
+            .perform_action("addSong", json!({"value":"甲"}), 3_000)
+            .unwrap();
+        runtime
+            .perform_action("addSong", json!({"value":"乙"}), 3_100)
+            .unwrap();
+        runtime
+            .perform_action("addSong", json!({"value":"丙"}), 3_200)
+            .unwrap();
+        let request = DanmakuInput {
+            nick: Some("小舟".into()),
+            text: "排队 丁".into(),
+            source: "dyhub".into(),
+            ..Default::default()
+        };
+        runtime.ingest_danmaku("dyhub", &request, 4_000).unwrap();
+        runtime.perform_action("F1", json!({}), 5_000).unwrap();
+        runtime.perform_action("F2", json!({}), 8_000).unwrap();
+        let current_id = runtime.state().current.as_ref().unwrap().item_id.clone();
+        let suspended_id = runtime.state().queue[1].item_id.clone();
+        runtime
+            .perform_action("suspendItem", json!({"itemId": suspended_id}), 9_000)
+            .unwrap();
+        assert_eq!(runtime.state().status, Status::Break);
+        assert_eq!(runtime.state().pending.len(), 1);
+        assert_eq!(runtime.state().suspended.len(), 1);
+
+        let encoded = serde_json::to_string(runtime.events()).unwrap();
+        let decoded: Vec<StoredEvent> = serde_json::from_str(&encoded).unwrap();
+        let restarted = CoreRuntime::from_parts(
+            json!({"autoApproveLevel":5}),
+            json!({}),
+            SongLibrary::default(),
+            decoded,
+            runtime.session_id().to_string(),
+            None,
+            Box::new(SequenceRandom::new(vec![0, 0, 0, 0])),
+            None,
+        );
+
+        assert_eq!(
+            serde_json::to_value(restarted.state()).unwrap(),
+            serde_json::to_value(runtime.state()).unwrap()
+        );
+        for now in [12_000, 20_000] {
+            let before = runtime.view(now);
+            let after = restarted.view(now);
+            assert_eq!(after["state"], before["state"], "now={now}");
+            assert_eq!(after["timers"], before["timers"], "now={now}");
+            assert_eq!(after["playback"], before["playback"], "now={now}");
+            assert_eq!(after["workflow"], before["workflow"], "now={now}");
+        }
+        let state = restarted.state();
+        assert_eq!(state.status, Status::Break);
+        assert_eq!(state.current.as_ref().unwrap().item_id, current_id);
+        assert_eq!(state.song.started_at, Some(5_000));
+        assert_eq!(state.song.pause_start, Some(8_000));
+        assert_eq!(state.queue.len(), 2);
+        assert_eq!(state.suspended[0].item_id, suspended_id);
+        assert_eq!(state.pending.len(), 1);
+        let view = restarted.view(20_000);
+        assert_eq!(view["timers"]["songMs"], 3_000);
+        assert_eq!(view["timers"]["breakMs"], 12_000);
+        assert_eq!(view["playback"]["confirmed"], true);
+        assert_eq!(view["playback"]["state"], "break");
+        assert_eq!(view["playback"]["itemId"], current_id);
+        assert_eq!(view["playback"]["startedAt"], 5_000);
+
+        let mut restarted = restarted;
+        restarted.perform_action("F2", json!({}), 21_000).unwrap();
+        let resumed = restarted.state();
+        assert_eq!(resumed.status, Status::Singing);
+        assert_eq!(resumed.song.pause_start, None);
+        assert_eq!(resumed.song.paused_acc, 13_000);
+        let view = restarted.view(25_000);
+        assert_eq!(view["timers"]["songMs"], 7_000);
+        assert_eq!(view["timers"]["totalMs"], 7_000);
+        assert_eq!(view["playback"]["confirmed"], true);
+        assert_eq!(view["playback"]["state"], "singing");
+    }
+
+    #[derive(Default)]
+    struct FailingPersistence {
+        fail_append: bool,
+    }
+
+    impl RuntimePersistence for FailingPersistence {
+        fn append_events(
+            &mut self,
+            _session_id: &str,
+            _events: &[StoredEvent],
+        ) -> Result<(), String> {
+            if self.fail_append {
+                Err("disk full".to_string())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn replace_session(
+            &mut self,
+            _session_id: &str,
+            _events: &[StoredEvent],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn set_last(&mut self, _last: Option<&LastSession>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn dismiss_last(&mut self, _session_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn save_settings(&mut self, _settings: &Value) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn save_library(&mut self, _library: &SongLibrary) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_persistence_leaves_events_state_and_idempotency_unchanged() {
+        let mut runtime = runtime_with_persistence(FailingPersistence { fail_append: true });
+        let events_before = runtime.events().len();
+        let result = runtime.perform_action_with_idempotency_key(
+            "addSong",
+            json!({"value":"晴天"}),
+            2_000,
+            Some("enqueue-1"),
+        );
+        assert!(result.is_err());
+        assert_eq!(runtime.events().len(), events_before);
+        assert!(runtime.state().queue.is_empty());
+
+        runtime.set_persistence(Box::new(CountingPersistence::default()));
+        let retried = runtime
+            .perform_action_with_idempotency_key(
+                "addSong",
+                json!({"value":"晴天"}),
+                2_100,
+                Some("enqueue-1"),
+            )
+            .unwrap();
+        assert!(retried.ok);
+        assert_eq!(runtime.state().queue.len(), 1);
+        assert_eq!(runtime.events().len(), events_before + 1);
+    }
+
+    #[test]
+    fn restored_sessions_do_not_inherit_idempotency_keys() {
+        let old_events = vec![
+            StoredEvent {
+                seq: 1,
+                t: 500,
+                kind: "session_new".into(),
+                p: json!({"sessionId":"old","startedAt":500}),
+            },
+            StoredEvent {
+                seq: 2,
+                t: 600,
+                kind: "queue_add".into(),
+                p: json!({"itemId":"q_2","kind":"song","value":"旧歌"}),
+            },
+        ];
+        let persistence = CountingPersistence {
+            sessions: vec![StoredSession {
+                session_id: "old".into(),
+                created_at: 500,
+                started_at: None,
+                ended_at: None,
+                status: "archived".into(),
+                archived_at: Some(700),
+                restored_from: None,
+                events: old_events,
+            }],
+            ..Default::default()
+        };
+        let mut runtime = runtime_with_persistence(persistence);
+        let first = runtime
+            .perform_action_with_idempotency_key(
+                "addSong",
+                json!({"value":"晴天"}),
+                2_000,
+                Some("same-key"),
+            )
+            .unwrap();
+        assert!(first.ok);
+        let restored = runtime.restore_session_from("old", 3_000).unwrap();
+        assert_ne!(restored, "s1");
+        let second = runtime
+            .perform_action_with_idempotency_key(
+                "addSong",
+                json!({"value":"晴天"}),
+                3_100,
+                Some("same-key"),
+            )
+            .unwrap();
+        assert!(second.ok);
+        assert_ne!(second.body, first.body);
+        assert_eq!(runtime.state().queue.len(), 2);
     }
 }

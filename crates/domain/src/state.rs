@@ -203,6 +203,15 @@ pub struct State {
     pub settings: Value,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackConfirmation {
+    pub confirmed: bool,
+    pub state: Status,
+    pub item_id: Option<String>,
+    pub started_at: Option<i64>,
+}
+
 impl State {
     pub fn initial(settings: Value) -> Self {
         Self {
@@ -232,6 +241,20 @@ impl State {
 
     pub(crate) fn sync_current(&mut self) {
         self.current = self.queue.first().cloned();
+    }
+
+    pub fn playback_confirmation(&self) -> PlaybackConfirmation {
+        let active = match self.status {
+            Status::Singing => true,
+            Status::Break => self.break_state.resume_to == Status::Singing,
+            Status::Idle => false,
+        };
+        PlaybackConfirmation {
+            confirmed: active && self.current.is_some() && self.song.started_at.is_some(),
+            state: self.status,
+            item_id: self.current.as_ref().map(|item| item.item_id.clone()),
+            started_at: self.song.started_at,
+        }
     }
 }
 

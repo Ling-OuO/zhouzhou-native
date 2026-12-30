@@ -198,7 +198,7 @@ async fn cors_middleware(request: Request, next: Next) -> Response {
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("content-type,x-dyhub-signature"),
+            HeaderValue::from_static("content-type,x-dyhub-signature,idempotency-key"),
         );
         return response;
     }
@@ -1045,7 +1045,11 @@ async fn events_get(
     )
 }
 
-async fn action_post(State(context): State<ServerContext>, body: Bytes) -> Response {
+async fn action_post(
+    State(context): State<ServerContext>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let body = match parse_json_body(&body) {
         Ok(body) => body,
         Err(error) => return internal_error(error),
@@ -1056,16 +1060,38 @@ async fn action_post(State(context): State<ServerContext>, body: Bytes) -> Respo
         .filter(|value| !value.is_null())
         .cloned()
         .unwrap_or_else(|| json!({}));
+    let header_key = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let body_key = body
+        .get("idempotencyKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let idempotency_key = header_key.or(body_key);
     let mut runtime = context.runtime.lock().await;
-    match runtime.perform_action(&name, args, now_ms()) {
-        Ok(response) => json_response(
-            if response.ok {
+    match runtime.perform_action_with_idempotency_key(
+        &name,
+        args,
+        now_ms(),
+        idempotency_key.as_deref(),
+    ) {
+        Ok(response) => {
+            let status = if response.ok {
                 StatusCode::OK
+            } else if response.body.get("error").and_then(Value::as_str)
+                == Some("invalid-idempotency-key")
+            {
+                StatusCode::BAD_REQUEST
             } else {
                 StatusCode::CONFLICT
-            },
-            response.body,
-        ),
+            };
+            json_response(status, response.body)
+        }
         Err(error) => internal_error(error),
     }
 }

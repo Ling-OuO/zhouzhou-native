@@ -31,8 +31,8 @@ pub use reducer::{
     Timers,
 };
 pub use state::{
-    Badge, BreakState, Item, ItemKind, Pool, Request, Reveal, Song, SongLibrary, SongTimer, State,
-    Status, Sung, Total,
+    Badge, BreakState, Item, ItemKind, PlaybackConfirmation, Pool, Request, Reveal, Song,
+    SongLibrary, SongTimer, State, Status, Sung, Total,
 };
 pub use stats::{
     compute_statistics, FanStatRow, SessionSlice, SongStatRow, Statistics, StatsWindow,

@@ -1274,6 +1274,166 @@ async fn fetch_json(
     response_json(response).await
 }
 
+async fn post_action(
+    router: &axum::Router,
+    command: Value,
+    idempotency_header: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/action")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(key) = idempotency_header {
+        builder = builder.header("Idempotency-Key", key);
+    }
+    let response = router
+        .clone()
+        .oneshot(builder.body(Body::from(command.to_string())).unwrap())
+        .await
+        .unwrap();
+    response_json(response).await
+}
+
+#[tokio::test]
+async fn idempotency_keys_dedupe_http_actions_and_keep_legacy_calls() {
+    let app = test_app(json!({}));
+
+    let (status, first) = post_action(
+        &app.router,
+        json!({"name":"addSong","args":{"value":"晴天"},"idempotencyKey":"enqueue-1"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["events"].as_array().unwrap().len(), 1);
+    assert_eq!(first["events"][0]["type"], "queue_add");
+    let first_seq = first["events"][0]["seq"].as_i64().unwrap();
+
+    let (status, duplicate) = post_action(
+        &app.router,
+        json!({"name":"addSong","args":{"value":"晴天"},"idempotencyKey":"enqueue-1"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(duplicate, first);
+    assert_eq!(duplicate["events"][0]["seq"], first_seq);
+
+    let (status, state) = fetch_json(&app.router, Method::GET, "/state", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state["state"]["queue"].as_array().unwrap().len(), 1);
+    assert_eq!(state["state"]["N"], 1);
+    assert_eq!(state["state"]["status"], "idle");
+    assert_eq!(state["playback"]["confirmed"], false);
+
+    let (status, conflict) = post_action(
+        &app.router,
+        json!({"name":"addSong","args":{"value":"稻香"},"idempotencyKey":"enqueue-1"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["error"], "idempotency-conflict");
+
+    let (status, started) =
+        post_action(&app.router, json!({"name":"F1","args":{}}), Some("start-1")).await;
+    assert_eq!(status, StatusCode::OK);
+    let start_events = started["events"].as_array().unwrap();
+    assert_eq!(start_events.len(), 2);
+    assert_eq!(start_events[0]["type"], "session_start");
+    assert_eq!(start_events[1]["type"], "song_start");
+    let events_after_start = start_events[1]["seq"].as_i64().unwrap();
+
+    let (status, duplicate_start) =
+        post_action(&app.router, json!({"name":"F1","args":{}}), Some("start-1")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(duplicate_start, started);
+
+    let (_, state) = fetch_json(&app.router, Method::GET, "/state", None).await;
+    assert_eq!(state["state"]["status"], "singing");
+    assert_eq!(state["playback"]["confirmed"], true);
+    assert_eq!(state["playback"]["state"], "singing");
+    assert_eq!(state["state"]["lastSeq"], events_after_start);
+
+    let (status, added_again) = post_action(
+        &app.router,
+        json!({"name":"addSong","args":{"value":"第二首"}}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(added_again["events"][0]["type"], "queue_add");
+
+    let (status, finished) = post_action(
+        &app.router,
+        json!({"name":"F1","args":{}}),
+        Some("finish-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(finished["events"][0]["type"], "song_finish");
+    let seq_after_finish = finished["events"][0]["seq"].as_i64().unwrap();
+
+    let (status, duplicate_finish) = post_action(
+        &app.router,
+        json!({"name":"F1","args":{}}),
+        Some("finish-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(duplicate_finish, finished);
+
+    let (_, state) = fetch_json(&app.router, Method::GET, "/state", None).await;
+    assert_eq!(state["state"]["status"], "idle");
+    assert_eq!(state["state"]["lastSeq"], seq_after_finish);
+    assert_eq!(state["state"]["queue"].as_array().unwrap().len(), 1);
+    assert_eq!(state["state"]["current"]["title"], "第二首");
+
+    let (status, legacy_one) = post_action(
+        &app.router,
+        json!({"name":"addSong","args":{"value":"第三首"}}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, legacy_two) = post_action(
+        &app.router,
+        json!({"name":"addSong","args":{"value":"第三首"}}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(
+        legacy_one["events"][0]["seq"],
+        legacy_two["events"][0]["seq"]
+    );
+
+    let (_, state) = fetch_json(&app.router, Method::GET, "/state", None).await;
+    assert_eq!(state["state"]["queue"].as_array().unwrap().len(), 3);
+
+    let long_key = "k".repeat(129);
+    let (status, invalid) = post_action(
+        &app.router,
+        json!({"name":"addSong","args":{"value":"第四首"}}),
+        Some(&long_key),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid["error"], "invalid-idempotency-key");
+
+    let options = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/action")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.router.clone().oneshot(options).await.unwrap();
+    assert!(response.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap()
+        .contains("idempotency-key"));
+}
+
 #[tokio::test]
 async fn session_management_endpoints_support_list_new_export_restore_delete() {
     let data = tempfile::tempdir().unwrap();

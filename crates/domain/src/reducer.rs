@@ -230,6 +230,22 @@ fn start_song(state: &mut State, t: i64) {
     };
 }
 
+fn playback_confirmed(state: &State) -> bool {
+    state.status == Status::Singing && state.current.is_some() && state.song.started_at.is_some()
+}
+
+fn event_targets_current(state: &State, p: &Value) -> bool {
+    match field(p, "itemId") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(item_id)) if item_id.is_empty() => true,
+        Some(Value::String(item_id)) => state
+            .current
+            .as_ref()
+            .is_some_and(|current| current.item_id == *item_id),
+        Some(_) => false,
+    }
+}
+
 fn advance_queue(state: &mut State, event: &StoredEvent) {
     if !state.queue.is_empty() {
         state.queue.remove(0);
@@ -417,46 +433,56 @@ pub fn apply_event(state: &mut State, event: &StoredEvent) {
             }
         }
         "song_start" => {
-            if state.current.is_some() {
+            if state.status != Status::Break
+                && state.status != Status::Singing
+                && state.current.is_some()
+                && event_targets_current(state, p)
+            {
                 start_song(state, t);
             }
         }
         "song_finish" => {
-            if let Some(current) = state.current.clone() {
-                let ms = song_ms_at(state, t);
-                state.sung.push(Sung {
-                    item_id: current.item_id,
-                    title: current.title,
-                    nick: current.nick,
-                    started_at: state.song.started_at,
-                    ms,
-                });
-                state.total.acc += ms;
-                advance_queue(state, event);
+            if playback_confirmed(state) && event_targets_current(state, p) {
+                if let Some(current) = state.current.clone() {
+                    let ms = song_ms_at(state, t);
+                    state.sung.push(Sung {
+                        item_id: current.item_id,
+                        title: current.title,
+                        nick: current.nick,
+                        started_at: state.song.started_at,
+                        ms,
+                    });
+                    state.total.acc += ms;
+                    advance_queue(state, event);
+                }
             }
         }
         "song_skip" => {
-            if let Some(current) = state.current.clone() {
-                if state.status == Status::Singing && p.get("nextItemId").is_some() {
-                    state.x = (state.x - 1).max(0);
+            let skip_allowed = state.status == Status::Idle
+                || (state.status == Status::Singing && playback_confirmed(state));
+            if skip_allowed && event_targets_current(state, p) {
+                if let Some(current) = state.current.clone() {
+                    if state.status == Status::Singing && p.get("nextItemId").is_some() {
+                        state.x = (state.x - 1).max(0);
+                    }
+                    return_to_pool(state, &current);
+                    state.n = (state.n - 1).max(0);
+                    advance_queue(state, event);
                 }
-                return_to_pool(state, &current);
-                state.n = (state.n - 1).max(0);
-                advance_queue(state, event);
             }
         }
         "song_resing" => {
-            if let Some(current) = state.current.clone() {
-                if state.status == Status::Singing {
+            if playback_confirmed(state) && event_targets_current(state, p) {
+                if let Some(current) = state.current.clone() {
                     state.total.acc += song_ms_at(state, t);
+                    return_to_pool(state, &current);
+                    state.song = SongTimer {
+                        started_at: Some(t),
+                        paused_acc: 0,
+                        pause_start: None,
+                    };
+                    state.status = Status::Singing;
                 }
-                return_to_pool(state, &current);
-                state.song = SongTimer {
-                    started_at: Some(t),
-                    paused_acc: 0,
-                    pause_start: None,
-                };
-                state.status = Status::Singing;
             }
         }
         "blindbox_draw" => {
@@ -1291,5 +1317,209 @@ mod tests {
             &ActionContext::new(&events),
         );
         assert!(!outcome.is_ok());
+    }
+
+    #[test]
+    fn enqueue_and_accept_paths_stay_idle_until_explicit_start() {
+        let events = vec![
+            event(1, 1_000, "queue_add", json!({"kind":"song","value":"A"})),
+            event(
+                2,
+                2_000,
+                "request_in",
+                json!({"requestId":"r1","value":"B"}),
+            ),
+            event(3, 3_000, "request_approve", json!({"requestId":"r1"})),
+            event(
+                4,
+                4_000,
+                "request_auto",
+                json!({"requestId":"r2","value":"C"}),
+            ),
+        ];
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.status, Status::Idle);
+        assert_eq!(state.song, SongTimer::default());
+        assert_eq!((state.x, state.n), (0, 3));
+        assert_eq!(
+            state
+                .queue
+                .iter()
+                .map(|item| item.item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q_1", "q_3", "q_4"]
+        );
+        assert_eq!(
+            state.playback_confirmation(),
+            crate::state::PlaybackConfirmation {
+                confirmed: false,
+                state: Status::Idle,
+                item_id: Some("q_1".to_string()),
+                started_at: None,
+            }
+        );
+        assert_eq!(derive_timers(&state, 10_000).song_ms, 0);
+
+        let mut started = events;
+        started.push(event(5, 5_000, "song_start", json!({"itemId":"q_1"})));
+        let state = fold(&started, json!({}), None);
+        assert_eq!(state.status, Status::Singing);
+        assert_eq!(state.song.started_at, Some(5_000));
+        assert!(state.playback_confirmation().confirmed);
+    }
+
+    #[test]
+    fn duplicate_or_mismatched_song_start_does_not_restart_timer() {
+        let mut events = vec![
+            event(1, 1_000, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 2_000, "queue_add", json!({"kind":"song","value":"B"})),
+            event(3, 3_000, "song_start", json!({"itemId":"q_1"})),
+            event(4, 4_000, "song_start", json!({"itemId":"q_1"})),
+            event(5, 5_000, "song_start", json!({"itemId":"q_2"})),
+        ];
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.status, Status::Singing);
+        assert_eq!(state.x, 1);
+        assert_eq!(state.song.started_at, Some(3_000));
+        assert_eq!(state.current.as_ref().unwrap().item_id, "q_1");
+
+        events.push(event(6, 6_000, "break_start", json!({})));
+        events.push(event(7, 7_000, "song_start", json!({"itemId":"q_1"})));
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.status, Status::Break);
+        assert_eq!(state.x, 1);
+        assert_eq!(state.song.started_at, Some(3_000));
+        assert_eq!(state.song.pause_start, Some(6_000));
+    }
+
+    #[test]
+    fn song_finish_requires_confirmed_matching_current_item() {
+        let mut events = vec![
+            event(1, 1_000, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 2_000, "queue_add", json!({"kind":"song","value":"B"})),
+            event(3, 3_000, "song_finish", json!({"itemId":"q_1"})),
+        ];
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.status, Status::Idle);
+        assert_eq!(state.queue.len(), 2);
+        assert!(state.sung.is_empty());
+        assert_eq!(state.total.acc, 0);
+
+        events.push(event(4, 4_000, "song_start", json!({"itemId":"q_1"})));
+        events.push(event(5, 5_000, "song_finish", json!({"itemId":"q_2"})));
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.status, Status::Singing);
+        assert_eq!(state.song.started_at, Some(4_000));
+        assert_eq!(state.queue.len(), 2);
+        assert!(state.sung.is_empty());
+
+        events.push(event(6, 7_000, "song_finish", json!({"itemId":"q_1"})));
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.status, Status::Idle);
+        assert_eq!(state.sung.len(), 1);
+        assert_eq!(state.sung[0].item_id, "q_1");
+        assert_eq!(state.sung[0].ms, 3_000);
+        assert_eq!(state.total.acc, 3_000);
+        assert_eq!(state.current.as_ref().unwrap().item_id, "q_2");
+
+        events.push(event(7, 8_000, "song_finish", json!({"itemId":"q_1"})));
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.sung.len(), 1);
+        assert_eq!(state.total.acc, 3_000);
+        assert_eq!(state.status, Status::Idle);
+    }
+
+    #[test]
+    fn finish_and_skip_are_rejected_during_break() {
+        let events = vec![
+            event(1, 1_000, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 2_000, "song_start", json!({"itemId":"q_1"})),
+            event(3, 4_000, "break_start", json!({})),
+            event(4, 5_000, "song_finish", json!({"itemId":"q_1"})),
+            event(5, 6_000, "song_skip", json!({"itemId":"q_1"})),
+            event(6, 7_000, "song_resing", json!({"itemId":"q_1"})),
+        ];
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.status, Status::Break);
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.current.as_ref().unwrap().item_id, "q_1");
+        assert!(state.sung.is_empty());
+        assert_eq!(state.total.acc, 0);
+        assert_eq!(state.song.started_at, Some(2_000));
+        assert_eq!(state.song.pause_start, Some(4_000));
+    }
+
+    #[test]
+    fn song_skip_ignores_stale_targets_and_duplicate_events() {
+        let mut events = vec![
+            event(1, 1_000, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 2_000, "queue_add", json!({"kind":"song","value":"B"})),
+            event(3, 3_000, "song_start", json!({"itemId":"q_1"})),
+            event(4, 4_000, "song_skip", json!({"itemId":"q_2"})),
+        ];
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.status, Status::Singing);
+        assert_eq!(state.queue.len(), 2);
+
+        events.push(event(5, 5_000, "song_skip", json!({"itemId":"q_1"})));
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.status, Status::Idle);
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.n, 1);
+        assert_eq!(state.current.as_ref().unwrap().item_id, "q_2");
+
+        events.push(event(6, 6_000, "song_skip", json!({"itemId":"q_1"})));
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.n, 1);
+
+        events.push(event(7, 7_000, "song_skip", json!({"itemId":"q_2"})));
+        let state = fold(&events, json!({}), None);
+        assert!(state.queue.is_empty());
+        assert_eq!(state.n, 0);
+    }
+
+    #[test]
+    fn undo_finish_and_skip_restore_confirmed_playback() {
+        let finish_events = vec![
+            event(1, 1_000, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 2_000, "queue_add", json!({"kind":"song","value":"B"})),
+            event(3, 3_000, "song_start", json!({"itemId":"q_1"})),
+            event(4, 5_000, "song_finish", json!({"itemId":"q_1"})),
+            event(5, 6_000, "undo", json!({"targetSeq":4})),
+        ];
+        let state = fold(&finish_events, json!({}), None);
+        assert_eq!(state.status, Status::Singing);
+        assert_eq!(state.current.as_ref().unwrap().item_id, "q_1");
+        assert_eq!(state.song.started_at, Some(3_000));
+        assert!(state.sung.is_empty());
+        assert_eq!(state.total.acc, 0);
+        assert_eq!(state.queue.len(), 2);
+
+        let skip_events = vec![
+            event(1, 1_000, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 2_000, "queue_add", json!({"kind":"song","value":"B"})),
+            event(3, 3_000, "song_start", json!({"itemId":"q_1"})),
+            event(4, 4_000, "song_skip", json!({"itemId":"q_1"})),
+            event(5, 5_000, "undo", json!({"targetSeq":4})),
+        ];
+        let state = fold(&skip_events, json!({}), None);
+        assert_eq!(state.status, Status::Singing);
+        assert_eq!(state.current.as_ref().unwrap().item_id, "q_1");
+        assert_eq!(state.song.started_at, Some(3_000));
+        assert_eq!(state.queue.len(), 2);
+        assert_eq!(state.n, 2);
+
+        let undo_start = vec![
+            event(1, 1_000, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 2_000, "song_start", json!({"itemId":"q_1"})),
+            event(3, 3_000, "undo", json!({"targetSeq":2})),
+        ];
+        let state = fold(&undo_start, json!({}), None);
+        assert_eq!(state.status, Status::Idle);
+        assert_eq!(state.song, SongTimer::default());
+        assert_eq!(state.x, 0);
+        assert_eq!(state.current.as_ref().unwrap().item_id, "q_1");
     }
 }

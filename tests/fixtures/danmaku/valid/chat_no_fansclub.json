@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "1.0",
+  "platform": "douyin",
+  "roomId": "100000000001",
+  "messageId": null,
+  "timestamp": 1798700005100,
+  "receivedAt": 1798700005150,
+  "type": "chat",
+  "connectionState": "connected",
+  "user": {
+    "userId": null,
+    "nickname": "小B",
+    "fansClub": null
+  },
+  "payload": {
+    "content": "排队 七里香"
+  }
+}

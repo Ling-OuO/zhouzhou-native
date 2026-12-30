@@ -1,0 +1,568 @@
+import { DesignTokens as T } from "design-tokens.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Canvas, StickerImage } from "canvas.slint";
+import { OverlayDraft as D } from "draft.slint";
+import { ActionButton, SectionTitle, Hint, Label, Field, ToggleField, Card } from "widgets.slint";
+
+export { DockPreview } from "canvas.slint";
+
+component EditField inherits Field {
+    edited => { D.dirty = true; }
+}
+
+component Check inherits ToggleField {
+    horizontal-stretch: 1;
+    toggled => { D.dirty = true; }
+}
+
+component Choice inherits ActionButton {
+    horizontal-stretch: 1;
+}
+
+component RangeRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <float> value;
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <float> step: 1;
+    in property <string> suffix: "%";
+    callback edited(float);
+    height: 36px;
+    spacing: 8px;
+    function set-value(candidate: float) {
+        let next = clamp(round(candidate / root.step) * root.step, root.minimum, root.maximum);
+        if next != root.value {
+            root.edited(round(next * 100) / 100);
+        }
+    }
+    Label { width: 96px; text: root.label; }
+    slider := FocusScope {
+        horizontal-stretch: 1;
+        height: 36px;
+        accessible-role: AccessibleRole.slider;
+        accessible-label: root.label;
+        accessible-value: root.value;
+        accessible-value-minimum: root.minimum;
+        accessible-value-maximum: root.maximum;
+        accessible-value-step: root.step;
+        accessible-action-set-value(v) => { if v.is-float() { root.set-value(v.to-float()); } }
+        accessible-action-increment => { root.set-value(root.value + root.step); }
+        accessible-action-decrement => { root.set-value(root.value - root.step); }
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow || e.text == Key.DownArrow {
+                root.set-value(root.value - root.step);
+                return accept;
+            }
+            if e.text == Key.RightArrow || e.text == Key.UpArrow {
+                root.set-value(root.value + root.step);
+                return accept;
+            }
+            if e.text == Key.Home { root.set-value(root.minimum); return accept; }
+            if e.text == Key.End { root.set-value(root.maximum); return accept; }
+            return reject;
+        }
+        track := Rectangle {
+            x: 8px;
+            y: (parent.height - self.height) / 2;
+            width: max(1px, parent.width - 16px);
+            height: 4px;
+            border-radius: 2px;
+            background: T.rail;
+            fill-bar := Rectangle {
+                x: 0;
+                width: parent.width * clamp((root.value - root.minimum) / (root.maximum - root.minimum), 0, 1);
+                background: T.accent;
+                border-radius: 2px;
+            }
+            Rectangle {
+                width: 16px; height: 16px;
+                x: fill-bar.width - 8px; y: -6px;
+                border-radius: 8px;
+                background: slider.has-focus || drag.has-hover ? T.accent-hover : T.accent;
+                border-color: slider.has-focus ? T.selected : T.surface;
+                border-width: 2px;
+            }
+        }
+        drag := TouchArea {
+            mouse-cursor: pointer;
+            function update-value() {
+                root.set-value(root.minimum + (self.mouse-x - track.x) / track.width * (root.maximum - root.minimum));
+            }
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    slider.focus();
+                    self.update-value();
+                }
+            }
+            moved => { if self.pressed { self.update-value(); } }
+        }
+    }
+    Label {
+        width: 68px;
+        font-family: "Consolas";
+        horizontal-alignment: right;
+        text: round(root.value * 10) / 10 + root.suffix;
+    }
+}
+
+component DraftRange inherits RangeRow {
+    in-out property <string> number;
+    value: root.number.to-float();
+    edited(v) => { root.number = v; D.dirty = true; }
+}
+
+component FormTile inherits Rectangle {
+    in property <string> name;
+    in property <string> label;
+    private property <bool> active: D.form == root.name;
+    private property <color> tone: root.active ? T.accent : T.sub;
+    horizontal-stretch: 1;
+    height: 76px;
+    border-radius: 10px;
+    background: root.active ? T.selected : touch.has-hover ? T.hover : T.subtle;
+
+    frame := Rectangle {
+        width: root.name == "tall" ? 24px : root.name == "band" ? 54px : 46px;
+        height: root.name == "tall" ? 38px : root.name == "band" ? 16px : 30px;
+        x: (parent.width - self.width) / 2;
+        y: 26px - self.height / 2;
+        background: T.surface;
+        border-radius: 5px;
+        if root.name == "walkman" || root.name == "tall" : Rectangle {
+            width: 14px; height: 14px; border-radius: 7px;
+            x: 5px; y: root.name == "tall" ? 4px : 8px;
+            background: root.tone;
+            Rectangle { x: 5px; y: 5px; width: 4px; height: 4px; border-radius: 2px; background: T.surface; }
+        }
+        for i in (root.name == "list" ? 4 : 2) : Rectangle {
+            x: root.name == "walkman" ? 23px : 5px;
+            y: (root.name == "tall" ? 23px : root.name == "walkman" ? 11px : 4px) + i * 6px;
+            width: (frame.width - self.x - 5px) * (i == 1 ? 0.65 : 1);
+            height: 3px; border-radius: 1.5px; background: root.tone;
+            opacity: i == 0 ? 1 : 0.48;
+        }
+    }
+    Label { y: 48px; height: 22px; text: root.label; color: root.active ? T.accent : T.ink; horizontal-alignment: center; }
+    function choose() { D.form = root.name; D.dirty = true; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.choose(); }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.choose(); } }
+}
+
+component Swatch inherits Rectangle {
+    in property <string> name;
+    in property <string> label;
+    in property <color> swatch;
+    height: 58px;
+
+    horizontal-stretch: 1;
+    background: touch.has-hover ? T.hover : T.surface;
+    border-color: D.theme == root.name ? T.accent : transparent;
+    border-width: D.theme == root.name ? 2px : 1px;
+    border-radius: 8px;
+    Rectangle {
+        width: min(44px, parent.width - 12px);
+        height: 16px;
+        x: (parent.width - self.width)/2;
+        y: 10px;
+        border-radius: 5px;
+        background: root.swatch;
+    }
+    Label {
+        text: root.label;
+        y: 29px;
+        height: 24px;
+        font-size: 12px;
+        horizontal-alignment: center;
+    }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { D.theme = root.name; D.dirty = true; }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { D.theme = root.name; D.dirty = true; }
+    }
+}
+
+component StyleEditor inherits VerticalLayout {
+    alignment: start;
+    spacing: 16px;
+    Card {
+        SectionTitle { text: "样式预设"; }
+        HorizontalLayout {
+            spacing: 8px;
+            FormTile { name: "walkman"; label: "随身听"; }
+            FormTile { name: "list"; label: "歌单"; }
+            FormTile { name: "band"; label: "横带"; }
+            FormTile { name: "tall"; label: "竖长"; }
+        }
+        SectionTitle { text: "主题配色"; }
+        HorizontalLayout {
+            spacing: 8px;
+            Swatch { name: "sakura"; label: "樱花"; swatch: #e8b4c4; }
+            Swatch { name: "lavender"; label: "薰衣草"; swatch: #c4b5e8; }
+            Swatch { name: "mint"; label: "薄荷"; swatch: #a9d6cb; }
+            Swatch { name: "beige"; label: "米色"; swatch: #d9bfa8; }
+            Swatch { name: "custom"; label: "自定义"; swatch: D.parse-color(D.color-acc,#e8b4c4); }
+        }
+        if D.theme == "custom" : HorizontalLayout {
+            spacing: 8px;
+            EditField { label: "主色"; text <=> D.color-acc; placeholder: "#E8B4C4"; }
+            EditField { label: "文字"; text <=> D.color-ink; placeholder: "#6E5563"; }
+            EditField { label: "底色"; text <=> D.color-bg; placeholder: "#FAECF1"; }
+        }
+    }
+    Card {
+        SectionTitle { text: "位置与尺寸"; }
+        VerticalLayout {
+            DraftRange { label: "距左 X"; number <=> D.panel-x; maximum: 99; step: 0.1; }
+            DraftRange { label: "距顶 Y"; number <=> D.panel-y; maximum: 99; step: 0.1; }
+            DraftRange { label: "面板宽度"; number <=> D.panel-width; minimum: 10; step: 0.1; }
+            DraftRange { label: "内部字号"; number <=> D.panel-scale; minimum: 50; maximum: 220; }
+            DraftRange { label: "背景不透明度"; number <=> D.panel-opacity; }
+        }
+        if D.panel-x.to-float() + D.panel-width.to-float() > 100 : Hint {
+            text: "面板右侧超出画布，请向左拖动或减小宽度。";
+        }
+    }
+}
+
+component ContentEditor inherits VerticalLayout {
+    alignment: start;
+    spacing: 20px;
+    Card {
+        SectionTitle { text: "文字与字体"; }
+        HorizontalLayout {
+            spacing: 16px;
+            EditField { label: "标题小字"; text <=> D.header-text; placeholder: "NOW SINGING"; }
+            EditField { label: "品牌文字"; text <=> D.brand-text; placeholder: "舟粥电台"; }
+        }
+        HorizontalLayout {
+            spacing: 16px;
+            EditField { label: "歌名字体"; text <=> D.song-font; placeholder: "微软雅黑"; }
+            EditField { label: "计时字体"; text <=> D.timer-font; placeholder: "得意黑"; }
+        }
+        Hint { text: "填写已安装的字体名，也可用内置的站酷快乐体、站酷小薇体、得意黑。留空会使用微软雅黑。"; }
+        DraftRange { label: "队列显示行数"; number <=> D.list-count; maximum: 12; suffix: ""; }
+        DraftRange { label: "每首歌时长"; number <=> D.bar-seconds; minimum: 30; maximum: 900; suffix: " s"; }
+    }
+    Card {
+        SectionTitle { text: "显示内容"; }
+        HorizontalLayout {
+            spacing: 8px;
+            ToggleField {
+                horizontal-stretch: 1;
+                label: "唱片 / 波形";
+                checked <=> D.show-art;
+                toggled => {
+                    if D.form == "walkman" {
+                        D.panel-width = D.show-art ? "52" : "68";
+                        D.panel-scale = D.show-art ? "100" : "130";
+                    }
+                    D.dirty = true;
+                }
+            }
+            Check { label: "歌手 / 点歌人"; checked <=> D.show-credit; }
+        }
+        if D.form == "walkman" : Hint { text: "随身听开启唱片时宽度和字号为 52% / 100%，关闭时为 68% / 130%。之后仍可调整。"; }
+        if D.show-art : HorizontalLayout {
+            spacing: 8px;
+            Choice { label: "唱片"; selected: D.art-mode == "disc"; clicked => { D.art-mode = "disc"; D.dirty = true; } }
+            Choice { label: "波形"; selected: D.art-mode == "wave"; clicked => { D.art-mode = "wave"; D.dirty = true; } }
+            Choice { label: "选择图片"; clicked => { D.pick-art(); } }
+            if D.art-image != "" : Choice { label: "移除图片"; clicked => { D.art-image = ""; D.dirty = true; } }
+        }
+        if D.show-art && D.art-image != "" : Hint { text: "唱片图片  " + D.art-image; }
+        HorizontalLayout {
+            spacing: 8px;
+            Check { label: "接下来"; checked <=> D.show-next; }
+            Check { label: "待唱队列"; checked <=> D.show-list; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Check { label: "已唱历史"; checked <=> D.show-history; }
+            Check { label: "品牌小字"; checked <=> D.show-brand; }
+        }
+        Check { label: "在 OBS 交互窗口悬停时显示控制条"; checked <=> D.hoverbar; }
+    }
+}
+
+component ArtButton inherits Rectangle {
+    in property <string> label;
+    in property <string> file;
+    height: 82px;
+
+    horizontal-stretch: 1;
+    border-radius: 8px;
+    background: touch.has-hover ? T.hover : T.subtle;
+
+    StickerImage { x: (parent.width - 40px)/2; y: 8px; width: 40px; height: 40px; file: root.file; }
+    Label { y: 53px; height: 24px; text: "+ " + root.label; horizontal-alignment: center; }
+    accessible-role: button;
+    accessible-label: "添加" + root.label;
+    accessible-action-default => { D.add-sticker(root.file); }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { D.add-sticker(root.file); } }
+}
+
+component DecorationEditor inherits VerticalLayout {
+    alignment: start;
+    spacing: 20px;
+    Card {
+        SectionTitle { text: "插画 · " + D.stickers.length; }
+        HorizontalLayout {
+            spacing: 8px;
+            ArtButton { label: "爱心"; file: "heart.png"; }
+            ArtButton { label: "星星"; file: "star.png"; }
+            ArtButton { label: "音符"; file: "note.png"; }
+            ArtButton { label: "皇冠"; file: "crown.png"; }
+        }
+        if D.stickers.length == 0 : Rectangle {
+            height: 72px;
+            border-radius: 8px;
+            background: T.subtle;
+            VerticalLayout {
+                alignment: center;
+                spacing: 4px;
+                Label { text: "还没有添加装饰"; horizontal-alignment: center; color: T.ink; }
+                Hint { text: "选择上方插画，左侧预览会立即出现。"; horizontal-alignment: center; }
+            }
+        }
+        if D.selected >= 0 && D.selected < D.stickers.length : VerticalLayout {
+            spacing: 12px;
+            Rectangle {
+                height: 38px;
+                border-radius: 8px;
+                background: T.subtle;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    ActionButton { label: "‹"; compact: true; width: 38px; enabled: D.selected > 0; clicked => { D.selected -= 1; } }
+                    Label { text: (D.selected+1) + " / " + D.stickers.length + "    " + D.stickers[D.selected].title; horizontal-stretch: 1; horizontal-alignment: center; overflow: elide; }
+                    ActionButton { label: "›"; compact: true; width: 38px; enabled: D.selected+1 < D.stickers.length; clicked => { D.selected += 1; } }
+                    ActionButton { label: "移除"; compact: true; width: 65px; danger: true; clicked => { D.remove-sticker(D.selected); } }
+                }
+            }
+            RangeRow { label: "距左 X"; minimum: -20; step: 0.1; value: D.stickers[D.selected].left; edited(v) => { D.change-sticker(D.selected,"x",v); } }
+            RangeRow { label: "距顶 Y"; minimum: -20; step: 0.1; value: D.stickers[D.selected].top; edited(v) => { D.change-sticker(D.selected,"y",v); } }
+            RangeRow { label: "插画大小"; minimum: 1; maximum: 80; value: D.stickers[D.selected].size; edited(v) => { D.change-sticker(D.selected,"size",v); } }
+            RangeRow { label: "旋转角度"; minimum: -360; maximum: 360; suffix: "°"; value: D.stickers[D.selected].angle; edited(v) => { D.change-sticker(D.selected,"angle",v); } }
+            RangeRow { label: "不透明度"; value: D.stickers[D.selected].opacity * 100; edited(v) => { D.change-sticker(D.selected,"opacity",v / 100); } }
+        }
+    }
+    Card {
+        SectionTitle { text: "面板装饰"; }
+        HorizontalLayout {
+            spacing: 8px;
+            Check { label: "角落丝带"; checked <=> D.ribbon; }
+            Check { label: "闪烁星星"; checked <=> D.star; }
+        }
+        if D.ribbon : EditField { label: "丝带文字"; text <=> D.ribbon-text; placeholder: "LIVE"; }
+        HorizontalLayout {
+            spacing: 8px;
+            Check { label: "票券切口"; checked <=> D.ticket; }
+            Check { label: "流光环"; checked <=> D.ring; }
+        }
+    }
+}
+
+component RevealEditor inherits VerticalLayout {
+    alignment: start;
+    spacing: 20px;
+    Card {
+        SectionTitle { text: "盲盒揭晓"; }
+        Hint { text: "在左侧画布里拖动「盲盒揭晓」条。直播时只有抽中歌曲才会短暂显示，编辑时不会触发真实抽歌。"; }
+        DraftRange { label: "距左 X"; number <=> D.reveal-x; maximum: 99; step: 0.1; }
+        DraftRange { label: "距顶 Y"; number <=> D.reveal-y; maximum: 99; step: 0.1; }
+        DraftRange { label: "揭晓条宽度"; number <=> D.reveal-width; minimum: 5; step: 0.1; }
+        DraftRange { label: "歌名字号"; number <=> D.reveal-size; minimum: 1; maximum: 30; step: 0.1; }
+        EditField { label: "歌名字体"; text <=> D.reveal-font; placeholder: "微软雅黑"; }
+        Hint { text: "建议放在面板和人物以外的空白区域，给较长的歌名留出空间。"; }
+    }
+}
+
+component AmbientEditor inherits VerticalLayout {
+    alignment: start;
+    spacing: 20px;
+    Card {
+        SectionTitle { text: "全屏氛围"; }
+        Check { label: "开启粒子动画"; checked <=> D.ambient-on; }
+        HorizontalLayout {
+            spacing: 8px;
+            Choice { label: "雪花"; selected: D.ambient-kind == "snow"; clicked => { D.ambient-kind = "snow"; D.dirty = true; } }
+            Choice { label: "樱花"; selected: D.ambient-kind == "sakura"; clicked => { D.ambient-kind = "sakura"; D.dirty = true; } }
+            Choice { label: "爱心"; selected: D.ambient-kind == "heart"; clicked => { D.ambient-kind = "heart"; D.dirty = true; } }
+            Choice { label: "星星"; selected: D.ambient-kind == "star"; clicked => { D.ambient-kind = "star"; D.dirty = true; } }
+        }
+        DraftRange { label: "粒子数量"; number <=> D.density; minimum: 5; maximum: 200; suffix: ""; }
+        DraftRange { label: "下落速度"; number <=> D.speed; minimum: 0.2; maximum: 4; step: 0.1; suffix: "×"; }
+        DraftRange { label: "叠层帧率"; number <=> D.render-fps; minimum: 15; maximum: 60; suffix: " FPS"; }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton { label: "30 FPS"; compact: true; clicked => { D.render-fps = "30"; D.dirty = true; } }
+            ActionButton { label: "60 FPS"; compact: true; clicked => { D.render-fps = "60"; D.dirty = true; } }
+        }
+        Hint { text: "30 FPS 更省资源，60 FPS 更顺滑，也可填 15–60 之间的任意值。"; }
+        Hint { text: "开启后，叠层会请求使用整个画布以显示粒子。左侧与浏览器输出使用同一套渲染模型。画面卡顿时先降低粒子数量或帧率。"; }
+    }
+}
+
+component Guide inherits VerticalLayout {
+    alignment: start;
+    spacing: 20px;
+    Card {
+        SectionTitle { text: "1   先在原生画布实时编辑"; }
+        Hint { text: "左侧画布直接渲染当前叠层，不依赖 OBS。切换样式、内容、装饰和氛围时，画布会立即更新，保存后才写入直播配置。"; }
+        Hint { text: "需要输出到直播时，再打开 OBS 场景，在「来源」下方点 +，选择「浏览器」，新建名为「舟粥电台叠层」的来源。"; }
+        HorizontalLayout {
+            spacing: 8px;
+            height: 40px;
+            Rectangle {
+                horizontal-stretch: 1;
+                background: T.subtle;
+                border-radius: 8px;
+                address := TextInput {
+                    x: 9px;
+                    width: parent.width - 18px;
+                    font-family: "Cascadia Mono";
+                    font-size: 13px;
+                    color: T.ink;
+                    vertical-alignment: center;
+                    single-line: true;
+                    read-only: true;
+                    text: D.url;
+                }
+            }
+            ActionButton { width: 88px; label: "复制地址"; clicked => { D.copy-url(); } }
+        }
+        Hint { text: "OBS 浏览器源建议宽 1080、高 1920。原生画布和浏览器源共用同一份布局配置，OBS 只负责最终合成。"; }
+    }
+    Card {
+        SectionTitle { text: "2   调整画面"; }
+        Hint { text: "在「样式」选择形态和主题。拖动面板定位，拖右下角调整宽度。X 和 Y 分别从画布左边、顶部开始计算。"; }
+        Hint { text: "在「内容」选择显示哪些信息。在「装饰」添加插画。「盲盒」和「氛围」分别控制揭晓条与全屏粒子。"; }
+        ActionButton { label: "开始调整样式"; primary: true; clicked => { D.section = 0; } }
+    }
+    Card {
+        SectionTitle { text: "3   保存并检查"; }
+        Hint { text: "点击顶部「保存叠层」。左侧原生画布会持续实时更新，已连接的浏览器源也会收到同一份配置。"; }
+        Hint { text: "画面空白时，检查控制台是否仍在运行、总览是否隐藏了叠层、OBS 的网址和端口是否正确。确认添加了待唱歌曲。不要把编辑器网址用作直播源。"; }
+        ActionButton { label: "打开兼容网页编辑器"; clicked => { D.open-web(); } }
+    }
+}
+
+export component OverlayEditor inherits VerticalLayout {
+    min-width: 728px;
+    min-height: 510px;
+    spacing: 16px;
+    HorizontalLayout {
+        height: 36px;
+        spacing: 8px;
+        ActionButton {
+            width: 92px;
+            label: "水平居中";
+            clicked => {
+                D.panel-x = max(0, (100 - D.panel-width.to-float()) / 2);
+                D.dirty = true;
+            }
+        }
+        ActionButton { width: 124px; label: "复制 OBS 地址"; clicked => { D.copy-url(); } }
+        ActionButton { width: 108px; label: "浏览器预览"; clicked => { D.preview(); } }
+        Hint {
+            horizontal-stretch: 1;
+            text: D.dirty ? "有未保存的更改" : "已保存";
+            horizontal-alignment: right;
+        }
+        if D.dirty || D.conflict : ActionButton {
+            width: 88px;
+            quiet: true;
+            label: "撤回更改";
+            clicked => { D.revert(); }
+        }
+        ActionButton {
+            width: 112px;
+            primary: true;
+            label: D.conflict ? "覆盖并保存" : "保存叠层";
+            clicked => { D.save(); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 16px;
+        Rectangle {
+            width: min(420px, root.width * 0.39);
+            background: T.surface;
+            border-radius: 12px;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                HorizontalLayout {
+                    height: 22px;
+                    SectionTitle { text: "实时预览"; horizontal-stretch: 1; }
+                    Hint { text: D.hidden ? "叠层已隐藏" : "OBS  9∶16"; }
+                }
+                Canvas { vertical-stretch: 1; }
+                Hint {
+                    height: 36px;
+                    horizontal-alignment: center;
+                    text: D.section == 3 ? "拖动揭晓条调整位置" : D.section == 2 ? "点选插画，拖动调整位置" :
+                        "拖动面板移位，拖右下角调宽\n保存后同步到 OBS 浏览器源";
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 410px;
+            spacing: 12px;
+            HorizontalLayout {
+                spacing: 4px;
+                height: 36px;
+                for name[i] in ["样式", "内容", "装饰", "盲盒", "氛围", "教程"] : Choice {
+                    label: name;
+                    selected: D.section == i;
+                    clicked => { D.section = i; }
+                }
+            }
+            if D.conflict : Hint {
+                text: "其他编辑器已修改叠层。撤回可载入新配置，继续保存会覆盖冲突项。";
+                color: T.ink;
+            }
+            if D.section == 0 : ScrollView {
+                min-height: 0px;
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                StyleEditor { width: 100%; }
+            }
+            if D.section == 1 : ScrollView {
+                min-height: 0px;
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                ContentEditor { width: 100%; }
+            }
+            if D.section == 2 : ScrollView {
+                min-height: 0px;
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                DecorationEditor { width: 100%; }
+            }
+            if D.section == 3 : ScrollView {
+                min-height: 0px;
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                RevealEditor { width: 100%; }
+            }
+            if D.section == 4 : ScrollView {
+                min-height: 0px;
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                AmbientEditor { width: 100%; }
+            }
+            if D.section == 5 : ScrollView {
+                min-height: 0px;
+                vertical-stretch: 1;
+                content-width: self.visible-width;
+                Guide { width: 100%; }
+            }
+        }
+    }
+}

@@ -1,0 +1,29 @@
+[package]
+name = "zhouzhou-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zhouzhou-radio"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+rand = "0.9"
+serde.workspace = true
+serde_json.workspace = true
+douyin-live-sdk.workspace = true
+thiserror = "2.0"
+tokio = { version = "1.0", features = ["full"] }
+zhouzhou-application = { path = "../application" }
+zhouzhou-configuration = { path = "../configuration" }
+zhouzhou-desktop-ui = { path = "../desktop-ui" }
+zhouzhou-domain = { path = "../domain" }
+zhouzhou-dyhub-adapter = { path = "../dyhub-adapter" }
+zhouzhou-douyin-sdk-adapter = { path = "../douyin-sdk-adapter" }
+zhouzhou-event-store = { path = "../event-store" }
+zhouzhou-obs-client = { path = "../obs-client" }
+zhouzhou-overlay-server = { path = "../overlay-server" }
+zhouzhou-platform-windows = { path = "../platform-windows" }
+

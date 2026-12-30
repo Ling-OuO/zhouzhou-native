@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <!-- 舟粥电台 · 控制台 v4（可爱风 · 主次分明 · 改即生效）  对应 FR-04/13/14/16 · ADR-003 · PROP-07 · 任务 T-P4-01 -->
+  <meta charset="utf-8">
+  <link rel="icon" href="data:,">
+  <title>舟粥电台 · 控制台</title>
+  <link rel="stylesheet" href="./dock.css">
+</head>
+<body>
+  <header id="statusbar">
+    <span class="logo"><span class="ic " data-icon="sing"></span><b>舟粥电台</b></span>
+    <span id="hb-server" class="pill"><i class="dot"></i><span>服务 …</span></span>
+    <span id="hb-hotkeys" class="pill"><i class="dot"></i><span>热键 …</span></span>
+    <span id="hb-danmaku" class="pill"><i class="dot"></i><span>弹幕源 …</span></span>
+    <button id="pin-btn" class="iconbtn" title="工作台置顶（再点取消）"><span class="ic" data-icon="star"></span></button>
+    <button id="theme-btn" class="iconbtn" title="主题：自动 / 浅色 / 深色"><span class="ic " data-icon="moon"></span></button>
+  </header>
+
+  <div id="restore-banner" class="banner" hidden>
+    <span class="ic " data-icon="clock"></span><span>上一场：已唱 <b id="r-n"></b> 首 · 纯唱 <b id="r-total"></b></span>
+    <button class="btn small primary" data-action="restore"><span class="ic " data-icon="undo"></span>恢复上一场</button><button class="btn small ghost" data-action="dismissRestore">忽略</button>
+  </div>
+
+  <nav id="tabs">
+    <button class="tab on" data-tab="op"><span class="ic " data-icon="play"></span><span>操作</span><em class="count" id="c-pending" hidden>0</em></button>
+    <button class="tab" data-tab="queue"><span class="ic " data-icon="list"></span><span>队列</span><em class="count" id="c-queue" hidden>0</em></button>
+    <button class="tab" data-tab="library"><span class="ic " data-icon="note"></span><span>曲库</span></button>
+    <button class="tab" data-tab="layout"><span class="ic " data-icon="palette"></span><span>布局</span></button>
+    <button class="tab" data-tab="settings"><span class="ic " data-icon="gear"></span><span>设置</span></button>
+    <button class="tab" data-tab="session"><span class="ic " data-icon="star"></span><span>场次</span></button>
+      <button class="tab" data-tab="check"><span class="ic" data-icon="link"></span><span>自检</span></button>
+    <button class="tab" data-tab="stats"><span class="ic " data-icon="sparkles"></span><span>统计</span></button>
+  </nav>
+
+  <main>
+  <section class="page on" data-page="op">
+    <div class="card now">
+      <div class="now-head"><span id="d-status" class="status-chip">—</span><span id="d-timer" class="timer">本首 00:00 · 累计 00:00:00</span></div>
+      <div id="d-song" class="song">—</div>
+      <div id="d-cue" class="cue" hidden></div>
+    </div>
+    <div class="row2 livestream">
+      <button class="btn live-start" id="btn-live-start"><span class="ic " data-icon="play"></span><span class="lbl">开始开播</span></button>
+      <button class="btn live-end" id="btn-live-end"><span class="ic " data-icon="cross"></span><span class="lbl">结束开播</span></button>
+    </div>
+    <button class="btn hero" data-action="F1" id="btn-F1"><span class="ic " data-icon="play"></span><span class="lbl">开始 / 下一首</span><kbd>F1</kbd></button>
+    <div class="row2">
+      <button class="btn secondary" data-action="F5" data-icon="skip" id="btn-F5"><span class="ic " data-icon="skip"></span><span class="lbl">跳过</span><kbd>F5</kbd></button>
+      <button class="btn secondary" data-action="F2" data-icon="coffee" id="btn-F2"><span class="ic " data-icon="coffee"></span><span class="lbl">休息 / 继续</span><kbd>F2</kbd></button>
+    </div>
+    <div class="row3">
+      <button class="btn tertiary" data-action="F3"><span class="ic " data-icon="dice"></span><span class="lbl">盲盒抽</span><kbd>F3</kbd></button>
+      <button class="btn tertiary" data-action="F4"><span class="ic " data-icon="undo"></span><span class="lbl">撤销</span><kbd>F4</kbd></button>
+    </div>
+    <div class="card">
+      <h3><span class="ic " data-icon="heart"></span>待确认 <span class="hint">F6 通过最早一条 · F7 拒绝</span><button class="btn small ghost" id="approve-all" hidden>全部通过</button></h3>
+      <ul id="pending-list" class="list"></ul>
+      <div id="pending-empty" class="empty"><span class="ic " data-icon="sleep"></span>暂无待确认</div>
+    </div>
+  </section>
+
+  <section class="page" data-page="queue">
+    <div class="card"><h3><span class="ic " data-icon="list"></span>队列 <span class="hint">↑↓ 调整顺序 · ✕ 移除</span></h3>
+      <ul id="queue-list" class="list"></ul><div id="queue-empty" class="empty"><span class="ic " data-icon="sleep"></span>队列是空的</div>
+      <div class="form-row"><input id="add-song" placeholder="手动加歌：歌名"><button class="btn small primary" data-action="addSong"><span class="ic " data-icon="plus"></span>加入</button></div>
+      <div class="form-row"><input id="add-tag" placeholder="盲盒标签（如 流行）"><button class="btn small" data-action="addBlindbox"><span class="ic " data-icon="dice"></span>加入盲盒</button></div>
+    </div>
+    <div class="card"><h3><span class="ic " data-icon="clock"></span>已唱</h3><ol id="sung-dock" class="list"></ol></div>
+  </section>
+
+  <section class="page" data-page="library">
+    <div class="card"><h3><span class="ic " data-icon="note"></span>曲库 <span class="hint">点标签可以直接改</span></h3>
+      <div class="form-row"><input id="lib-title" placeholder="歌名"><input id="lib-tags" placeholder="标签（逗号分隔）"><input id="lib-artist" placeholder="原唱（可选）"><input id="lib-cue" placeholder="备注：调 / 起唱句（可选）"><button class="btn small primary" data-action="libAdd"><span class="ic " data-icon="plus"></span>添加</button></div>
+      <div id="library-list"></div>
+      <details class="more" open><summary>导入网易云 / QQ 音乐歌单</summary><div class="form-row"><input id="import-url" placeholder="粘贴歌单链接（分享 → 复制链接）"><button class="btn small primary" id="import-btn"><span class="ic " data-icon="plus"></span>导入</button></div></details>
+      <details class="more"><summary>批量导入（文本）</summary><textarea id="bulk" rows="4" placeholder="每行「歌名 | 标签1, 标签2」"></textarea><button class="btn small" data-action="bulkAdd"><span class="ic " data-icon="export"></span>导入</button></details>
+    </div>
+  </section>
+
+  <section class="page" data-page="layout">
+    <div class="card"><h3><span class="ic " data-icon="palette"></span>叠层布局 <span class="hint">拖动即定位 · 保存即同步 OBS</span></h3>
+      <div class="form-row"><button class="btn primary" id="open-editor"><span class="ic " data-icon="frame"></span>打开编辑模式</button><button class="btn small" id="hide-overlay"><span class="ic " data-icon="warning"></span><span>隐藏叠层 (F9)</span></button><button class="btn small ghost" id="reset-layout"><span class="ic " data-icon="reset"></span>恢复默认</button></div>
+      <div class="preview" title="点击进入编辑模式"><iframe id="preview" src="/overlay/index.html" title="叠层预览"></iframe></div>
+      <p class="hint">预览为实时叠层（按 9:16 缩放）。在编辑窗口里拖面板和装饰，右侧改字体/颜色/大小，底部「保存并同步到 OBS」。</p>
+    </div>
+  </section>
+
+  <section class="page" data-page="settings"><div id="settings-form"></div></section>
+
+  <section class="page" data-page="session"><div class="card"><h3><span class="ic " data-icon="star"></span>场次</h3>
+      <div class="row2">
+        <button class="btn secondary danger" data-action="reset" id="btn-reset"><span class="ic " data-icon="reset"></span><span class="lbl">重置本场</span></button>
+        <button class="btn secondary" data-action="exportRecap"><span class="ic " data-icon="export"></span><span class="lbl">导出复盘</span></button>
+      </div>
+      <div class="row2">
+        <div class="copybox"><span class="hint">复制歌单：</span><button class="btn small" data-copy="plain">纯文本</button><button class="btn small" data-copy="stamp">带时间戳</button><button class="btn small" data-copy="yt">YouTube 章节</button><button class="btn small" data-copy="x">X 告知</button></div>
+      </div>
+      <p class="hint">重置会清空进度、队列和已唱；上一场可在顶部「恢复上一场」找回。</p>
+  </div>
+  <div class="card"><h3><span class="ic" data-icon="note"></span>观众点歌统计 <span class="hint">本场</span></h3><div id="fan-stats"></div></div>
+  </section>
+  <section class="page" data-page="check"><div class="card" id="check-list"><h3><span class="ic" data-icon="link"></span>健康自检 <span class="hint">每 5 秒刷新</span></h3></div></section>
+  <section class="page" data-page="stats">
+    <div class="card">
+      <h3><span class="ic " data-icon="sparkles"></span>点歌统计 <span class="hint" id="stats-updated"></span></h3>
+      <div class="stats-grid">
+        <div class="stat-tile"><span class="stat-label">本周点歌</span><b class="stat-value" id="stats-weekly-requests">—</b></div>
+        <div class="stat-tile"><span class="stat-label">本周已唱</span><b class="stat-value" id="stats-weekly-sung">—</b></div>
+        <div class="stat-tile"><span class="stat-label">累计点歌</span><b class="stat-value" id="stats-total-requests">—</b></div>
+        <div class="stat-tile"><span class="stat-label">累计已唱</span><b class="stat-value" id="stats-total-sung">—</b></div>
+      </div>
+      <p class="hint stats-meta" id="stats-meta"></p>
+    </div>
+    <div class="card">
+      <h3><span class="ic " data-icon="star"></span>本周最热歌曲 <span class="hint">按本周点歌次数</span></h3>
+      <div id="stats-weekly-hot"><div class="empty">加载中…</div></div>
+    </div>
+    <div class="card">
+      <h3><span class="ic " data-icon="note"></span>歌曲点歌次数 <span class="hint">按累计点歌次数</span></h3>
+      <div id="stats-songs"><div class="empty">加载中…</div></div>
+    </div>
+    <div class="card">
+      <h3><span class="ic " data-icon="heart"></span>观众点歌次数 <span class="hint">按累计点歌次数</span></h3>
+      <div id="stats-fans"><div class="empty">加载中…</div></div>
+    </div>
+  </section>
+  </main>
+
+  <div id="toast" class="toast" hidden><span class="ic" data-icon="sparkles"></span><span id="toast-text"></span></div>
+  <script type="module" src="./dock.js"></script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+[package]
+name = "zhouzhou-douyin-sdk-adapter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+douyin-live-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zhouzhou-domain = { path = "../domain" }

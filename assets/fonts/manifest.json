@@ -1,0 +1,37 @@
+[
+  {
+    "family": "站酷快乐体",
+    "role": "手写可爱（默认标题/歌名）",
+    "file": "ZCOOLKuaiLe-Regular.ttf"
+  },
+  {
+    "family": "站酷小薇体",
+    "role": "文艺标题",
+    "file": "ZCOOLXiaoWei-Regular.ttf"
+  },
+  {
+    "family": "站酷庆科黄油体",
+    "role": "圆润标题",
+    "file": "ZCOOLQingKeHuangYou-Regular.ttf"
+  },
+  {
+    "family": "得意黑",
+    "role": "倾斜动感（默认计时）",
+    "file": "SmileySans-Oblique.ttf"
+  },
+  {
+    "family": "霞鹜文楷",
+    "role": "手写楷体（默认已唱列表）",
+    "file": "LXGWWenKai-Regular.ttf"
+  },
+  {
+    "family": "思源宋体",
+    "role": "典雅标题（可变字重）",
+    "file": "NotoSerifSC-Bold.ttf"
+  },
+  {
+    "family": "思源黑体",
+    "role": "清晰正文（可变字重）",
+    "file": "NotoSansSC-Regular.ttf"
+  }
+]

@@ -1,0 +1,228 @@
+use crate::backend::{ActionReceipt, ConsoleBackend, LibrarySongInput, SettingsInput};
+use crate::error::ConsoleError;
+use crate::model::ConsoleSnapshot;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConsoleCommand {
+    Hotkey(String),
+    StartStream,
+    EndStream,
+    Reconnect,
+    OpenDataDir,
+    AddSong(String),
+    AddBlindbox(String),
+    ApproveRequest(String),
+    RejectRequest(String),
+    MoveQueueItem { item_id: String, to_index: i32 },
+    RenameQueueItem { item_id: String, title: String },
+    RemoveQueueItem(String),
+    ClearQueue,
+    RestoreLastSession,
+    NewSession,
+    CopySession(String),
+    RestoreSession(String),
+    DeleteSession(String),
+    ExportSession(String),
+    DismissRestore,
+    ToggleOverlayHidden,
+    SaveLibrarySong(LibrarySongInput),
+    DeleteLibrarySong(String),
+    BulkImportLibrary(String),
+    UpdateSettings(SettingsInput),
+    UpdateOverlayLayout(serde_json::Value),
+    OpenPreview,
+    OpenOverlayEditor,
+}
+
+pub trait ConsoleBridge: Send + Sync + 'static {
+    fn snapshot(&self, now_ms: i64) -> Result<ConsoleSnapshot, ConsoleError>;
+
+    fn dispatch(&self, command: ConsoleCommand, now_ms: i64)
+        -> Result<ActionReceipt, ConsoleError>;
+
+    fn observe(&self, _changed: Box<dyn FnMut() + Send>) -> Option<tokio::task::JoinHandle<()>> {
+        None
+    }
+
+    fn frame_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    fn pick_artwork(&self) -> Result<Option<std::path::PathBuf>, String> {
+        Err("此控制台不支持选择图片".into())
+    }
+
+    fn preview_url(&self) -> String {
+        crate::ConsoleConfig::default().preview_url
+    }
+
+    fn hotkey_warning(&self) -> Option<String> {
+        None
+    }
+}
+
+impl ConsoleBridge for ConsoleBackend {
+    fn snapshot(&self, now_ms: i64) -> Result<ConsoleSnapshot, ConsoleError> {
+        self.snapshot_at(now_ms)
+    }
+
+    fn dispatch(
+        &self,
+        command: ConsoleCommand,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        match command {
+            ConsoleCommand::Hotkey(key) if crate::normalize_key(&key) == "F9" => {
+                self.toggle_overlay_hidden(now_ms)
+            }
+            ConsoleCommand::Hotkey(key) => self.press_hotkey(&key, None, now_ms),
+            ConsoleCommand::StartStream => self.start_stream(now_ms),
+            ConsoleCommand::EndStream => self.end_stream(now_ms),
+            ConsoleCommand::Reconnect => self.reconnect(),
+            ConsoleCommand::OpenDataDir => self.open_data_dir(),
+            ConsoleCommand::AddSong(value) => self.add_song(&value, now_ms),
+            ConsoleCommand::AddBlindbox(value) => self.add_blindbox(&value, now_ms),
+            ConsoleCommand::ApproveRequest(request_id) => self.approve_request(&request_id, now_ms),
+            ConsoleCommand::RejectRequest(request_id) => self.reject_request(&request_id, now_ms),
+            ConsoleCommand::MoveQueueItem { item_id, to_index } => {
+                self.move_queue_item(&item_id, to_index, now_ms)
+            }
+            ConsoleCommand::RenameQueueItem { item_id, title } => {
+                self.rename_queue_item(&item_id, &title, now_ms)
+            }
+            ConsoleCommand::RemoveQueueItem(item_id) => self.remove_queue_item(&item_id, now_ms),
+            ConsoleCommand::ClearQueue => self.clear_queue(now_ms),
+            ConsoleCommand::RestoreLastSession => self.restore_last_session(now_ms),
+            ConsoleCommand::NewSession => self.new_session(now_ms),
+            ConsoleCommand::CopySession(session_id) => self.copy_session(&session_id, now_ms),
+            ConsoleCommand::RestoreSession(session_id) => self.restore_session(&session_id, now_ms),
+            ConsoleCommand::DeleteSession(session_id) => self.delete_session(&session_id, now_ms),
+            ConsoleCommand::ExportSession(session_id) => self.export_session(&session_id, now_ms),
+            ConsoleCommand::DismissRestore => self.dismiss_restore(now_ms),
+            ConsoleCommand::ToggleOverlayHidden => self.toggle_overlay_hidden(now_ms),
+            ConsoleCommand::SaveLibrarySong(input) => self.save_library_song(&input, now_ms),
+            ConsoleCommand::DeleteLibrarySong(id) => self.delete_library_song(&id, now_ms),
+            ConsoleCommand::BulkImportLibrary(text) => self.bulk_import_library(&text, now_ms),
+            ConsoleCommand::UpdateSettings(input) => self.update_settings(&input, now_ms),
+            ConsoleCommand::UpdateOverlayLayout(layout) => {
+                self.update_overlay_layout(layout, now_ms)
+            }
+            ConsoleCommand::OpenPreview => self.open_preview(),
+            ConsoleCommand::OpenOverlayEditor => self.open_overlay_editor(),
+        }
+    }
+
+    fn observe(&self, mut changed: Box<dyn FnMut() + Send>) -> Option<tokio::task::JoinHandle<()>> {
+        let handle = self.runtime_handle();
+        let mut events = handle.block_on(async { self.runtime_arc().lock().await.changes() });
+        Some(handle.spawn(async move {
+            while events.changed().await.is_ok() {
+                changed();
+            }
+        }))
+    }
+
+    fn frame_dir(&self) -> Option<std::path::PathBuf> {
+        self.frame_directory()
+    }
+    fn pick_artwork(&self) -> Result<Option<std::path::PathBuf>, String> {
+        self.select_artwork()
+    }
+
+    fn preview_url(&self) -> String {
+        self.config().preview_url
+    }
+
+    fn hotkey_warning(&self) -> Option<String> {
+        ConsoleBackend::hotkey_warning(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use tokio::sync::Mutex;
+    use zhouzhou_application::CoreRuntime;
+    use zhouzhou_domain::SongLibrary;
+
+    use super::*;
+
+    fn backend() -> (tokio::runtime::Runtime, ConsoleBackend) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let core = CoreRuntime::fresh(json!({}), SongLibrary::default(), 1_000);
+        let backend = ConsoleBackend::new(Arc::new(Mutex::new(core)), runtime.handle().clone());
+        (runtime, backend)
+    }
+
+    #[test]
+    fn external_settings_and_actions_signal_the_console_without_manual_refresh() {
+        let (runtime, backend) = backend();
+        let (notify, changes) = std::sync::mpsc::channel();
+        let listener = backend
+            .observe(Box::new(move || {
+                let _ = notify.send(());
+            }))
+            .unwrap();
+        runtime.block_on(async {
+            backend
+                .runtime_arc()
+                .lock()
+                .await
+                .update_settings(json!({"layout":{"panel":{"theme":"lavender"}}}), 1100)
+                .unwrap();
+        });
+        changes
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(backend.snapshot_at(1200).unwrap().overlay.theme, "lavender");
+        backend.add_song("外部点歌", 1300).unwrap();
+        changes
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(backend.snapshot_at(1400).unwrap().queue_count, 1);
+        listener.abort();
+    }
+
+    #[test]
+    fn bridge_dispatches_actions_and_returns_updated_snapshot() {
+        let (_runtime, backend) = backend();
+        let command = ConsoleCommand::AddSong("晴天".to_string());
+        assert_eq!(bridge_dispatch(&backend, command), "已添加歌曲：晴天");
+        let snapshot = ConsoleBridge::snapshot(&backend, 1_100).unwrap();
+        assert_eq!(snapshot.queue_count, 1);
+        assert_eq!(snapshot.queue[0].title, "晴天");
+    }
+
+    #[test]
+    fn legacy_hotkeys_skip_waiting_song_and_toggle_overlay() {
+        let (_runtime, backend) = backend();
+        bridge_dispatch(&backend, ConsoleCommand::AddSong("晴天".into()));
+        bridge_dispatch(&backend, ConsoleCommand::Hotkey("F5".into()));
+        let snapshot = backend.snapshot_at(1_200).unwrap();
+        assert_eq!(snapshot.queue_count, 0);
+
+        bridge_dispatch(&backend, ConsoleCommand::Hotkey("F9".into()));
+        let updated = backend.snapshot_at(1_300).unwrap();
+        assert_ne!(updated.overlay_hidden, snapshot.overlay_hidden);
+    }
+
+    #[test]
+    fn bridge_surfaces_domain_errors_without_panicking() {
+        let (_runtime, backend) = backend();
+        let error =
+            ConsoleBridge::dispatch(&backend, ConsoleCommand::Hotkey("F1".to_string()), 1_100)
+                .unwrap_err();
+        assert_eq!(error.code, "queue-empty");
+    }
+
+    fn bridge_dispatch(backend: &ConsoleBackend, command: ConsoleCommand) -> String {
+        ConsoleBridge::dispatch(backend, command, 1_100)
+            .unwrap()
+            .message
+    }
+}

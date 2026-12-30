@@ -1,0 +1,25 @@
+{
+  "schemaVersion": "1.0",
+  "platform": "douyin",
+  "roomId": "100000000001",
+  "messageId": null,
+  "timestamp": 1798700005700,
+  "receivedAt": 1798700005740,
+  "type": "fans_club",
+  "connectionState": "connected",
+  "user": {
+    "userId": "10005",
+    "nickname": "小E",
+    "fansClub": {
+      "name": "星光",
+      "level": 6,
+      "anchorId": "100000000000001",
+      "status": 1
+    }
+  },
+  "payload": {
+    "action": "level_up",
+    "level": 6,
+    "anchorId": "100000000000001"
+  }
+}

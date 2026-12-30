@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "1.0",
+  "platform": "douyin",
+  "roomId": "100000000001",
+  "messageId": null,
+  "timestamp": 1798700500000,
+  "receivedAt": 1798700500010,
+  "type": "enter",
+  "connectionState": "connected",
+  "user": {
+    "userId": "10009",
+    "nickname": "小I",
+    "fansClub": null
+  },
+  "payload": {}
+}

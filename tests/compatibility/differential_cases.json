@@ -1,0 +1,76 @@
+[
+  {
+    "name": "full_song_with_credit_request_break_and_finish",
+    "settings": {},
+    "now": 30000,
+    "events": [
+      {"seq":1,"t":1000,"type":"session_new","p":{"sessionId":"s1","startedAt":1000}},
+      {"seq":2,"t":2000,"type":"session_start","p":{}},
+      {"seq":3,"t":3000,"type":"request_in","p":{"requestId":"r1","nick":"小舟","badge":{"name":"粉丝团","level":6},"kind":"song","value":"晴天","source":"dyhub","ts":2500,"full":false}},
+      {"seq":4,"t":4000,"type":"request_approve","p":{"requestId":"r1"}},
+      {"seq":5,"t":5000,"type":"queue_rename","p":{"itemId":"q_4","title":"晴天 (Live)"}},
+      {"seq":6,"t":6000,"type":"song_start","p":{"itemId":"q_4"}},
+      {"seq":7,"t":8000,"type":"break_start","p":{}},
+      {"seq":8,"t":13000,"type":"break_end","p":{}},
+      {"seq":9,"t":22000,"type":"song_finish","p":{"itemId":"q_4"}}
+    ]
+  },
+  {
+    "name": "undo_auto_returns_request_to_pending",
+    "settings": {"undoLevels":2},
+    "now": 400,
+    "events": [
+      {"seq":1,"t":100,"type":"request_auto","p":{"requestId":"r1","nick":"小舟","badge":{"name":"舟舟","level":8},"kind":"blindbox","value":"流行","source":"dyhub","ts":90}},
+      {"seq":2,"t":200,"type":"undo","p":{"targetSeq":1}}
+    ]
+  },
+  {
+    "name": "blindbox_skip_redraw_and_reveal",
+    "settings": {},
+    "now": 12000,
+    "events": [
+      {"seq":1,"t":1000,"type":"session_start","p":{}},
+      {"seq":2,"t":2000,"type":"queue_add","p":{"kind":"blindbox","value":"流行","nick":"主播"}},
+      {"seq":3,"t":3000,"type":"song_start","p":{"itemId":"q_2"}},
+      {"seq":4,"t":4000,"type":"song_skip","p":{"itemId":"q_2"}},
+      {"seq":5,"t":5000,"type":"queue_add","p":{"kind":"blindbox","value":"流行"}},
+      {"seq":6,"t":6000,"type":"blindbox_draw","p":{"itemId":"q_5","tag":"流行","title":"晴天","songId":"s_2","roll":["稻香","晴天"]}}
+    ]
+  },
+  {
+    "name": "queue_move_remove_current_during_singing",
+    "settings": {},
+    "now": 1000,
+    "events": [
+      {"seq":1,"t":100,"type":"queue_add","p":{"kind":"song","value":"A"}},
+      {"seq":2,"t":150,"type":"queue_add","p":{"kind":"song","value":"B"}},
+      {"seq":3,"t":180,"type":"queue_add","p":{"kind":"song","value":"C"}},
+      {"seq":4,"t":200,"type":"song_start","p":{"itemId":"q_1"}},
+      {"seq":5,"t":500,"type":"queue_remove","p":{"itemId":"q_1"}},
+      {"seq":6,"t":600,"type":"queue_move","p":{"itemId":"q_2","toIndex":1}},
+      {"seq":7,"t":700,"type":"queue_rename","p":{"itemId":"q_3","title":"新标题"}}
+    ]
+  },
+  {
+    "name": "settings_overlay_unknown_and_restore_events",
+    "settings": {"existing":true},
+    "now": 900,
+    "events": [
+      {"seq":1,"t":100,"type":"settings_update","p":{"patch":{"undoLevels":2,"autoApproveEnabled":false}}},
+      {"seq":2,"t":200,"type":"overlay_hidden","p":{"hidden":1}},
+      {"seq":3,"t":300,"type":"future_event","p":{"x":1}},
+      {"seq":4,"t":400,"type":"session_restore","p":{"fromSessionId":"old"}}
+    ]
+  },
+  {
+    "name": "ended_session_freezes_wall_and_song_timers",
+    "settings": {},
+    "now": 100000,
+    "events": [
+      {"seq":1,"t":100,"type":"session_start","p":{}},
+      {"seq":2,"t":200,"type":"queue_add","p":{"kind":"song","value":"稻香"}},
+      {"seq":3,"t":300,"type":"song_start","p":{"itemId":"q_2"}},
+      {"seq":4,"t":500,"type":"session_end","p":{}}
+    ]
+  }
+]

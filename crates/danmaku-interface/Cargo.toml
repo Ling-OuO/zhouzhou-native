@@ -1,0 +1,15 @@
+[package]
+name = "zhouzhou-danmaku-interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+http = "1"
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "2"
+tokio = { version = "1.55", features = ["macros", "rt", "sync", "time"] }
+tracing = "0.1"

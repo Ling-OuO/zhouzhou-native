@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "1.0",
+  "platform": "douyin",
+  "roomId": "100000000001",
+  "messageId": "gift-001",
+  "timestamp": 1798700200000,
+  "receivedAt": 1798700200020,
+  "type": "gift",
+  "connectionState": "connected",
+  "user": {
+    "userId": "10006",
+    "nickname": "小F",
+    "fansClub": null
+  },
+  "payload": {
+    "giftId": "gift-heart",
+    "giftName": "小心心",
+    "count": 3,
+    "diamond": 1
+  }
+}

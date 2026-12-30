@@ -1,0 +1,23 @@
+{
+  "schemaVersion": "1.0",
+  "platform": "douyin",
+  "roomId": "100000000001",
+  "messageId": "msg-003",
+  "timestamp": 1798700005300,
+  "receivedAt": 1798700005340,
+  "type": "chat",
+  "connectionState": "connected",
+  "user": {
+    "userId": "10003",
+    "nickname": "小C",
+    "fansClub": {
+      "name": null,
+      "level": null,
+      "anchorId": null,
+      "status": null
+    }
+  },
+  "payload": {
+    "content": "排 稻香"
+  }
+}

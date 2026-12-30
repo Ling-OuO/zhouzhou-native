@@ -1,0 +1,1296 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, RwLock},
+};
+
+use serde_json::{json, Value};
+use tokio::runtime::Handle;
+use tokio::sync::Mutex as AsyncMutex;
+use zhouzhou_application::{ActionResponse, CoreRuntime, LibraryResponse, SessionExport};
+use zhouzhou_domain::Status;
+
+use crate::config::{ConsoleConfig, ExternalUrlOpener, SystemUrlOpener};
+use crate::error::ConsoleError;
+use crate::hotkeys::{
+    action_for_key, is_supported_key, normalize_key, HotkeyBinding, HotkeyRegistration,
+    HotkeyRegistry,
+};
+use crate::model::{
+    build_snapshot, parse_danmaku_events, parse_sessions, parse_statistics, parse_workflow,
+    ConsoleSnapshot,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionReceipt {
+    pub action: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LibrarySongInput {
+    pub id: String,
+    pub title: String,
+    pub tags: String,
+    pub artist: String,
+    pub lyricist: String,
+    pub composer: String,
+    pub cue: String,
+    pub duration: String,
+    pub aliases: String,
+    pub allow_blindbox: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsInput {
+    Switches {
+        accept_requests: bool,
+        review_enabled: bool,
+    },
+    Live {
+        room_id: String,
+        auto_start_on_live: bool,
+    },
+    Rules {
+        auto_approve_enabled: bool,
+        auto_approve_level: String,
+        auto_approve_fan_club_only: bool,
+        queue_max: String,
+        per_user_queue_max: String,
+        duplicate_policy: String,
+        undo_levels: String,
+    },
+    Keys([String; 8]),
+}
+
+impl SettingsInput {
+    fn patch(&self) -> Result<(Value, &'static str), ConsoleError> {
+        match self {
+            Self::Switches {
+                accept_requests,
+                review_enabled,
+            } => Ok((
+                json!({
+                    "acceptRequests": accept_requests,
+                    "reviewEnabled": review_enabled,
+                }),
+                "点歌与审核开关已更新",
+            )),
+            Self::Live {
+                room_id,
+                auto_start_on_live,
+            } => Ok((
+                json!({
+                    "anchor": {"roomId":room_id.trim()}, "autoStartOnLive": auto_start_on_live
+                }),
+                "直播设置已保存",
+            )),
+            Self::Rules {
+                auto_approve_enabled,
+                auto_approve_level,
+                auto_approve_fan_club_only,
+                queue_max,
+                per_user_queue_max,
+                duplicate_policy,
+                undo_levels,
+            } => {
+                let policy = match duplicate_policy.as_str() {
+                    "allow" | "reject" => duplicate_policy,
+                    "notify" | "warn" => "notify",
+                    _ => return Err(ConsoleError::invalid_argument("请选择重复点歌的处理方式")),
+                };
+                Ok((
+                    json!({
+                        "autoApproveEnabled":auto_approve_enabled,
+                        "autoApproveLevel":parse_range("自动通过等级",auto_approve_level,0.,999.,false)?,
+                        "autoApproveFanClubOnly":auto_approve_fan_club_only,
+                        "queueMax":parse_integer("队列上限",queue_max,0,100_000)?,
+                        "perUserQueueMax":parse_integer("每位观众的上限",per_user_queue_max,0,100_000)?,
+                        "duplicatePolicy":policy,
+                        "undoLevels":parse_integer("可连续撤销次数",undo_levels,1,50)?
+                    }),
+                    "点歌规则已保存",
+                ))
+            }
+            Self::Keys(values) => {
+                let names = [
+                    "startNext",
+                    "break",
+                    "draw",
+                    "undo",
+                    "resingOrSkip",
+                    "approve",
+                    "reject",
+                    "toggleHidden",
+                ];
+                let labels = [
+                    "开始演唱 / 完成本首",
+                    "休息",
+                    "揭晓",
+                    "撤销",
+                    "跳过当前歌曲",
+                    "通过",
+                    "拒绝",
+                    "显示 / 隐藏叠层",
+                ];
+                let mut hotkeys = serde_json::Map::new();
+                let mut assigned = std::collections::HashMap::new();
+                for ((name, label), raw) in names.into_iter().zip(labels).zip(values) {
+                    let key = normalize_function_key(raw).ok_or_else(|| {
+                        ConsoleError::invalid_argument(format!(
+                            "请为「{label}」填写 F1 到 F24 之间的按键"
+                        ))
+                    })?;
+                    if let Some(other) = assigned.insert(key.clone(), label) {
+                        return Err(ConsoleError::invalid_argument(format!(
+                            "{key} 同时分配给了「{other}」和「{label}」，请换一个按键"
+                        )));
+                    }
+                    hotkeys.insert(name.into(), Value::String(key));
+                }
+                Ok((json!({"hotkeys":hotkeys}), "快捷键已保存"))
+            }
+        }
+    }
+}
+
+type ArtworkPicker = fn() -> Result<Option<std::path::PathBuf>, String>;
+
+#[derive(Clone)]
+pub struct ConsoleBackend {
+    frame_dir: Option<std::path::PathBuf>,
+    export_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    reconnect_handler: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
+    picker: Option<ArtworkPicker>,
+    runtime: Arc<AsyncMutex<CoreRuntime>>,
+    runtime_handle: Handle,
+    config: Arc<RwLock<ConsoleConfig>>,
+    hotkeys: Arc<Mutex<HotkeyRegistry>>,
+    url_opener: Arc<dyn ExternalUrlOpener>,
+    host_warning: Option<tokio::sync::watch::Receiver<String>>,
+}
+
+impl ConsoleBackend {
+    pub fn new(runtime: Arc<AsyncMutex<CoreRuntime>>, runtime_handle: Handle) -> Self {
+        Self {
+            runtime,
+            runtime_handle,
+            config: Arc::new(RwLock::new(ConsoleConfig::default())),
+            hotkeys: Arc::new(Mutex::new(HotkeyRegistry::default())),
+            url_opener: Arc::new(SystemUrlOpener),
+            host_warning: None,
+            frame_dir: None,
+            export_dir: None,
+            data_dir: None,
+            reconnect_handler: None,
+            picker: None,
+        }
+    }
+
+    pub fn with_config(self, config: ConsoleConfig) -> Result<Self, ConsoleError> {
+        self.set_config(config)?;
+        Ok(self)
+    }
+
+    pub fn with_hotkeys(self, hotkeys: HotkeyRegistry) -> Self {
+        if let Ok(mut target) = self.hotkeys.lock() {
+            *target = hotkeys;
+        }
+        self
+    }
+
+    pub fn with_url_opener(self, opener: Arc<dyn ExternalUrlOpener>) -> Self {
+        Self {
+            url_opener: opener,
+            ..self
+        }
+    }
+
+    pub fn runtime_arc(&self) -> Arc<AsyncMutex<CoreRuntime>> {
+        Arc::clone(&self.runtime)
+    }
+
+    pub fn runtime_handle(&self) -> Handle {
+        self.runtime_handle.clone()
+    }
+
+    pub fn config(&self) -> ConsoleConfig {
+        self.config
+            .read()
+            .map(|config| config.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_config(&self, config: ConsoleConfig) -> Result<(), ConsoleError> {
+        config.validate()?;
+        let mut target = self
+            .config
+            .write()
+            .map_err(|_| ConsoleError::runtime("配置锁已损坏"))?;
+        *target = config;
+        Ok(())
+    }
+
+    pub fn hotkeys(&self) -> HotkeyRegistry {
+        self.hotkeys
+            .lock()
+            .map(|registry| registry.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_hotkey_registration(
+        &self,
+        key: &str,
+        state: HotkeyRegistration,
+        detail: impl Into<String>,
+    ) -> Result<(), ConsoleError> {
+        let mut registry = self
+            .hotkeys
+            .lock()
+            .map_err(|_| ConsoleError::runtime("快捷键状态锁已损坏"))?;
+        registry.report(key, state, detail)
+    }
+
+    pub fn with_artwork(mut self, dir: std::path::PathBuf, picker: ArtworkPicker) -> Self {
+        self.frame_dir = Some(dir);
+        self.picker = Some(picker);
+        self
+    }
+
+    pub fn with_export_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.export_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_data_dir(mut self, dir: PathBuf) -> Self {
+        self.data_dir = Some(dir);
+        self
+    }
+
+    pub fn with_reconnect(
+        mut self,
+        handler: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
+    ) -> Self {
+        self.reconnect_handler = Some(handler);
+        self
+    }
+
+    pub(crate) fn frame_directory(&self) -> Option<std::path::PathBuf> {
+        self.frame_dir.clone()
+    }
+    pub(crate) fn select_artwork(&self) -> Result<Option<std::path::PathBuf>, String> {
+        (self.picker.ok_or("请通过完整控制台选择图片")?)()
+    }
+
+    pub fn with_host_warning(mut self, warning: tokio::sync::watch::Receiver<String>) -> Self {
+        self.host_warning = Some(warning);
+        self
+    }
+
+    pub fn hotkey_warning(&self) -> Option<String> {
+        if let Some(warning) = &self.host_warning {
+            let current = warning.borrow();
+            return (!current.is_empty()).then(|| current.clone());
+        }
+        self.hotkeys
+            .lock()
+            .ok()
+            .and_then(|registry| registry.failed_warning())
+    }
+
+    pub fn hotkey_pending_notice(&self) -> Option<String> {
+        self.hotkeys
+            .lock()
+            .ok()
+            .and_then(|registry| registry.pending_notice())
+    }
+
+    pub fn snapshot_at(&self, now_ms: i64) -> Result<ConsoleSnapshot, ConsoleError> {
+        let (view, library, stats, last_danmaku, danmaku_status, statistics, sessions, workflow) =
+            self.read_runtime(|runtime| {
+                let statistics = runtime
+                    .statistics(now_ms)
+                    .ok()
+                    .and_then(|statistics| serde_json::to_value(statistics).ok())
+                    .unwrap_or(Value::Null);
+                let sessions = runtime
+                    .managed_sessions(now_ms)
+                    .unwrap_or_else(|_| vec![runtime.current_session(now_ms)]);
+                (
+                    runtime.view(now_ms),
+                    runtime.library().clone(),
+                    runtime.danmaku_stats(),
+                    runtime.last_danmaku_at().clone(),
+                    runtime.danmaku_status().clone(),
+                    statistics,
+                    serde_json::to_value(sessions).unwrap_or_else(|_| json!([])),
+                    serde_json::to_value(runtime.workflow_status(now_ms))
+                        .unwrap_or_else(|_| json!({})),
+                )
+            });
+        let mut snapshot = build_snapshot(&view, &library);
+        snapshot.workflow = parse_workflow(&workflow);
+        snapshot.statistics = parse_statistics(&statistics);
+        snapshot.sessions = parse_sessions(&sessions);
+        snapshot.danmaku_accepted = stats
+            .get("accepted")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .clamp(0, i64::from(i32::MAX)) as i32;
+        snapshot.danmaku_pending = stats
+            .get("pending")
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::from(snapshot.pending_count))
+            .clamp(0, i64::from(i32::MAX)) as i32;
+        snapshot.danmaku_last_at = last_danmaku.values().copied().max().unwrap_or(0);
+        snapshot.danmaku_last_message = danmaku_status
+            .get("lastMessage")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        snapshot.danmaku_recent = danmaku_status
+            .get("recentMessages")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .rev()
+                    .take(8)
+                    .filter_map(|item| item.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        if let Some(label) = danmaku_status.get("label").and_then(Value::as_str) {
+            snapshot.danmaku_status_label = label.to_string();
+        }
+        if let Some(detail) = danmaku_status.get("detail").and_then(Value::as_str) {
+            snapshot.danmaku_status_detail = detail.to_string();
+        }
+        snapshot.danmaku_events = parse_danmaku_events(&danmaku_status);
+        Ok(snapshot)
+    }
+
+    pub fn start_stream(&self, now_ms: i64) -> Result<ActionReceipt, ConsoleError> {
+        self.perform("startStream", json!({}), now_ms)?;
+        Ok(receipt("startStream", "直播已开始"))
+    }
+
+    pub fn end_stream(&self, now_ms: i64) -> Result<ActionReceipt, ConsoleError> {
+        self.perform("endStream", json!({}), now_ms)?;
+        Ok(receipt("endStream", "直播已结束，可在场次统计中查看记录"))
+    }
+
+    pub fn press_hotkey(
+        &self,
+        key: &str,
+        request_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let action = normalize_key(key);
+        if action != "F9" && !is_supported_key(&action) {
+            return Err(ConsoleError::invalid_argument(format!(
+                "不支持的快捷键：{key}（仅支持 F1–F7 和 F9）"
+            )));
+        }
+        let args = match action.as_str() {
+            "F6" | "F7" => match request_id.filter(|id| !id.trim().is_empty()) {
+                Some(id) => json!({"requestId": id.trim()}),
+                None => json!({}),
+            },
+            _ => json!({}),
+        };
+        let action_for_run = match action.as_str() {
+            "F1" => "consoleNext",
+            "F5" => "consoleSkip",
+            "F9" => "toggleHidden",
+            key => key,
+        };
+        let response_and_message = self.mutate_runtime(|runtime| {
+            let before = runtime.state();
+            let response = runtime
+                .perform_action(action_for_run, args, now_ms)
+                .map_err(|error| format!("{action_for_run}: {error}"))?;
+            let message = if response.ok {
+                hotkey_success_message(&action, &before)
+            } else {
+                String::new()
+            };
+            Ok((response, message))
+        })?;
+        let (response, message) = response_and_message;
+        ensure_action_ok(&response)?;
+        Ok(receipt(action, message))
+    }
+
+    pub fn dispatch_hotkey_at(
+        &self,
+        key: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        self.press_hotkey(key, None, now_ms)
+    }
+
+    pub fn approve_request(
+        &self,
+        request_id: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let request_id = required_text(request_id, "点歌请求编号")?;
+        self.perform("approve", json!({"requestId": request_id}), now_ms)?;
+        Ok(receipt("approve", "已通过点歌并加入队尾"))
+    }
+
+    pub fn reject_request(
+        &self,
+        request_id: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let request_id = required_text(request_id, "点歌请求编号")?;
+        self.perform("reject", json!({"requestId": request_id}), now_ms)?;
+        Ok(receipt("reject", "已拒绝该点歌"))
+    }
+
+    pub fn add_song(&self, value: &str, now_ms: i64) -> Result<ActionReceipt, ConsoleError> {
+        let value = required_text(value, "歌曲名")?;
+        self.perform("addSong", json!({"value": value}), now_ms)?;
+        Ok(receipt("addSong", format!("已添加歌曲：{value}")))
+    }
+
+    pub fn add_blindbox(&self, tag: &str, now_ms: i64) -> Result<ActionReceipt, ConsoleError> {
+        let tag = required_text(tag, "盲盒标签")?;
+        self.perform("addBlindbox", json!({"value": tag}), now_ms)?;
+        Ok(receipt("addBlindbox", format!("已添加盲盒：{tag}")))
+    }
+
+    pub fn clear_queue(&self, now_ms: i64) -> Result<ActionReceipt, ConsoleError> {
+        self.perform("consoleClear", json!({}), now_ms)?;
+        Ok(receipt("consoleClear", "已清空点歌队列"))
+    }
+
+    pub fn remove_queue_item(
+        &self,
+        item_id: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let item_id = required_text(item_id, "队列项目编号")?;
+        self.perform("removeItem", json!({"itemId": item_id}), now_ms)?;
+        Ok(receipt("removeItem", "已从队列移除"))
+    }
+
+    pub fn move_queue_item(
+        &self,
+        item_id: &str,
+        to_index: i32,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let item_id = required_text(item_id, "队列项目编号")?;
+        if to_index < 0 {
+            return Err(ConsoleError::invalid_argument("目标位置不能小于 0"));
+        }
+        self.perform(
+            "moveItem",
+            json!({"itemId": item_id, "toIndex": to_index}),
+            now_ms,
+        )?;
+        Ok(receipt("moveItem", "已调整队列顺序"))
+    }
+
+    pub fn rename_queue_item(
+        &self,
+        item_id: &str,
+        title: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let item_id = required_text(item_id, "队列项目编号")?;
+        let title = required_text(title, "歌曲名")?;
+        self.perform(
+            "renameItem",
+            json!({"itemId": item_id, "title": title}),
+            now_ms,
+        )?;
+        Ok(receipt("renameItem", "已修改歌曲名"))
+    }
+
+    pub fn restore_last_session(&self, now_ms: i64) -> Result<ActionReceipt, ConsoleError> {
+        self.perform("restore", json!({}), now_ms)?;
+        Ok(receipt("restore", "已恢复上一场记录"))
+    }
+
+    pub fn new_session(&self, now_ms: i64) -> Result<ActionReceipt, ConsoleError> {
+        let session_id = self
+            .mutate_runtime(|runtime| runtime.new_session(now_ms))
+            .map_err(session_error)?;
+        Ok(receipt(
+            "newSession",
+            format!("已新建直播场次：{session_id}"),
+        ))
+    }
+
+    pub fn restore_session(
+        &self,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let session_id = required_text(session_id, "场次编号")?;
+        let source = session_id.to_string();
+        let new_session_id = self
+            .mutate_runtime(move |runtime| runtime.restore_session_from(&source, now_ms))
+            .map_err(session_error)?;
+        Ok(receipt(
+            "restoreSession",
+            format!("已恢复场次 {session_id}，当前场次：{new_session_id}"),
+        ))
+    }
+
+    pub fn copy_session(
+        &self,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let session_id = required_text(session_id, "场次编号")?;
+        let source = session_id.to_string();
+        let new_session_id = self
+            .mutate_runtime(move |runtime| runtime.restore_session_from(&source, now_ms))
+            .map_err(session_error)?;
+        Ok(receipt(
+            "copySession",
+            format!("已复制场次 {session_id}，当前场次：{new_session_id}"),
+        ))
+    }
+
+    pub fn delete_session(
+        &self,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let session_id = required_text(session_id, "场次编号")?;
+        let target = session_id.to_string();
+        self.mutate_runtime(move |runtime| runtime.delete_session(&target, now_ms))
+            .map_err(session_error)?;
+        Ok(receipt(
+            "deleteSession",
+            format!("已删除场次：{session_id}"),
+        ))
+    }
+
+    pub fn export_session(
+        &self,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let session_id = required_text(session_id, "场次编号")?;
+        let export = self
+            .read_runtime(|runtime| runtime.export_session(session_id, now_ms))
+            .map_err(session_message_error)?;
+        let directory = self
+            .export_dir
+            .clone()
+            .ok_or_else(|| ConsoleError::invalid_argument("当前控制台未配置导出目录"))?;
+        let path = write_session_export(&directory, &export)?;
+        Ok(receipt(
+            "exportSession",
+            format!("已导出到 {}（同目录附 Markdown 复盘）", path.display()),
+        ))
+    }
+
+    pub fn dismiss_restore(&self, now_ms: i64) -> Result<ActionReceipt, ConsoleError> {
+        self.perform("dismissRestore", json!({}), now_ms)?;
+        Ok(receipt("dismissRestore", "已忽略上一场记录"))
+    }
+
+    pub fn toggle_overlay_hidden(&self, now_ms: i64) -> Result<ActionReceipt, ConsoleError> {
+        self.perform("toggleHidden", json!({}), now_ms)?;
+        Ok(receipt("toggleHidden", "已切换 OBS 叠层显示状态"))
+    }
+
+    pub fn save_library_song(
+        &self,
+        input: &LibrarySongInput,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        if input.id.trim().is_empty() {
+            self.add_library_song(input, now_ms)
+        } else {
+            self.update_library_song(input, now_ms)
+        }
+    }
+
+    pub fn add_library_song(
+        &self,
+        input: &LibrarySongInput,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let title = required_text(&input.title, "歌名")?;
+        let body = library_body("add", None, title, input)?;
+        let count = self.library_op(&body, now_ms, "empty")?;
+        Ok(receipt(
+            "library.add",
+            format!("已添加到曲库，当前共 {count} 首"),
+        ))
+    }
+
+    pub fn update_library_song(
+        &self,
+        input: &LibrarySongInput,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let id = required_text(&input.id, "曲目编号")?;
+        let title = required_text(&input.title, "歌名")?;
+        let body = library_body("update", Some(id), title, input)?;
+        let count = self.library_op(&body, now_ms, "not-found")?;
+        Ok(receipt(
+            "library.update",
+            format!("曲目已更新，曲库共 {count} 首"),
+        ))
+    }
+
+    pub fn delete_library_song(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let id = required_text(id, "曲目编号")?;
+        let count = self.library_op(&json!({"op": "delete", "id": id}), now_ms, "not-found")?;
+        Ok(receipt(
+            "library.delete",
+            format!("已从曲库删除，当前共 {count} 首"),
+        ))
+    }
+
+    pub fn bulk_import_library(
+        &self,
+        text: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        if text.trim().is_empty() {
+            return Err(ConsoleError::invalid_argument("批量导入内容不能为空"));
+        }
+        let count = self.library_op(&json!({"op": "bulk", "text": text}), now_ms, "empty")?;
+        Ok(receipt(
+            "library.bulk",
+            format!("已批量导入，当前共 {count} 首"),
+        ))
+    }
+
+    pub fn update_settings(
+        &self,
+        input: &SettingsInput,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let (patch, message) = input.patch()?;
+        self.mutate_runtime(move |runtime| runtime.update_settings(patch, now_ms))?;
+        Ok(receipt("updateSettings", message))
+    }
+
+    pub fn update_overlay_layout(
+        &self,
+        layout: Value,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let object = layout
+            .as_object()
+            .ok_or_else(|| ConsoleError::invalid_argument("叠层布局必须是对象"))?;
+        if object.is_empty() {
+            return Err(ConsoleError::invalid_argument("叠层布局不能为空"));
+        }
+        self.mutate_runtime(move |runtime| {
+            runtime.update_settings(json!({"layout":layout}), now_ms)
+        })?;
+        Ok(receipt(
+            "updateOverlayLayout",
+            "叠层已保存，已向连接的浏览器源推送布局",
+        ))
+    }
+
+    pub fn reconnect(&self) -> Result<ActionReceipt, ConsoleError> {
+        let handler = self
+            .reconnect_handler
+            .as_ref()
+            .ok_or_else(|| ConsoleError::invalid_argument("当前控制台未配置弹幕重连"))?;
+        handler().map_err(ConsoleError::runtime)?;
+        Ok(receipt("reconnect", "已请求重新连接弹幕"))
+    }
+
+    pub fn open_data_dir(&self) -> Result<ActionReceipt, ConsoleError> {
+        let dir = self
+            .data_dir
+            .as_ref()
+            .ok_or_else(|| ConsoleError::invalid_argument("当前控制台未配置数据目录"))?;
+        if !dir.is_dir() {
+            return Err(ConsoleError::invalid_argument("数据目录不存在或无法访问"));
+        }
+        #[cfg(target_os = "windows")]
+        let opener = "explorer.exe";
+        #[cfg(target_os = "macos")]
+        let opener = "open";
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let opener = "xdg-open";
+        std::process::Command::new(opener)
+            .arg(dir)
+            .spawn()
+            .map_err(|error| {
+                ConsoleError::new("open-dir-failed", format!("无法打开数据目录：{error}"))
+            })?;
+        Ok(receipt("openDataDir", "已请求打开数据目录"))
+    }
+
+    pub fn open_preview(&self) -> Result<ActionReceipt, ConsoleError> {
+        let url = self.config().preview_url;
+        self.url_opener.open(&url)?;
+        Ok(receipt("obs.preview", "已请求打开 OBS 叠层预览"))
+    }
+
+    pub fn open_overlay_editor(&self) -> Result<ActionReceipt, ConsoleError> {
+        let url = self.config().editor_url;
+        self.url_opener.open(&url)?;
+        Ok(receipt("obs.editor", "已请求打开叠层布局编辑"))
+    }
+
+    fn perform(
+        &self,
+        name: &str,
+        args: Value,
+        now_ms: i64,
+    ) -> Result<ActionResponse, ConsoleError> {
+        let name_owned = name.to_string();
+        let name_for_error = name_owned.clone();
+        let response = self.mutate_runtime(move |runtime| {
+            runtime
+                .perform_action(&name_owned, args, now_ms)
+                .map_err(|error| format!("{name_for_error}: {error}"))
+        })?;
+        ensure_action_ok(&response)?;
+        Ok(response)
+    }
+
+    fn library_op(
+        &self,
+        body: &Value,
+        now_ms: i64,
+        missing_error: &str,
+    ) -> Result<i64, ConsoleError> {
+        let body = body.clone();
+        let response = self.mutate_runtime(move |runtime| {
+            runtime
+                .library_op(&body, now_ms)
+                .map_err(|error| format!("library: {error}"))
+        })?;
+        ensure_library_ok(&response, missing_error)?;
+        Ok(response
+            .body
+            .get("count")
+            .and_then(Value::as_i64)
+            .unwrap_or(0))
+    }
+
+    fn read_runtime<T>(&self, callback: impl FnOnce(&CoreRuntime) -> T) -> T {
+        let runtime = Arc::clone(&self.runtime);
+        self.runtime_handle.block_on(async move {
+            let guard = runtime.lock().await;
+            callback(&guard)
+        })
+    }
+
+    fn mutate_runtime<T>(
+        &self,
+        callback: impl FnOnce(&mut CoreRuntime) -> Result<T, String>,
+    ) -> Result<T, ConsoleError> {
+        let runtime = Arc::clone(&self.runtime);
+        self.runtime_handle
+            .block_on(async move {
+                let mut guard = runtime.lock().await;
+                callback(&mut guard)
+            })
+            .map_err(ConsoleError::runtime)
+    }
+}
+
+pub fn unix_time_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+pub fn hotkey_label(key: &str) -> Option<&'static str> {
+    match normalize_key(key).as_str() {
+        "F1" => Some("开始演唱 / 完成本首"),
+        "F5" => Some("跳过当前歌曲"),
+        "F9" => Some("显示 / 隐藏叠层"),
+        _ => action_for_key(key),
+    }
+}
+
+pub fn binding_status_rows(registry: &HotkeyRegistry) -> Vec<(HotkeyBinding, bool, bool)> {
+    registry
+        .bindings()
+        .iter()
+        .cloned()
+        .map(|binding| {
+            let registered = binding.is_registered();
+            let failed = binding.is_failed();
+            (binding, registered, failed)
+        })
+        .collect()
+}
+
+fn receipt(action: impl Into<String>, message: impl Into<String>) -> ActionReceipt {
+    ActionReceipt {
+        action: action.into(),
+        message: message.into(),
+    }
+}
+
+fn ensure_action_ok(response: &ActionResponse) -> Result<(), ConsoleError> {
+    if response.ok {
+        Ok(())
+    } else {
+        Err(response_error(&response.body, "action-failed"))
+    }
+}
+
+fn ensure_library_ok(response: &LibraryResponse, missing_error: &str) -> Result<(), ConsoleError> {
+    if response.ok {
+        Ok(())
+    } else {
+        Err(response_error(&response.body, missing_error))
+    }
+}
+
+fn response_error(body: &Value, fallback: &str) -> ConsoleError {
+    let code = body
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|code| !code.trim().is_empty())
+        .unwrap_or(fallback);
+    ConsoleError::from_code(code)
+}
+
+fn session_error(error: ConsoleError) -> ConsoleError {
+    let detail = error.detail.clone().unwrap_or_default();
+    if detail.contains("不能") || detail.contains("不存在") || detail.contains("没有可恢复")
+    {
+        ConsoleError::invalid_argument(detail)
+    } else {
+        error
+    }
+}
+
+fn session_message_error(message: String) -> ConsoleError {
+    if message.contains("不能") || message.contains("不存在") || message.contains("没有可恢复")
+    {
+        ConsoleError::invalid_argument(message)
+    } else {
+        ConsoleError::runtime(message)
+    }
+}
+
+fn safe_session_filename(session_id: &str) -> String {
+    let mut sanitized = String::new();
+    for character in session_id.trim().chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+            sanitized.push(character);
+        } else if !sanitized.ends_with('_') {
+            sanitized.push('_');
+        }
+    }
+    let trimmed = sanitized.trim_matches(|character| character == '.' || character == '_');
+    if trimmed.is_empty() {
+        "session".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+fn write_session_export(directory: &Path, export: &SessionExport) -> Result<PathBuf, ConsoleError> {
+    fs::create_dir_all(directory)
+        .map_err(|error| ConsoleError::runtime(format!("创建导出目录失败：{error}")))?;
+    let stem = safe_session_filename(&export.session.session_id);
+    let json_path = directory.join(format!("{stem}.json"));
+    let markdown_path = directory.join(format!("{stem}.md"));
+    let document = serde_json::to_string_pretty(export)
+        .map_err(|error| ConsoleError::runtime(format!("序列化场次导出失败：{error}")))?;
+    fs::write(&json_path, document)
+        .map_err(|error| ConsoleError::runtime(format!("写入场次导出失败：{error}")))?;
+    fs::write(&markdown_path, export.recap.as_bytes())
+        .map_err(|error| ConsoleError::runtime(format!("写入复盘文件失败：{error}")))?;
+    Ok(json_path)
+}
+
+fn hotkey_success_message(action: &str, before: &zhouzhou_domain::State) -> String {
+    match action {
+        "F1" if before.status == Status::Singing => "当前歌曲已完成",
+        "F1" => "已开始演唱当前歌曲",
+        "F2" if before.status == Status::Break => "休息结束，继续直播",
+        "F2" => "已进入休息",
+        "F3" => "盲盒已揭晓",
+        "F4" => "已撤销最近操作",
+        "F5" => "已跳过当前歌曲",
+        "F9" if before.hidden => "已显示 OBS 叠层",
+        "F9" => "已隐藏 OBS 叠层",
+        "F6" => "已通过点歌并加入队尾",
+        "F7" => "已拒绝该点歌",
+        _ => "操作已完成",
+    }
+    .to_string()
+}
+
+fn required_text<'a>(value: &'a str, label: &str) -> Result<&'a str, ConsoleError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ConsoleError::invalid_argument(format!("{label}不能为空")));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn parse_range(
+    label: &str,
+    raw: &str,
+    min: f64,
+    max: f64,
+    integer: bool,
+) -> Result<f64, ConsoleError> {
+    let value = raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| ConsoleError::invalid_argument(format!("{label}必须是数字")))?;
+    if !value.is_finite() || value < min || value > max || (integer && value.fract() != 0.0) {
+        return Err(ConsoleError::invalid_argument(format!(
+            "{label}必须在 {min} 到 {max} 之间{}",
+            if integer { "且为整数" } else { "" }
+        )));
+    }
+    Ok(value)
+}
+
+pub(crate) fn parse_integer(
+    label: &str,
+    raw: &str,
+    min: u64,
+    max: u64,
+) -> Result<u64, ConsoleError> {
+    let trimmed = raw.trim();
+    let value = trimmed
+        .parse::<u64>()
+        .map_err(|_| ConsoleError::invalid_argument(format!("{label}必须是非负整数")))?;
+    if value < min || value > max {
+        return Err(ConsoleError::invalid_argument(format!(
+            "{label}必须在 {min} 到 {max} 之间"
+        )));
+    }
+    Ok(value)
+}
+
+fn normalize_function_key(raw: &str) -> Option<String> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let number = upper.strip_prefix('F')?.parse::<u8>().ok()?;
+    (1..=24).contains(&number).then(|| format!("F{number}"))
+}
+
+fn parse_duration(raw: &str) -> Result<Option<u64>, ConsoleError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || ConsoleError::invalid_argument("时长请填写 mm:ss 或非负整数秒数");
+    let number = |part: &str| {
+        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        part.parse::<u64>().map_err(|_| invalid())
+    };
+    let Some((minutes, seconds)) = raw.split_once(':') else {
+        return number(raw).map(Some);
+    };
+    let remainder = number(seconds)?;
+    if seconds.len() != 2 || remainder >= 60 {
+        return Err(invalid());
+    }
+    let total = number(minutes)?
+        .checked_mul(60)
+        .and_then(|value| value.checked_add(remainder))
+        .ok_or_else(invalid)?;
+    Ok(Some(total))
+}
+
+fn library_body(
+    op: &str,
+    id: Option<&str>,
+    title: &str,
+    input: &LibrarySongInput,
+) -> Result<Value, ConsoleError> {
+    let aliases: Vec<_> = input
+        .aliases
+        .split([',', '，'])
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty())
+        .collect();
+    let mut body = json!({
+        "op": op,
+        "title": title.trim(),
+        "durationSec": parse_duration(&input.duration)?,
+        "aliases": aliases,
+        "allowBlindbox": input.allow_blindbox,
+        "tags": parse_tags(&input.tags),
+        "artist": input.artist.trim(),
+        "lyricist": input.lyricist.trim(),
+        "composer": input.composer.trim(),
+        "cue": input.cue.trim()
+    });
+    if let Some(id) = id {
+        if let Some(object) = body.as_object_mut() {
+            object.insert("id".to_string(), Value::String(id.to_string()));
+        }
+    }
+    Ok(body)
+}
+
+pub fn parse_tags(raw: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    for tag in raw.split([',', '，', '、', ';', '；', '/']) {
+        let tag = tag.trim();
+        if !tag.is_empty() && !tags.iter().any(|existing| existing == tag) {
+            tags.push(tag.to_string());
+        }
+    }
+    tags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zhouzhou_application::SystemRandom;
+    use zhouzhou_domain::StoredEvent;
+
+    fn test_backend() -> (tokio::runtime::Runtime, ConsoleBackend) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let core = CoreRuntime::fresh(json!({}), zhouzhou_domain::SongLibrary::default(), 1_000);
+        let backend =
+            ConsoleBackend::new(Arc::new(AsyncMutex::new(core)), runtime.handle().clone());
+        (runtime, backend)
+    }
+
+    #[test]
+    fn pages_only_write_their_own_fields() {
+        let (patch, _) = SettingsInput::Live {
+            room_id: " 123 ".into(),
+            auto_start_on_live: true,
+        }
+        .patch()
+        .unwrap();
+        assert_eq!(
+            patch,
+            json!({"anchor":{"roomId":"123"},"autoStartOnLive":true})
+        );
+        let (patch, _) = SettingsInput::Rules {
+            auto_approve_enabled: true,
+            auto_approve_level: "5".into(),
+            auto_approve_fan_club_only: true,
+            queue_max: "20".into(),
+            per_user_queue_max: "2".into(),
+            duplicate_policy: "notify".into(),
+            undo_levels: "4".into(),
+        }
+        .patch()
+        .unwrap();
+        assert_eq!(patch["duplicatePolicy"], "notify");
+        assert!(patch.get("anchor").is_none() && patch.get("hotkeys").is_none());
+        let mut keys = [" f24 ", "F2", "F3", "F4", "F5", "F6", "F7", "F9"].map(str::to_owned);
+        let (patch, _) = SettingsInput::Keys(keys.clone()).patch().unwrap();
+        assert_eq!(patch["hotkeys"]["startNext"], "F24");
+        assert_eq!(patch.as_object().unwrap().len(), 1);
+        for invalid in ["f2", "F0", "F25", ""] {
+            keys[0] = invalid.into();
+            assert!(SettingsInput::Keys(keys.clone()).patch().is_err());
+        }
+    }
+
+    #[test]
+    fn tag_parser_accepts_common_separators_and_deduplicates() {
+        assert_eq!(
+            parse_tags("流行, 古风，流行、周杰伦/经典"),
+            vec!["流行", "古风", "周杰伦", "经典"]
+        );
+        assert!(parse_tags(" ,， ").is_empty());
+    }
+
+    #[test]
+    fn snapshot_populates_statistics_from_runtime() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let now = 1_800_000_000_000i64;
+        let core = CoreRuntime::fresh(json!({}), zhouzhou_domain::SongLibrary::default(), now);
+        let backend =
+            ConsoleBackend::new(Arc::new(AsyncMutex::new(core)), runtime.handle().clone());
+        let snapshot = backend.snapshot_at(now).unwrap();
+        assert_eq!(snapshot.statistics.generated_at, now);
+        assert!(!snapshot.statistics.week_label.is_empty());
+        assert!(snapshot.statistics.week_start_ms > 0);
+        assert!(snapshot.statistics.week_end_ms > snapshot.statistics.week_start_ms);
+        assert!(snapshot.statistics.week_label.contains('–'));
+    }
+
+    #[test]
+    fn snapshot_exposes_event_derived_workflow_states() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let events = vec![
+            StoredEvent {
+                seq: 1,
+                t: 1_000,
+                kind: "session_new".into(),
+                p: json!({"sessionId":"s1"}),
+            },
+            StoredEvent {
+                seq: 2,
+                t: 2_000,
+                kind: "queue_add".into(),
+                p: json!({"itemId":"q1","kind":"song","value":"跳过"}),
+            },
+            StoredEvent {
+                seq: 3,
+                t: 3_000,
+                kind: "song_skip".into(),
+                p: json!({"itemId":"q1"}),
+            },
+            StoredEvent {
+                seq: 4,
+                t: 4_000,
+                kind: "request_in".into(),
+                p: json!({"requestId":"r1","kind":"song","value":"待处理"}),
+            },
+            StoredEvent {
+                seq: 5,
+                t: 5_000,
+                kind: "request_approve".into(),
+                p: json!({"requestId":"r1"}),
+            },
+            StoredEvent {
+                seq: 6,
+                t: 6_000,
+                kind: "request_in".into(),
+                p: json!({"requestId":"r2","kind":"song","value":"失败"}),
+            },
+            StoredEvent {
+                seq: 7,
+                t: 7_000,
+                kind: "request_reject".into(),
+                p: json!({"requestId":"r2"}),
+            },
+        ];
+        let core = CoreRuntime::from_parts(
+            json!({}),
+            json!({}),
+            zhouzhou_domain::SongLibrary::default(),
+            events,
+            "s1".into(),
+            None,
+            Box::new(SystemRandom),
+            None,
+        );
+        let backend =
+            ConsoleBackend::new(Arc::new(AsyncMutex::new(core)), runtime.handle().clone());
+        let snapshot = backend.snapshot_at(10_000).unwrap();
+        assert_eq!(snapshot.workflow.pending_count, 0);
+        assert_eq!(snapshot.workflow.accepted_count, 1);
+        assert_eq!(snapshot.workflow.failed_count, 1);
+        assert_eq!(snapshot.workflow.skipped_count, 1);
+        assert_eq!(snapshot.workflow.items.len(), 3);
+        assert_eq!(
+            snapshot
+                .workflow
+                .items
+                .iter()
+                .find(|item| item.item_id == "q1")
+                .unwrap()
+                .status_key,
+            "skipped"
+        );
+        drop(runtime);
+    }
+
+    #[test]
+    fn rename_queue_item_updates_title_and_rejects_invalid_input() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let now = 1_800_000_000_000i64;
+        let core = CoreRuntime::fresh(json!({}), zhouzhou_domain::SongLibrary::default(), now);
+        let backend =
+            ConsoleBackend::new(Arc::new(AsyncMutex::new(core)), runtime.handle().clone());
+        backend.add_song("晴天", now).unwrap();
+        let item_id = backend.snapshot_at(now).unwrap().queue[0].id.clone();
+
+        backend
+            .rename_queue_item(&item_id, "  晴天（现场）  ", now + 100)
+            .unwrap();
+        let snapshot = backend.snapshot_at(now + 200).unwrap();
+        assert_eq!(snapshot.queue[0].title, "晴天（现场）");
+
+        assert!(backend
+            .rename_queue_item(&item_id, "   ", now + 300)
+            .is_err());
+        assert!(backend
+            .rename_queue_item("missing", "新名字", now + 400)
+            .is_err());
+    }
+
+    #[test]
+    fn export_session_writes_json_and_markdown_and_blocks_current_delete() {
+        let (runtime, backend) = test_backend();
+        let now = 1_800_000_000_000i64;
+        backend.add_song("晴天", now).unwrap();
+        backend.dispatch_hotkey_at("F1", now + 1_000).unwrap();
+        backend.dispatch_hotkey_at("F1", now + 3_000).unwrap();
+        let session_id = backend.snapshot_at(now + 3_000).unwrap().session_id;
+        assert!(backend.delete_session(&session_id, now + 4_000).is_err());
+
+        let directory = std::env::temp_dir().join(format!(
+            "zhouzhou-native-export-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        let backend = backend.with_export_dir(&directory);
+        let receipt = backend.export_session(&session_id, now + 5_000).unwrap();
+        assert!(receipt.message.contains("已导出到"));
+        let stem = safe_session_filename(&session_id);
+        let json_path = directory.join(format!("{stem}.json"));
+        let markdown_path = directory.join(format!("{stem}.md"));
+        assert!(json_path.is_file());
+        assert!(markdown_path.is_file());
+        let document: Value =
+            serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(document["session"]["sessionId"], session_id);
+        assert_eq!(document["version"], 1);
+        assert!(document["events"].as_array().unwrap().len() >= 4);
+        assert!(fs::read_to_string(&markdown_path).unwrap().contains("晴天"));
+        let _ = fs::remove_dir_all(&directory);
+        drop(runtime);
+    }
+
+    #[test]
+    fn export_filename_strips_path_traversal_characters() {
+        assert_eq!(safe_session_filename("../../evil id"), "evil_id");
+        assert_eq!(safe_session_filename("..\\..\\x"), "x");
+        assert_eq!(safe_session_filename("  "), "session");
+        assert_eq!(
+            safe_session_filename("2026-12-29_190000"),
+            "2026-12-29_190000"
+        );
+    }
+}

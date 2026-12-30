@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://zhouzhou-radio.local/schemas/overlay-style-pack-v1.json",
+  "title": "舟粥电台叠层风格包 v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "label", "description", "capabilities"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{1,63}$"
+    },
+    "label": { "type": "string", "minLength": 1, "maxLength": 40 },
+    "description": { "type": "string", "maxLength": 200 },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["albumArt", "queue", "history", "ambient", "reveal"],
+      "properties": {
+        "albumArt": { "type": "boolean" },
+        "queue": { "type": "boolean" },
+        "history": { "type": "boolean" },
+        "ambient": { "type": "boolean" },
+        "reveal": { "type": "boolean" }
+      }
+    },
+    "renderer": {
+      "type": "string",
+      "description": "原生渲染器注册名，不允许执行任意脚本"
+    }
+  }
+}

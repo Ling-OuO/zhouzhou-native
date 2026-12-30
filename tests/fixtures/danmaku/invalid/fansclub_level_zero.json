@@ -1,0 +1,23 @@
+{
+  "schemaVersion": "1.0",
+  "platform": "douyin",
+  "roomId": "100000000001",
+  "messageId": "msg-invalid-3",
+  "timestamp": 1798700004900,
+  "receivedAt": 1798700004950,
+  "type": "chat",
+  "connectionState": "connected",
+  "user": {
+    "userId": "10001",
+    "nickname": "小A",
+    "fansClub": {
+      "name": null,
+      "level": 0,
+      "anchorId": "100000000000001",
+      "status": 1
+    }
+  },
+  "payload": {
+    "content": "排队 晴天"
+  }
+}

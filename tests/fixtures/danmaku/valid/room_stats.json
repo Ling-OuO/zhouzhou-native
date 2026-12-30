@@ -1,0 +1,15 @@
+{
+  "schemaVersion": "1.0",
+  "platform": "douyin",
+  "roomId": "100000000001",
+  "messageId": null,
+  "timestamp": 1798700600000,
+  "receivedAt": 1798700600010,
+  "type": "room_stats",
+  "connectionState": "connected",
+  "user": null,
+  "payload": {
+    "viewerCount": 128,
+    "likeCount": 2048
+  }
+}

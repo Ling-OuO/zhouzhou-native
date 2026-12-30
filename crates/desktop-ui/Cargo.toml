@@ -1,0 +1,25 @@
+[package]
+name = "zhouzhou-desktop-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "zhouzhou_desktop_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zhouzhou-desktop"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde_json.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "renderer-software", "backend-winit"] }
+tokio = { version = "1.0", features = ["sync", "rt", "rt-multi-thread"] }
+zhouzhou-application = { path = "../application" }
+zhouzhou-domain = { path = "../domain" }
+
+[target.'cfg(windows)'.dependencies]
+zhouzhou-platform-windows = { path = "../platform-windows" }

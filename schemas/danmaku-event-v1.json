@@ -1,0 +1,628 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:zhouzhou:danmaku:event:1.0",
+  "title": "舟粥电台统一弹幕事件 v1",
+  "description": "采集器与业务核心之间的共享事件信封。未知字段必须被忽略；已知事件类型按 payload 定义校验。",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "platform",
+    "roomId",
+    "messageId",
+    "timestamp",
+    "receivedAt",
+    "type",
+    "connectionState",
+    "user",
+    "payload"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+$"
+    },
+    "platform": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "roomId": {
+      "$ref": "#/$defs/nullableString"
+    },
+    "messageId": {
+      "$ref": "#/$defs/nullableString"
+    },
+    "timestamp": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "receivedAt": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "type": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "connectionState": {
+      "$ref": "#/$defs/connectionState"
+    },
+    "user": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/user"
+        }
+      ]
+    },
+    "payload": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": true,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "chat"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "user": {
+            "$ref": "#/$defs/user"
+          },
+          "payload": {
+            "$ref": "#/$defs/chatPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "user"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "user": {
+            "$ref": "#/$defs/user"
+          },
+          "payload": {
+            "$ref": "#/$defs/userPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "fans_club"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "user": {
+            "$ref": "#/$defs/user"
+          },
+          "payload": {
+            "$ref": "#/$defs/fansClubPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "live_started"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "user": {
+            "type": "null"
+          },
+          "payload": {
+            "$ref": "#/$defs/liveStartedPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "live_ended"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "user": {
+            "type": "null"
+          },
+          "payload": {
+            "$ref": "#/$defs/liveEndedPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "room_status"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "user": {
+            "type": "null"
+          },
+          "payload": {
+            "$ref": "#/$defs/roomStatusPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "connection_status"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "user": {
+            "type": "null"
+          },
+          "payload": {
+            "$ref": "#/$defs/connectionStatusPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "gift"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "user": {
+            "$ref": "#/$defs/user"
+          },
+          "payload": {
+            "$ref": "#/$defs/giftPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "follow"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "user": {
+            "$ref": "#/$defs/user"
+          },
+          "payload": {
+            "$ref": "#/$defs/followPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "like"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "user": {
+            "$ref": "#/$defs/user"
+          },
+          "payload": {
+            "$ref": "#/$defs/likePayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "enter"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "user": {
+            "$ref": "#/$defs/user"
+          },
+          "payload": {
+            "$ref": "#/$defs/enterPayload"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "room_stats"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "properties": {
+          "user": {
+            "type": "null"
+          },
+          "payload": {
+            "$ref": "#/$defs/roomStatsPayload"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "nullableString": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "nullableInteger": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "nullableNonNegativeInteger": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "connectionState": {
+      "type": "string",
+      "enum": [
+        "disconnected",
+        "connecting",
+        "connected",
+        "room_offline",
+        "reconnecting",
+        "error"
+      ]
+    },
+    "fansClub": {
+      "type": "object",
+      "required": [
+        "name",
+        "level",
+        "anchorId",
+        "status"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/nullableString"
+        },
+        "level": {
+          "$ref": "#/$defs/nullableInteger"
+        },
+        "anchorId": {
+          "$ref": "#/$defs/nullableString"
+        },
+        "status": {
+          "$ref": "#/$defs/nullableNonNegativeInteger"
+        }
+      },
+      "additionalProperties": true
+    },
+    "user": {
+      "type": "object",
+      "required": [
+        "userId",
+        "nickname",
+        "fansClub"
+      ],
+      "properties": {
+        "userId": {
+          "$ref": "#/$defs/nullableString"
+        },
+        "nickname": {
+          "$ref": "#/$defs/nullableString"
+        },
+        "fansClub": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/fansClub"
+            }
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "chatPayload": {
+      "type": "object",
+      "required": [
+        "content"
+      ],
+      "properties": {
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      },
+      "additionalProperties": true
+    },
+    "userPayload": {
+      "type": "object",
+      "required": [
+        "action"
+      ],
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "enter",
+            "leave",
+            "unknown"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "fansClubPayload": {
+      "type": "object",
+      "required": [
+        "action",
+        "level",
+        "anchorId"
+      ],
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "join",
+            "level_up",
+            "level_down",
+            "unknown"
+          ]
+        },
+        "level": {
+          "$ref": "#/$defs/nullableInteger"
+        },
+        "anchorId": {
+          "$ref": "#/$defs/nullableString"
+        }
+      },
+      "additionalProperties": true
+    },
+    "liveStartedPayload": {
+      "type": "object",
+      "required": [
+        "startedAt",
+        "title"
+      ],
+      "properties": {
+        "startedAt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "title": {
+          "$ref": "#/$defs/nullableString"
+        }
+      },
+      "additionalProperties": true
+    },
+    "liveEndedPayload": {
+      "type": "object",
+      "required": [
+        "endedAt"
+      ],
+      "properties": {
+        "endedAt": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": true
+    },
+    "roomStatusPayload": {
+      "type": "object",
+      "required": [
+        "live",
+        "startedAt",
+        "title"
+      ],
+      "properties": {
+        "live": {
+          "type": "boolean"
+        },
+        "startedAt": {
+          "$ref": "#/$defs/nullableInteger"
+        },
+        "title": {
+          "$ref": "#/$defs/nullableString"
+        }
+      },
+      "additionalProperties": true
+    },
+    "connectionStatusPayload": {
+      "type": "object",
+      "required": [
+        "previous",
+        "reason",
+        "retryInMs"
+      ],
+      "properties": {
+        "previous": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/connectionState"
+            }
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/nullableString"
+        },
+        "retryInMs": {
+          "$ref": "#/$defs/nullableNonNegativeInteger"
+        }
+      },
+      "additionalProperties": true
+    },
+    "giftPayload": {
+      "type": "object",
+      "required": [
+        "giftId",
+        "giftName",
+        "count",
+        "diamond"
+      ],
+      "properties": {
+        "giftId": {
+          "$ref": "#/$defs/nullableString"
+        },
+        "giftName": {
+          "$ref": "#/$defs/nullableString"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "diamond": {
+          "$ref": "#/$defs/nullableNonNegativeInteger"
+        }
+      },
+      "additionalProperties": true
+    },
+    "followPayload": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": true
+    },
+    "likePayload": {
+      "type": "object",
+      "required": [
+        "count"
+      ],
+      "properties": {
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": true
+    },
+    "enterPayload": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": true
+    },
+    "roomStatsPayload": {
+      "type": "object",
+      "required": [
+        "viewerCount",
+        "likeCount"
+      ],
+      "properties": {
+        "viewerCount": {
+          "$ref": "#/$defs/nullableNonNegativeInteger"
+        },
+        "likeCount": {
+          "$ref": "#/$defs/nullableNonNegativeInteger"
+        }
+      },
+      "additionalProperties": true
+    }
+  }
+}

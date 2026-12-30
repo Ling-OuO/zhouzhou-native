@@ -1,0 +1,1051 @@
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::{
+    blindbox::{DrawOutcome, RandomSource},
+    js,
+    state::{
+        Badge, BreakState, Item, ItemKind, Request, Reveal, SongLibrary, SongTimer, State, Status,
+        Sung,
+    },
+};
+
+pub const UNDOABLE: &[&str] = &[
+    "request_in",
+    "request_auto",
+    "request_approve",
+    "request_reject",
+    "queue_add",
+    "queue_remove",
+    "queue_clear",
+    "queue_move",
+    "queue_rename",
+    "song_start",
+    "song_finish",
+    "song_skip",
+    "song_resing",
+    "blindbox_draw",
+    "settings_update",
+];
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct StoredEvent {
+    pub seq: i64,
+    pub t: i64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub p: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct PendingEvent {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub p: Value,
+}
+
+impl PendingEvent {
+    fn new(kind: &str, p: Value) -> Self {
+        Self {
+            kind: kind.to_string(),
+            p,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Timers {
+    pub song_ms: i64,
+    pub total_ms: i64,
+    pub wall_ms: i64,
+    pub break_ms: i64,
+    pub is_empty: bool,
+}
+
+pub type DrawFn<'a> = dyn Fn(&str, &[String], &SongLibrary) -> DrawOutcome + 'a;
+
+pub struct ActionContext<'a> {
+    pub events: &'a [StoredEvent],
+    pub library: Option<&'a SongLibrary>,
+    pub draw: Option<&'a DrawFn<'a>>,
+}
+
+impl<'a> ActionContext<'a> {
+    pub fn new(events: &'a [StoredEvent]) -> Self {
+        Self {
+            events,
+            library: None,
+            draw: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ActionOutcome {
+    Ok { events: Vec<PendingEvent> },
+    Err { error: String, name: Option<String> },
+}
+
+impl ActionOutcome {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok { .. })
+    }
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    value.as_object().and_then(|object| object.get(key))
+}
+
+fn nullable_number(value: Option<&Value>, fallback: i64) -> i64 {
+    match value {
+        None | Some(Value::Null) => fallback,
+        Some(value) => js::number(Some(value)) as i64,
+    }
+}
+
+fn nullable_string(value: Option<&Value>) -> Option<String> {
+    match value {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(js::string(Some(value))),
+    }
+}
+
+fn parse_badge(value: Option<&Value>) -> Option<Badge> {
+    let object = value?.as_object()?;
+    let level = object.get("level")?.as_f64()?;
+    Some(Badge {
+        name: object
+            .get("name")
+            .map(|name| js::string(Some(name)))
+            .unwrap_or_default(),
+        level,
+    })
+}
+
+fn song_ms_at(state: &State, now: i64) -> i64 {
+    let Some(started_at) = state.song.started_at else {
+        return 0;
+    };
+    let end = state.song.pause_start.unwrap_or(now);
+    (end - started_at - state.song.paused_acc).max(0)
+}
+
+fn make_item(
+    item_id: String,
+    kind: ItemKind,
+    value: String,
+    nick: Option<String>,
+    source: &str,
+    at: i64,
+) -> Item {
+    let title = if kind == ItemKind::Song {
+        value.clone()
+    } else {
+        String::new()
+    };
+    Item {
+        item_id,
+        kind,
+        value,
+        title,
+        nick,
+        source: source.to_string(),
+        at,
+        song_id: None,
+    }
+}
+
+fn approve(state: &mut State, request_id: &str, item_id: String, t: i64) -> bool {
+    let Some(index) = state
+        .pending
+        .iter()
+        .position(|request| request.request_id == request_id)
+    else {
+        return false;
+    };
+    let request = state.pending.remove(index);
+    state.queue.push(make_item(
+        item_id,
+        request.kind,
+        request.value,
+        request.nick,
+        "danmaku",
+        t,
+    ));
+    state.n += 1;
+    state.sync_current();
+    true
+}
+
+fn return_to_pool(state: &mut State, item: &Item) {
+    if let Some(song_id) = &item.song_id {
+        if !song_id.is_empty() {
+            state.pool.drawn.retain(|drawn| drawn != song_id);
+        }
+    }
+}
+
+fn parse_request_payload(event: &StoredEvent, auto: bool) -> Request {
+    let p = &event.p;
+    let kind = if field(p, "kind").and_then(Value::as_str) == Some("blindbox") {
+        ItemKind::Blindbox
+    } else {
+        ItemKind::Song
+    };
+    Request {
+        request_id: js::string(field(p, "requestId")),
+        nick: nullable_string(field(p, "nick")),
+        badge: parse_badge(field(p, "badge")),
+        kind,
+        value: js::string(field(p, "value")),
+        source: js::string(field(p, "source")),
+        ts: nullable_number(field(p, "ts"), 0),
+        full: if auto {
+            false
+        } else {
+            js::truthy(field(p, "full"))
+        },
+        at: event.t,
+        dup: if auto {
+            None
+        } else {
+            js::truthy(field(p, "dup")).then_some(true)
+        },
+    }
+}
+
+fn start_song(state: &mut State, t: i64) {
+    state.status = Status::Singing;
+    state.x += 1;
+    state.song = SongTimer {
+        started_at: Some(t),
+        ..SongTimer::default()
+    };
+}
+
+fn advance_queue(state: &mut State, event: &StoredEvent) {
+    if !state.queue.is_empty() {
+        state.queue.remove(0);
+    }
+    let next_id = event.p.get("nextItemId").and_then(Value::as_str);
+    if state
+        .queue
+        .first()
+        .is_some_and(|item| Some(item.item_id.as_str()) == next_id)
+    {
+        start_song(state, event.t);
+    } else {
+        state.status = Status::Idle;
+        state.song = SongTimer::default();
+    }
+}
+
+/// Applies one event, including any automatic transition covered by the same undo.
+pub fn apply_event(state: &mut State, event: &StoredEvent) {
+    let t = event.t;
+    let p = &event.p;
+    match event.kind.as_str() {
+        "session_new" => {
+            if let Some(session_id) = nullable_string(field(p, "sessionId")) {
+                state.session_id = Some(session_id);
+            }
+            state.started_at = None;
+            state.ended_at = None;
+        }
+        "overlay_hidden" => {
+            state.hidden = js::truthy(field(p, "hidden"));
+        }
+        "session_start" => {
+            if state.started_at.unwrap_or(0) == 0 {
+                state.started_at = Some(nullable_number(field(p, "at"), t));
+            }
+            state.ended_at = None;
+            state.locked = false;
+        }
+        "session_end" => {
+            if state.started_at.unwrap_or(0) != 0 && state.ended_at.unwrap_or(0) == 0 {
+                state.ended_at = Some(nullable_number(field(p, "at"), t));
+            }
+        }
+        "request_in" => {
+            state.pending.push(parse_request_payload(event, false));
+        }
+        "request_auto" => {
+            state.pending.push(parse_request_payload(event, true));
+            let request_id = js::string(field(p, "requestId"));
+            approve(state, &request_id, format!("q_{}", event.seq), t);
+        }
+        "request_approve" => {
+            let request_id = js::string(field(p, "requestId"));
+            approve(state, &request_id, format!("q_{}", event.seq), t);
+        }
+        "request_reject" => {
+            let request_id = field(p, "requestId").map(|value| js::string(Some(value)));
+            state
+                .pending
+                .retain(|request| Some(&request.request_id) != request_id.as_ref());
+        }
+        "queue_add" => {
+            let item_id = if js::truthy(field(p, "itemId")) {
+                js::string(field(p, "itemId"))
+            } else {
+                format!("q_{}", event.seq)
+            };
+            let kind = if field(p, "kind").and_then(Value::as_str) == Some("blindbox") {
+                ItemKind::Blindbox
+            } else {
+                ItemKind::Song
+            };
+            let value = js::string(field(p, "value")).trim().to_string();
+            state.queue.push(make_item(
+                item_id,
+                kind,
+                value,
+                nullable_string(field(p, "nick")),
+                "manual",
+                t,
+            ));
+            state.n += 1;
+        }
+        "queue_rename" => {
+            let item_id = js::string(field(p, "itemId"));
+            if let Some(item) = state.queue.iter_mut().find(|item| item.item_id == item_id) {
+                item.title = js::slice_utf16(&js::string(field(p, "title")), 60);
+                if item.kind == ItemKind::Song {
+                    item.value = item.title.clone();
+                }
+            }
+        }
+        "queue_remove" => {
+            let item_id = js::string(field(p, "itemId"));
+            let was_current = state
+                .current
+                .as_ref()
+                .is_some_and(|current| current.item_id == item_id);
+            let before = state.queue.len();
+            state.queue.retain(|item| item.item_id != item_id);
+            if state.queue.len() < before {
+                state.n = (state.n - 1).max(0);
+            }
+            if was_current {
+                if state.status == Status::Singing {
+                    state.total.acc += song_ms_at(state, t);
+                }
+                state.status = Status::Idle;
+                state.song = SongTimer::default();
+            }
+        }
+        "queue_clear" => {
+            state.n = (state.n - state.queue.len() as i64).max(0);
+            for item in std::mem::take(&mut state.queue) {
+                return_to_pool(state, &item);
+            }
+            if state.status == Status::Singing {
+                state.x = (state.x - 1).max(0);
+            }
+            state.status = Status::Idle;
+            state.song = SongTimer::default();
+            state.reveal = None;
+        }
+        "queue_move" => {
+            let item_id = js::string(field(p, "itemId"));
+            if let Some(index) = state.queue.iter().position(|item| item.item_id == item_id) {
+                let item = state.queue.remove(index);
+                let number = js::number(field(p, "toIndex"));
+                let raw = if number.is_finite() && number != 0.0 {
+                    number.trunc() as i64
+                } else {
+                    0
+                };
+                let target = raw.clamp(0, state.queue.len() as i64) as usize;
+                state.queue.insert(target, item);
+            }
+        }
+        "song_start" => {
+            if state.current.is_some() {
+                start_song(state, t);
+            }
+        }
+        "song_finish" => {
+            if let Some(current) = state.current.clone() {
+                let ms = song_ms_at(state, t);
+                state.sung.push(Sung {
+                    item_id: current.item_id,
+                    title: current.title,
+                    nick: current.nick,
+                    started_at: state.song.started_at,
+                    ms,
+                });
+                state.total.acc += ms;
+                advance_queue(state, event);
+            }
+        }
+        "song_skip" => {
+            if let Some(current) = state.current.clone() {
+                if state.status == Status::Singing && p.get("nextItemId").is_some() {
+                    state.x = (state.x - 1).max(0);
+                }
+                return_to_pool(state, &current);
+                state.n = (state.n - 1).max(0);
+                advance_queue(state, event);
+            }
+        }
+        "song_resing" => {
+            if let Some(current) = state.current.clone() {
+                if state.status == Status::Singing {
+                    state.total.acc += song_ms_at(state, t);
+                }
+                return_to_pool(state, &current);
+                state.song = SongTimer {
+                    started_at: Some(t),
+                    paused_acc: 0,
+                    pause_start: None,
+                };
+                state.status = Status::Singing;
+            }
+        }
+        "blindbox_draw" => {
+            let title = js::string(field(p, "title"));
+            let song_id = field(p, "songId").map(|value| js::string(Some(value)));
+            if state.current.is_some() {
+                if let Some(current) = state.queue.first_mut() {
+                    current.title = title.clone();
+                    current.song_id = song_id.clone();
+                }
+            }
+            if let Some(song_id) = &song_id {
+                if !song_id.is_empty() && !state.pool.drawn.contains(song_id) {
+                    state.pool.drawn.push(song_id.clone());
+                }
+            }
+            let roll = field(p, "roll")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            state.reveal = Some(Reveal {
+                title,
+                tag: js::string(field(p, "tag")),
+                at: t,
+                roll,
+            });
+        }
+        "break_start" => {
+            state.break_state = BreakState {
+                started_at: Some(t),
+                resume_to: if state.status == Status::Singing {
+                    Status::Singing
+                } else {
+                    Status::Idle
+                },
+            };
+            state.song.pause_start = Some(t);
+            state.status = Status::Break;
+        }
+        "break_end" => {
+            if let Some(pause_start) = state.song.pause_start {
+                state.song.paused_acc += t - pause_start;
+                state.song.pause_start = None;
+            }
+            state.status = state.break_state.resume_to;
+            state.break_state.started_at = None;
+        }
+        "settings_update" => {
+            if let (Some(target), Some(patch)) = (
+                state.settings.as_object_mut(),
+                field(p, "patch").and_then(Value::as_object),
+            ) {
+                for (key, value) in patch {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    state.sync_current();
+}
+
+pub fn fold(events: &[StoredEvent], settings: Value, _library: Option<&SongLibrary>) -> State {
+    let undone_set: HashSet<i64> = events
+        .iter()
+        .filter(|event| event.kind == "undo")
+        .filter_map(|event| field(&event.p, "targetSeq").and_then(Value::as_i64))
+        .collect();
+    let mut undone = Vec::new();
+    for event in events {
+        if event.kind == "undo" {
+            if let Some(target) = field(&event.p, "targetSeq").and_then(Value::as_i64) {
+                if !undone.contains(&target) {
+                    undone.push(target);
+                }
+            }
+        }
+    }
+    let _ = undone_set;
+    let mut state = State::initial(settings);
+    for event in events {
+        if event.seq > state.last_seq {
+            state.last_seq = event.seq;
+        }
+        if undone.contains(&event.seq) {
+            if event.kind == "request_auto" {
+                let mut converted = event.clone();
+                converted.kind = "request_in".to_string();
+                apply_event(&mut state, &converted);
+            }
+            continue;
+        }
+        apply_event(&mut state, event);
+    }
+    state.undone = undone;
+    state
+}
+
+pub fn derive_timers(state: &State, now: i64) -> Timers {
+    let now = if state
+        .ended_at
+        .is_some_and(|ended| ended != 0 && now > ended)
+    {
+        state.ended_at.unwrap()
+    } else {
+        now
+    };
+    let song_ms = song_ms_at(state, now);
+    let singing_now = state.status == Status::Singing;
+    let frozen_singing =
+        state.status == Status::Break && state.break_state.resume_to == Status::Singing;
+    let active_singing = singing_now || frozen_singing;
+    Timers {
+        song_ms: if active_singing { song_ms } else { 0 },
+        total_ms: state.total.acc + if active_singing { song_ms } else { 0 },
+        wall_ms: state
+            .started_at
+            .filter(|started| *started != 0)
+            .map(|started| (now - started).max(0))
+            .unwrap_or(0),
+        break_ms: state
+            .break_state
+            .started_at
+            .filter(|started| *started != 0)
+            .map(|started| (now - started).max(0))
+            .unwrap_or(0),
+        is_empty: state.status == Status::Idle && state.queue.is_empty(),
+    }
+}
+
+fn err(error: &str) -> ActionOutcome {
+    ActionOutcome::Err {
+        error: error.to_string(),
+        name: None,
+    }
+}
+
+fn ok(events: Vec<PendingEvent>) -> ActionOutcome {
+    ActionOutcome::Ok { events }
+}
+
+fn action_event(kind: &str) -> ActionOutcome {
+    ok(vec![PendingEvent::new(kind, json!({}))])
+}
+
+fn request_id_field(args: &Value) -> Option<&str> {
+    args.get("requestId").and_then(Value::as_str)
+}
+
+fn truthy_request_id(args: &Value) -> bool {
+    js::truthy(args.get("requestId"))
+}
+
+fn find_request<'a>(state: &'a State, args: &Value) -> Option<&'a Request> {
+    if truthy_request_id(args) {
+        let request_id = request_id_field(args)?;
+        state
+            .pending
+            .iter()
+            .find(|request| request.request_id == request_id)
+    } else {
+        state.pending.first()
+    }
+}
+
+pub fn apply_action(
+    state: &State,
+    name: &str,
+    args: &Value,
+    context: &ActionContext<'_>,
+) -> ActionOutcome {
+    match name {
+        "renameItem" => {
+            let value = js::string(args.get("title")).trim().to_string();
+            if value.is_empty() {
+                return err("empty");
+            }
+            let item_id = args.get("itemId").and_then(Value::as_str).unwrap_or("");
+            if !state.queue.iter().any(|item| item.item_id == item_id) {
+                return err("not-found");
+            }
+            ok(vec![PendingEvent::new(
+                "queue_rename",
+                json!({"itemId": item_id, "title": js::slice_utf16(&value, 60)}),
+            )])
+        }
+        "toggleHidden" => ok(vec![PendingEvent::new(
+            "overlay_hidden",
+            json!({"hidden": !state.hidden}),
+        )]),
+        "startStream" => action_event("session_start"),
+        "endStream" => {
+            if state.started_at.unwrap_or(0) == 0 || state.ended_at.unwrap_or(0) != 0 {
+                err("not-live")
+            } else {
+                action_event("session_end")
+            }
+        }
+        "consoleSkip" if state.status == Status::Singing => {
+            let Some(current) = &state.current else {
+                return err("queue-empty");
+            };
+            // Null marks a live skip without starting another performance.
+            ok(vec![PendingEvent::new(
+                "song_skip",
+                json!({"itemId": current.item_id, "nextItemId": null}),
+            )])
+        }
+        "consoleClear" => {
+            if state.status == Status::Break {
+                return err("break");
+            }
+            if state.queue.is_empty() {
+                return err("queue-empty");
+            }
+            let ids: Vec<_> = state.queue.iter().map(|item| &item.item_id).collect();
+            ok(vec![PendingEvent::new(
+                "queue_clear",
+                json!({"itemIds": ids}),
+            )])
+        }
+        "F1" | "consoleNext" => {
+            if state.status == Status::Break {
+                return err("break");
+            }
+            if state.status == Status::Singing {
+                let mut payload = Map::new();
+                if let Some(current) = &state.current {
+                    payload.insert("itemId".to_string(), Value::String(current.item_id.clone()));
+                }
+                return ok(vec![PendingEvent::new(
+                    "song_finish",
+                    Value::Object(payload),
+                )]);
+            }
+            let Some(current) = &state.current else {
+                return err("queue-empty");
+            };
+            let mut events = Vec::new();
+            if state.started_at.unwrap_or(0) == 0 || state.ended_at.unwrap_or(0) != 0 {
+                events.push(PendingEvent::new("session_start", json!({})));
+            }
+            events.push(PendingEvent::new(
+                "song_start",
+                json!({"itemId": current.item_id}),
+            ));
+            ok(events)
+        }
+        "F2" => action_event(if state.status == Status::Break {
+            "break_end"
+        } else {
+            "break_start"
+        }),
+        "F3" => {
+            if state.status != Status::Idle {
+                return err("not-idle");
+            }
+            let Some(current) = &state.current else {
+                return err("not-blindbox");
+            };
+            if current.kind != ItemKind::Blindbox {
+                return err("not-blindbox");
+            }
+            if current.song_id.is_some() {
+                return err("already-drawn");
+            }
+            let empty_library = SongLibrary::default();
+            let library = context.library.unwrap_or(&empty_library);
+            let outcome = context
+                .draw
+                .map(|draw| draw(&current.value, &state.pool.drawn, library))
+                .unwrap_or(DrawOutcome::Err {
+                    reason: "no-match".to_string(),
+                });
+            match outcome {
+                DrawOutcome::Ok { song, roll } => ok(vec![PendingEvent::new(
+                    "blindbox_draw",
+                    json!({
+                        "itemId": current.item_id,
+                        "tag": current.value,
+                        "songId": song.id,
+                        "title": song.title,
+                        "roll": roll
+                    }),
+                )]),
+                DrawOutcome::Err { reason } => err(if reason.is_empty() {
+                    "no-match"
+                } else {
+                    &reason
+                }),
+            }
+        }
+        "F4" => {
+            if state.status == Status::Break {
+                return err("break");
+            }
+            let mut trailing_undos = 0usize;
+            for event in context.events.iter().rev() {
+                if event.kind == "undo" {
+                    trailing_undos += 1;
+                } else {
+                    break;
+                }
+            }
+            let configured = match state.settings.get("undoLevels") {
+                None | Some(Value::Null) => 1.0,
+                value => js::number(value),
+            };
+            if trailing_undos as f64 >= configured {
+                return err("nothing-to-undo");
+            }
+            let Some(mut index) = context.events.len().checked_sub(1 + trailing_undos) else {
+                return err("nothing-to-undo");
+            };
+            loop {
+                let event = &context.events[index];
+                if event.kind == "undo" {
+                    break;
+                }
+                if UNDOABLE.contains(&event.kind.as_str()) && !state.undone.contains(&event.seq) {
+                    return ok(vec![PendingEvent::new(
+                        "undo",
+                        json!({"targetSeq": event.seq}),
+                    )]);
+                }
+                if index == 0 {
+                    break;
+                }
+                index -= 1;
+            }
+            err("nothing-to-undo")
+        }
+        "F5" | "consoleSkip" => {
+            if state.status == Status::Singing {
+                let mut payload = Map::new();
+                if let Some(current) = &state.current {
+                    payload.insert("itemId".to_string(), Value::String(current.item_id.clone()));
+                }
+                ok(vec![PendingEvent::new(
+                    "song_resing",
+                    Value::Object(payload),
+                )])
+            } else if state.status == Status::Idle && state.current.is_some() {
+                let current = state.current.as_ref().unwrap();
+                ok(vec![PendingEvent::new(
+                    "song_skip",
+                    json!({"itemId": current.item_id}),
+                )])
+            } else {
+                err(if state.status == Status::Break {
+                    "break"
+                } else {
+                    "queue-empty"
+                })
+            }
+        }
+        "F6" | "approve" => {
+            let Some(request) = find_request(state, args) else {
+                return err("no-pending");
+            };
+            ok(vec![PendingEvent::new(
+                "request_approve",
+                json!({"requestId": request.request_id}),
+            )])
+        }
+        "F7" | "reject" => {
+            let Some(request) = find_request(state, args) else {
+                return err("no-pending");
+            };
+            ok(vec![PendingEvent::new(
+                "request_reject",
+                json!({"requestId": request.request_id}),
+            )])
+        }
+        "addSong" | "addBlindbox" => {
+            let value = js::string(args.get("value")).trim().to_string();
+            if value.is_empty() {
+                return err("empty");
+            }
+            ok(vec![PendingEvent::new(
+                "queue_add",
+                json!({
+                    "kind": if name == "addBlindbox" { "blindbox" } else { "song" },
+                    "value": js::slice_utf16(&value, 40)
+                }),
+            )])
+        }
+        "removeItem" => {
+            let mut payload = Map::new();
+            if let Some(item_id) = args.get("itemId") {
+                payload.insert("itemId".to_string(), item_id.clone());
+            }
+            ok(vec![PendingEvent::new(
+                "queue_remove",
+                Value::Object(payload),
+            )])
+        }
+        "moveItem" => {
+            let number = js::number(args.get("toIndex"));
+            let target = if number.is_finite() && number != 0.0 {
+                number.trunc() as i64
+            } else {
+                0
+            };
+            let mut payload = Map::new();
+            if let Some(item_id) = args.get("itemId") {
+                payload.insert("itemId".to_string(), item_id.clone());
+            }
+            payload.insert("toIndex".to_string(), json!(target));
+            ok(vec![PendingEvent::new(
+                "queue_move",
+                Value::Object(payload),
+            )])
+        }
+        "endSession" => action_event("session_end"),
+        "updateSettings" => {
+            let patch = match args.get("patch") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => json!({}),
+                Some(value) => value.clone(),
+            };
+            ok(vec![PendingEvent::new(
+                "settings_update",
+                json!({"patch": patch}),
+            )])
+        }
+        _ => ActionOutcome::Err {
+            error: "unknown-action".to_string(),
+            name: Some(name.to_string()),
+        },
+    }
+}
+
+pub fn draw_from_random<R: RandomSource>(
+    rng: &mut R,
+) -> impl Fn(&str, &[String], &SongLibrary) -> DrawOutcome + '_ {
+    let rng = std::cell::RefCell::new(rng);
+    move |tag, drawn, library| {
+        crate::blindbox::draw_with_rng(library, tag, drawn, &mut **rng.borrow_mut())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(seq: i64, t: i64, kind: &str, p: Value) -> StoredEvent {
+        StoredEvent {
+            seq,
+            t,
+            kind: kind.to_string(),
+            p,
+        }
+    }
+
+    #[test]
+    fn console_actions_restore_the_entire_performance_with_one_undo() {
+        for (action, kind) in [
+            ("consoleNext", "song_finish"),
+            ("consoleSkip", "song_skip"),
+            ("consoleClear", "queue_clear"),
+        ] {
+            let mut events = vec![
+                event(1, 100, "session_start", json!({})),
+                event(
+                    2,
+                    200,
+                    "queue_add",
+                    json!({"kind":"blindbox","value":"流行"}),
+                ),
+                event(3, 300, "blindbox_draw", json!({"songId":"s1","title":"A"})),
+                event(4, 400, "queue_add", json!({"kind":"song","value":"B"})),
+                event(5, 500, "request_in", json!({"requestId":"r1","value":"C"})),
+                event(6, 600, "song_start", json!({"itemId":"q_2"})),
+                event(7, 700, "break_start", json!({})),
+                event(8, 800, "break_end", json!({})),
+            ];
+            let mut before = fold(&events, json!({}), None);
+            let result = apply_action(&before, action, &json!({}), &ActionContext::new(&events));
+            let ActionOutcome::Ok { events: pending } = result else {
+                panic!("{action} failed");
+            };
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].kind, kind);
+            events.push(event(9, 1000, kind, pending[0].p.clone()));
+            let after = fold(&events, json!({}), None);
+            assert_eq!(after.pending, before.pending);
+            if action == "consoleClear" {
+                assert_eq!(pending[0].p["itemIds"], json!(["q_2", "q_4"]));
+                assert!(derive_timers(&after, 1100).is_empty);
+                assert!(after.current.is_none());
+                assert_eq!((after.x, after.n), (0, 0));
+            } else {
+                assert_eq!(pending[0].p["itemId"], "q_2");
+                assert!(pending[0].p["nextItemId"].is_null());
+                assert_eq!(after.current.as_ref().unwrap().item_id, "q_4");
+                assert_eq!(after.status, Status::Idle);
+                assert_eq!(after.song, SongTimer::default());
+                assert_eq!(derive_timers(&after, 61000).song_ms, 0);
+                assert_eq!(derive_timers(&after, 61000).total_ms, after.total.acc);
+                assert_eq!(after.x + 1, after.n);
+            }
+            if action == "consoleNext" {
+                assert_eq!(after.sung.len(), 1);
+                assert_eq!(after.sung[0].ms, 300);
+                assert_eq!(after.total.acc, 300);
+                assert_eq!(after.pool, before.pool);
+            } else {
+                assert!(after.sung.is_empty());
+                assert_eq!(after.total.acc, 0);
+                assert!(after.pool.drawn.is_empty());
+            }
+
+            let undo = apply_action(&after, "F4", &json!({}), &ActionContext::new(&events));
+            let ActionOutcome::Ok { events: undo } = undo else {
+                panic!("cannot undo {action}");
+            };
+            assert_eq!(
+                undo,
+                vec![PendingEvent::new("undo", json!({"targetSeq":9}))]
+            );
+            events.push(event(10, 1100, &undo[0].kind, undo[0].p.clone()));
+            before.last_seq = 10;
+            before.undone.push(9);
+            assert_eq!(fold(&events, json!({}), None), before, "{action}");
+        }
+    }
+
+    #[test]
+    fn console_advance_stops_at_end_or_unopened_blindbox() {
+        let mut events = vec![
+            event(1, 100, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 200, "song_start", json!({"itemId":"q_1"})),
+        ];
+        for remaining in 0..=1 {
+            if remaining == 1 {
+                events.push(event(3, 300, "queue_add", json!({"kind":"blindbox"})));
+            }
+            for action in ["consoleNext", "consoleSkip"] {
+                let mut state = fold(&events, json!({}), None);
+                let result = apply_action(&state, action, &json!({}), &ActionContext::new(&events));
+                let ActionOutcome::Ok { events: pending } = result else {
+                    panic!("{action} failed");
+                };
+                apply_event(
+                    &mut state,
+                    &event(4, 400, &pending[0].kind, pending[0].p.clone()),
+                );
+                assert_eq!(state.queue.len(), remaining);
+                assert_eq!(state.status, Status::Idle);
+                assert_eq!(state.song, SongTimer::default());
+            }
+        }
+    }
+
+    #[test]
+    fn request_auto_undo_returns_to_pending() {
+        let events = vec![
+            event(
+                1,
+                100,
+                "request_auto",
+                json!({
+                    "requestId":"r1","nick":"小舟","badge":{"name":"粉丝团","level":6},
+                    "kind":"song","value":"晴天","source":"dyhub","ts":99
+                }),
+            ),
+            event(2, 200, "undo", json!({"targetSeq":1})),
+        ];
+        let state = fold(&events, json!({}), None);
+        assert!(state.queue.is_empty());
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].nick.as_deref(), Some("小舟"));
+        assert_eq!(state.n, 0);
+    }
+
+    #[test]
+    fn full_song_flow_tracks_timers_and_history() {
+        let events = vec![
+            event(1, 1_000, "session_start", json!({})),
+            event(
+                2,
+                2_000,
+                "queue_add",
+                json!({"kind":"song","value":"晴天","nick":"主播"}),
+            ),
+            event(3, 3_000, "song_start", json!({"itemId":"q_2"})),
+            event(4, 10_000, "break_start", json!({})),
+            event(5, 15_000, "break_end", json!({})),
+            event(6, 23_000, "song_finish", json!({"itemId":"q_2"})),
+        ];
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.sung.len(), 1);
+        assert_eq!(state.sung[0].ms, 15_000);
+        assert_eq!(state.total.acc, 15_000);
+        let timers = derive_timers(&state, 30_000);
+        assert_eq!(timers.wall_ms, 29_000);
+        assert_eq!(timers.total_ms, 15_000);
+        assert!(timers.is_empty);
+    }
+
+    #[test]
+    fn end_session_keeps_pinned_original_unlock_quirk() {
+        let events = vec![
+            event(1, 1_000, "session_start", json!({})),
+            event(2, 2_000, "session_end", json!({})),
+        ];
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.ended_at, Some(2_000));
+        assert!(!state.locked);
+    }
+
+    #[test]
+    fn f1_auto_starts_stream_and_song() {
+        let events = vec![event(
+            1,
+            100,
+            "queue_add",
+            json!({"kind":"song","value":"稻香"}),
+        )];
+        let state = fold(&events, json!({}), None);
+        let outcome = apply_action(&state, "F1", &json!({}), &ActionContext::new(&events));
+        let ActionOutcome::Ok { events: pending } = outcome else {
+            panic!("expected success");
+        };
+        assert_eq!(pending[0].kind, "session_start");
+        assert_eq!(pending[1].kind, "song_start");
+    }
+
+    #[test]
+    fn undo_scans_only_before_previous_undo() {
+        let events = vec![
+            event(1, 1, "queue_add", json!({"kind":"song","value":"A"})),
+            event(2, 2, "undo", json!({"targetSeq":1})),
+            event(3, 3, "queue_add", json!({"kind":"song","value":"B"})),
+        ];
+        let state = fold(&events, json!({"undoLevels":2}), None);
+        let outcome = apply_action(&state, "F4", &json!({}), &ActionContext::new(&events));
+        let ActionOutcome::Ok { events: pending } = outcome else {
+            panic!("expected success");
+        };
+        assert_eq!(pending[0].p["targetSeq"], 3);
+    }
+}

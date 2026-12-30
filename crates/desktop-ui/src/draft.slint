@@ -1,0 +1,114 @@
+export struct Sticker {
+    file: string,
+    title: string,
+    img: image,
+    left: float,
+    top: float,
+    size: float,
+    angle: float,
+    opacity: float,
+    extra: string,
+}
+
+export struct SceneRect {
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+}
+
+export global OverlayDraft {
+    in-out property <string> form: "walkman";
+    in-out property <string> theme: "sakura";
+    in-out property <string> panel-x: "5";
+    in-out property <string> panel-y: "15";
+    in-out property <string> panel-width: "52";
+    in-out property <string> panel-scale: "100";
+    in-out property <string> panel-opacity: "62";
+    in-out property <string> list-count: "5";
+    in-out property <string> header-text: "NOW SINGING";
+    in-out property <string> brand-text: "舟粥电台";
+    in-out property <string> song-font: "";
+    in-out property <string> timer-font: "";
+    in-out property <bool> show-art: true;
+    in-out property <bool> show-credit: true;
+    in-out property <bool> show-next: true;
+    in-out property <bool> show-list: true;
+    in-out property <bool> show-history: false;
+    in-out property <bool> show-brand: true;
+    in-out property <string> reveal-x: "10";
+    in-out property <string> reveal-y: "52";
+    in-out property <string> reveal-width: "80";
+    in-out property <string> reveal-size: "8";
+    in-out property <string> reveal-font: "";
+    in-out property <bool> ambient-on: false;
+    in-out property <string> ambient-kind: "snow";
+
+
+
+    in-out property <string> art-mode: "disc";
+    in-out property <string> art-image;
+    in-out property <string> cover-uri;
+    in-out property <image> artwork;
+    in-out property <string> bar-seconds: "240";
+    in-out property <bool> hoverbar: true;
+    in-out property <bool> ribbon;
+    in-out property <string> ribbon-text: "LIVE";
+    in-out property <bool> star;
+    in-out property <bool> ticket;
+    in-out property <bool> ring;
+    in-out property <string> color-acc: "#E8B4C4";
+    in-out property <string> color-ink: "#6E5563";
+    in-out property <string> color-bg: "#FAECF1";
+    in-out property <string> density: "40";
+    in-out property <string> speed: "1";
+    in-out property <string> render-fps: "30";
+    in-out property <[Sticker]> stickers;
+    in-out property <int> selected: -1;
+    in-out property <int> section: 0;
+    in-out property <bool> dirty: false;
+    in-out property <bool> conflict: false;
+    in-out property <string> url;
+    in-out property <string> song;
+    in-out property <string> next;
+    in-out property <string> timer;
+    in-out property <float> song-progress: 0;
+    in-out property <bool> has-current: false;
+    in-out property <bool> live: false;
+    in-out property <int> queue-count: 0;
+    in-out property <int> history-count: 0;
+    in-out property <string> credit: "";
+    in-out property <bool> hidden;
+    in-out property <string> baseline;
+    in-out property <string> preview-layout;
+    in-out property <image> scene-image;
+    in-out property <bool> scene-image-ready: form == "walkman";
+    in-out property <string> scene-key;
+    in-out property <SceneRect> scene-panel;
+    in-out property <SceneRect> scene-status;
+    in-out property <SceneRect> scene-art;
+    in-out property <SceneRect> scene-meta;
+    in-out property <SceneRect> scene-progress;
+    in-out property <SceneRect> scene-controls;
+    in-out property <SceneRect> scene-nav;
+    in-out property <SceneRect> scene-brand;
+    in-out property <bool> scene-has-art;
+    in-out property <bool> scene-has-brand;
+    in-out property <float> scene-font-em;
+    in-out property <float> scene-inner-padding;
+    in-out property <float> scene-rows-origin-y;
+    in-out property <float> scene-row-height;
+    in-out property <float> scene-row-gap;
+    callback tick-preview(int);
+    callback save;
+    callback revert;
+    callback preview;
+    callback copy-url();
+    callback open-web;
+    callback add-sticker(string);
+    callback remove-sticker(int);
+    callback change-sticker(int, string, float);
+    callback pick-art;
+    callback load-art(string) -> image;
+    pure callback parse-color(string, color) -> color;
+}

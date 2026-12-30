@@ -1,0 +1,364 @@
+import { DesignTokens } from "design-tokens.slint";
+
+export component Label inherits Text {
+    color: DesignTokens.ink;
+    font-family: "Microsoft YaHei UI";
+    font-size: 13px;
+    vertical-alignment: center;
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> selected: false;
+    in property <bool> enabled: true;
+    in property <bool> compact: false;
+    in property <bool> exit-style;
+    in property <bool> quiet: false;
+    in property <string> key-label;
+    in property <image> icon;
+    callback clicked;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    height: root.exit-style ? 32px : root.compact ? 28px : 36px;
+    min-width: root.compact ? 28px : 36px;
+    preferred-width: max(self.min-width, content.preferred-width);
+    private property <bool> highlighted: root.enabled && (touch.has-hover || touch.pressed);
+    private property <color> foreground: !root.enabled ? DesignTokens.muted
+        : root.primary ? DesignTokens.surface
+        : root.danger && root.highlighted ? #b91c1c
+        : root.selected ? DesignTokens.accent
+        : root.quiet && !root.highlighted ? DesignTokens.muted : DesignTokens.ink;
+
+    Rectangle {
+        transform-scale: root.enabled && touch.pressed ? 0.985 : 1;
+        border-radius: root.compact ? 8px : 12px;
+        background: !root.enabled ? (root.quiet ? transparent : DesignTokens.subtle)
+            : root.primary ? (root.highlighted ? DesignTokens.accent-hover : DesignTokens.accent)
+            : root.danger && root.highlighted ? #fef2f2
+            : root.highlighted ? DesignTokens.hover
+            : root.selected ? DesignTokens.selected
+            : root.quiet ? transparent : DesignTokens.subtle;
+
+        content := HorizontalLayout {
+            alignment: center;
+            padding-left: root.label == "" ? 0px : root.compact ? 6px : 10px;
+            padding-right: root.label == "" ? 0px : root.compact ? 6px : 10px;
+            spacing: 6px;
+            if root.icon.width > 0 : Rectangle {
+                width: 14px;
+                Image {
+                    width: 14px;
+                    height: 14px;
+                    source: root.icon;
+                    colorize: root.enabled && !root.primary && !root.selected && !root.quiet
+                        ? DesignTokens.sub : root.foreground;
+                }
+            }
+            if root.label != "" : Text {
+                text: root.label;
+                overflow: elide;
+                color: root.foreground;
+                font-family: "Microsoft YaHei UI";
+                font-size: root.compact ? 12px : 13px;
+                font-weight: root.primary || root.selected ? 600 : 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            if root.key-label != "" : Rectangle {
+                width: max(19px, key-text.preferred-width + 8px);
+                Rectangle {
+                    height: 17px;
+                    border-radius: 4px;
+                    background: root.primary && root.enabled ? #ffffff38 : #0f172a0e;
+                    key-text := Text {
+                        text: root.key-label;
+                        font-family: "Consolas";
+                        font-size: 10px;
+                        color: root.primary && root.enabled ? DesignTokens.surface : #64748b;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component NavButton inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <image> icon;
+    in property <bool> online: false;
+    in property <bool> selected: false;
+    in property <bool> nested;
+    in property <bool> compact: false;
+    callback clicked;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    height: root.nested ? (root.compact ? 24px : 30px) : (root.compact ? 32px : 36px);
+    border-radius: root.compact ? 8px : 12px;
+    background: root.selected ? DesignTokens.surface : touch.has-hover ? DesignTokens.hover : transparent;
+    drop-shadow-color: root.selected ? #0f172a0f : transparent;
+    drop-shadow-offset-y: 1px;
+    drop-shadow-blur: 2px;
+
+    HorizontalLayout {
+        padding-left: root.nested ? 35px : 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        if root.icon.width > 0 : Rectangle {
+            width: 15px;
+            Image {
+                width: 15px;
+                height: 15px;
+                source: root.icon;
+                colorize: root.selected ? DesignTokens.ink : DesignTokens.sub;
+            }
+        }
+        Label {
+            horizontal-stretch: 1;
+            text: root.label;
+            overflow: elide;
+            color: root.selected ? DesignTokens.ink : DesignTokens.sub;
+            font-size: root.nested && root.compact ? 12px : 13px;
+            font-weight: root.selected || !root.nested ? 600 : 400;
+        }
+        if root.online : Rectangle {
+            width: 7px;
+            Rectangle {
+                height: 7px;
+                border-radius: 4px;
+                background: DesignTokens.live;
+            }
+        }
+        if root.hint != "" : Text {
+            horizontal-stretch: 0;
+            text: root.hint;
+            font-family: "Consolas";
+            font-size: 12px;
+            color: DesignTokens.muted;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component CardSurface inherits Rectangle {
+    border-radius: 16px;
+    background: DesignTokens.surface;
+    drop-shadow-color: #0f172a05;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-blur: 12px;
+    Rectangle {
+        border-radius: parent.border-radius;
+        background: DesignTokens.surface;
+        drop-shadow-color: #0f172a08;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-blur: 2px;
+    }
+    @children
+}
+
+export component Card inherits CardSurface {
+    VerticalLayout {
+        padding: 20px;
+        spacing: 16px;
+        alignment: start;
+        @children
+    }
+}
+
+export component MetricCard inherits CardSurface {
+    in property <string> caption;
+    in property <string> value;
+    in property <color> accent: DesignTokens.ink;
+    min-height: 104px;
+    VerticalLayout {
+        padding: 20px;
+        spacing: 8px;
+        alignment: center;
+        Label {
+            text: root.caption;
+            color: DesignTokens.sub;
+            overflow: elide;
+        }
+        Text {
+            text: root.value;
+            color: root.accent;
+            font-family: "Consolas";
+            font-size: 26px;
+            font-weight: 600;
+            overflow: elide;
+        }
+    }
+}
+
+export component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> multiline: false;
+    in property <bool> numeric: false;
+    callback submitted;
+    callback edited;
+
+    forward-focus: input;
+    height: root.multiline ? 88px : 36px;
+    border-radius: 12px;
+    background: input.has-focus ? DesignTokens.selected : DesignTokens.subtle;
+
+    input := TextInput {
+        x: 12px;
+        y: root.multiline ? 8px : 0px;
+        width: max(0px, parent.width - 24px);
+        height: parent.height - 2 * self.y;
+        text <=> root.text;
+        color: DesignTokens.ink;
+        font-family: root.numeric ? "Consolas" : "Microsoft YaHei UI";
+        font-size: 13px;
+        vertical-alignment: root.multiline ? top : center;
+        single-line: !root.multiline;
+        wrap: root.multiline ? word-wrap : no-wrap;
+        input-type: root.numeric ? InputType.number : InputType.text;
+        selection-background-color: DesignTokens.accent;
+        selection-foreground-color: DesignTokens.surface;
+        accepted => { root.submitted(); }
+        edited => { root.edited(); }
+    }
+    Label {
+        x: input.x;
+        y: input.y;
+        width: input.width;
+        height: input.height;
+        vertical-alignment: root.multiline ? top : center;
+        overflow: elide;
+        text: root.placeholder;
+        color: DesignTokens.muted;
+        visible: root.text == "";
+    }
+}
+
+export component ToggleField inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked;
+    in property <bool> controlled;
+    in property <bool> live: false;
+    callback toggled;
+
+    height: 36px;
+    min-width: 32px;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggle(); }
+    function toggle() {
+        if !root.controlled { root.checked = !root.checked; }
+        root.toggled();
+    }
+
+    Label {
+        width: max(0px, parent.width - 40px);
+        x: 0px;
+        text: root.label;
+        overflow: elide;
+        color: touch.has-hover ? DesignTokens.ink : DesignTokens.sub;
+    }
+    Rectangle {
+        x: parent.width - self.width;
+        width: 32px;
+        height: 18px;
+        border-radius: 9px;
+        background: root.checked ? (root.live ? DesignTokens.live : DesignTokens.accent) : #d5d9e2;
+        animate background { duration: 150ms; easing: ease; }
+        Rectangle {
+            x: root.checked ? 16px : 2px;
+            y: 2px;
+            width: 14px;
+            height: 14px;
+            border-radius: 7px;
+            background: DesignTokens.surface;
+            drop-shadow-offset-y: 1px;
+            drop-shadow-blur: 2px;
+            drop-shadow-color: #0f172a2e;
+            animate x { duration: 150ms; easing: cubic-bezier(0.2, 0, 0, 1); }
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggle(); }
+    }
+}
+
+export component SectionTitle inherits Text {
+    color: DesignTokens.ink;
+    font-family: "Microsoft YaHei UI";
+    font-size: 14px;
+    font-weight: 600;
+}
+
+export component Hint inherits Text {
+    color: DesignTokens.muted;
+    font-family: "Microsoft YaHei UI";
+    font-size: 12px;
+    wrap: word-wrap;
+    vertical-alignment: center;
+}
+
+export component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in-out property <string> text;
+    callback edited;
+    horizontal-stretch: 1;
+    preferred-width: 160px;
+    min-width: 0px;
+    height: 64px;
+    spacing: 8px;
+    Label { text: root.label; }
+    TextField {
+        text <=> root.text;
+        placeholder: root.placeholder;
+        edited => { root.edited(); }
+    }
+}
+
+export component SaveRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <bool> dirty;
+    callback saved;
+    callback reverted;
+    height: 36px;
+    spacing: 12px;
+    Hint {
+        horizontal-stretch: 1;
+        text: root.dirty ? "有未保存的更改" : "已与本机配置同步";
+        color: root.dirty ? DesignTokens.accent : DesignTokens.muted;
+    }
+    if root.dirty : ActionButton {
+        width: 102px;
+        label: "撤回更改";
+        clicked => { root.reverted(); }
+    }
+    ActionButton {
+        width: 135px;
+        primary: true;
+        label: root.label;
+        clicked => { root.saved(); }
+    }
+}

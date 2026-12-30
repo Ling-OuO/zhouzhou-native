@@ -1,0 +1,15 @@
+{
+  "schemaVersion": "1.0",
+  "platform": "douyin",
+  "roomId": "100000000001",
+  "messageId": null,
+  "timestamp": 1798699000000,
+  "receivedAt": 1798699000035,
+  "type": "live_started",
+  "connectionState": "connected",
+  "user": null,
+  "payload": {
+    "startedAt": 1798699000000,
+    "title": "周末歌回"
+  }
+}

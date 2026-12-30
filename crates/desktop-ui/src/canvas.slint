@@ -1,0 +1,330 @@
+import { OverlayDraft as D } from "draft.slint";
+import { Label } from "widgets.slint";
+import { DesignTokens as T } from "design-tokens.slint";
+
+export component StickerImage inherits Image {
+    in property <string> file;
+    source: root.file == "heart.png" ? @image-url("../../../assets/deco/heart.png")
+        : root.file == "star.png" ? @image-url("../../../assets/deco/star.png")
+        : root.file == "crown.png" ? @image-url("../../../assets/deco/crown.png")
+        : @image-url("../../../assets/deco/note.png");
+    visible: root.file == "heart.png" || root.file == "star.png" || root.file == "crown.png" || root.file == "note.png";
+    image-fit: contain;
+}
+
+component MoveLayer inherits TouchArea {
+    in property <length> canvas-width;
+    in property <length> canvas-height;
+    in property <length> current-x;
+    in property <length> current-y;
+    in property <bool> sticker: false;
+    in property <angle> rotation;
+    callback shifted(float, float);
+    callback select;
+    mouse-cursor: move;
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.select(); }
+    }
+    moved => {
+        if self.pressed && self.canvas-width > 0px && self.canvas-height > 0px {
+            let dx = self.mouse-x - self.pressed-x;
+            let dy = self.mouse-y - self.pressed-y;
+            let left = self.current-x + dx * Math.cos(self.rotation) - dy * Math.sin(self.rotation);
+            let top = self.current-y + dx * Math.sin(self.rotation) + dy * Math.cos(self.rotation);
+            root.shifted(
+                clamp(round(left / self.canvas-width * 1000) / 10, self.sticker ? -20 : 0, self.sticker ? 100 : 99),
+                clamp(round(top / self.canvas-height * 1000) / 10, self.sticker ? -20 : 0, self.sticker ? 100 : 99)
+            );
+        }
+    }
+}
+
+component SampleText inherits Text {
+    font-family: "Microsoft YaHei UI";
+    font-size: 10px;
+    font-weight: 600;
+    overflow: elide;
+    vertical-alignment: center;
+}
+
+export component Canvas inherits Rectangle {
+    in property <bool> editable: true;
+    private property <color> paper: D.theme == "mint" ? #e8f4f1 : D.theme == "lavender" ? #eeeaf8
+        : D.theme == "beige" ? #f4ede4 : D.theme == "custom" ? D.parse-color(D.color-bg,#faecf1) : #faecf1;
+    private property <color> ink: D.theme == "mint" ? #4f6862 : D.theme == "lavender" ? #5e5873
+        : D.theme == "beige" ? #6a5d52 : D.theme == "custom" ? D.parse-color(D.color-ink,#6e5563) : #6e5563;
+    private property <color> accent: D.theme == "mint" ? #a9d6cb : D.theme == "lavender" ? #c4b5e8
+        : D.theme == "beige" ? #d9bfa8 : D.theme == "custom" ? D.parse-color(D.color-acc,#e8b4c4) : #e8b4c4;
+    private property <bool> band: D.form == "band";
+    private property <bool> tall: D.form == "tall";
+    private property <bool> list: D.form == "list";
+    private property <length> unit: stage.width / 100 * clamp(D.panel-scale.to-float()/100,0.5,2.2);
+    // The browser overlay uses --u as its stage unit and sizes the player in em.
+    // Keep the same relationship here instead of using a second set of fixed
+    // pixel dimensions for the native editor preview.
+    private property <bool> art: D.scene-has-art;
+    private property <length> line: max(9px, root.unit * 3.5);
+    private property <bool> use-svg: D.form == "walkman" && D.scene-image-ready;
+    private property <int> lines: D.show-list && D.live && !root.use-svg && !root.band ? D.queue-count : 0;
+    background: root.editable ? T.subtle : transparent;
+    border-radius: 10px;
+    clip: true;
+
+    stage := Rectangle {
+        width: max(0px, min(root.width, root.height * 9 / 16));
+        height: self.width * 16 / 9;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        background: root.editable ? T.surface : T.subtle;
+        clip: true;
+        opacity: D.hidden && !root.editable ? 0 : 1;
+        animate opacity { duration: 150ms; }
+        if D.ambient-on && !root.use-svg : Rectangle {
+            for i in clamp(round(D.density.to-float()/3),3,64) : Text {
+                x: Math.mod(i*71 + 3, 97) * stage.width / 100;
+                y: Math.mod(i*43 + 17, 97) * stage.height / 100;
+                text: D.ambient-kind == "heart" ? "♥" : D.ambient-kind == "sakura" ? "✿" : D.ambient-kind == "star" ? "★" : "•";
+                color: D.ambient-kind == "snow" ? #f7faff : D.ambient-kind == "star" ? #fcde92 : #ffd2ed;
+                opacity: 0.7; font-size: 9px + Math.mod(i*7,6)*1px;
+            }
+        }
+        if root.use-svg : Image {
+            x: 0; y: 0; width: stage.width; height: stage.height;
+            source: D.scene-image; image-fit: fill;
+        }
+        if !root.use-svg : Rectangle {
+            x: panel.x; y: panel.y; width: panel.width; height: panel.height;
+            border-color: transparent;
+            border-width: 1px;
+            border-radius: min(self.width/6,root.unit*4);
+            background: root.paper.with-alpha(clamp(D.panel-opacity.to-float()/100,0,1));
+            clip: true;
+            if D.ring : Rectangle {
+                border-width: 2px; border-color: root.accent; border-radius: parent.border-radius;
+            }
+            if D.ribbon : Rectangle {
+                x: -2px; y: 0; height: root.line; width: min(panel.width * 0.32, root.unit*14);
+                background: root.accent;
+                SampleText { text: D.ribbon-text; color: #ffffff; font-size: max(6px, root.unit*1.9); horizontal-alignment: center; }
+            }
+            if D.star : Text {
+                x: parent.width - 16px; y: 4px; text: "✦"; color: root.accent; font-size: 14px;
+            }
+            if D.ticket : Rectangle {
+                x: -4px; y: panel.height/2 - 4px; height: 8px; width: 8px;
+                background: stage.background; border-radius: 4px;
+            }
+            status := HorizontalLayout {
+                x: D.scene-status.x * stage.width / 100; y: D.scene-status.y * stage.width / 100;
+                width: D.scene-status.w * stage.width / 100; height: D.scene-status.h * stage.width / 100;
+                spacing: D.scene-font-em * stage.width / 100 * 0.25;
+                SampleText { text: D.timer == "" ? "0:00" : D.timer; width: D.scene-font-em * stage.width / 100 * 7; color: root.ink; font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.85); }
+                SampleText { text: D.hidden ? "已隐藏" : !D.live ? "未开播" : D.has-current ? "正在播放" : "等待点歌"; horizontal-alignment: center; horizontal-stretch: 1; color: root.ink; font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.85); }
+                SampleText { text: "♫ " + (D.live ? D.queue-count : 0); width: D.scene-font-em * stage.width / 100 * 5; horizontal-alignment: right; color: root.ink; font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.85); }
+            }
+            if D.scene-has-art : Rectangle {
+                x: D.scene-art.x * stage.width / 100; y: D.scene-art.y * stage.width / 100;
+                width: D.scene-art.w * stage.width / 100; height: D.scene-art.h * stage.width / 100;
+                border-radius: D.scene-font-em * stage.width / 100 * 1.4;
+                background: D.art-mode == "disc" ? root.accent : root.paper;
+                clip: true;
+                if D.art-mode == "disc" : Rectangle {
+                    width: parent.width * 0.82; height: self.width;
+                    x: (parent.width - self.width)/2; y: self.x;
+                    border-radius: self.width/2; background: root.ink;
+                    Rectangle { width: parent.width * 0.57; height: self.width; x: (parent.width - self.width)/2; y: self.x; border-radius: self.width/2; background: root.accent; }
+                    Rectangle {
+                        width: 25%; height: 25%;
+                        x: (parent.width - self.width)/2; y: self.x;
+                        background: root.paper; border-radius: self.width/2;
+                    }
+                }
+                if D.art-mode == "disc" && D.art-image != "" : Image { width: 100%; height: 100%; source: D.artwork; image-fit: cover; }
+                if D.art-mode == "wave" : Rectangle {
+                    for i in 9 : Rectangle {
+                        x: i * parent.width / 9;
+                        y: (parent.height - self.height)/2;
+                        width: max(1px,parent.width / 15);
+                        height: parent.height * (0.2 + 0.15 * Math.mod(i*3,5));
+                        border-radius: self.width/2; background: root.ink;
+                    }
+                }
+            }
+            detail := Rectangle {
+                x: D.scene-meta.x * stage.width / 100;
+                y: D.scene-meta.y * stage.width / 100;
+                width: D.scene-meta.w * stage.width / 100;
+                height: D.scene-meta.h * stage.width / 100;
+                SampleText {
+                    visible: root.list;
+                    text: D.header-text == "" ? "NOW SINGING" : D.header-text;
+                    height: 20%; font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.9);
+                    color: root.ink; horizontal-alignment: center;
+                }
+                SampleText {
+                    y: root.list ? parent.height * 0.22 : 0; height: root.list ? 34% : 44%;
+                    text: D.song;
+                    font-family: D.song-font == "" ? "Microsoft YaHei UI" : D.song-font;
+                    color: root.ink; font-size: max(9px,D.scene-font-em * stage.width / 100 * 1.77); font-weight: 700;
+                    horizontal-alignment: center; overflow: elide;
+                }
+                if D.show-credit && D.has-current && !root.band && D.credit != "" : SampleText {
+                    y: root.list ? parent.height * 0.58 : parent.height * 0.48; height: 16%; text: D.credit;
+                    font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.96); color: root.ink;
+                    horizontal-alignment: center;
+                }
+                Rectangle {
+                    y: parent.height * 0.78; height: max(1px,D.scene-font-em * stage.width / 100 * 0.16); width: parent.width*0.68; x: (parent.width - self.width)/2; background: root.accent;
+                    Rectangle { width: max(3px,D.scene-font-em * stage.width / 100 * 0.55); height: max(3px,D.scene-font-em * stage.width / 100 * 0.55); y: (parent.height - self.height)/2; x: parent.width * 0.36; border-radius: self.width/2; background: root.ink; }
+                }
+                SampleText {
+                    x: parent.width * 0.70; y: parent.height * 0.76; width: 30%; height: 18%;
+                    text: D.timer == "" ? "0:00" : D.timer; color: root.ink; horizontal-alignment: right;
+                    font-family: D.timer-font == "" ? "Cascadia Mono" : D.timer-font;
+                    font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.92);
+                }
+                if D.show-next && D.next != "" && !root.band : SampleText {
+                    y: parent.height * 0.95; height: 16%; text: "接下来  " + D.next;
+                    color: root.ink; font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.92); horizontal-alignment: center; overflow: elide;
+                }
+            }
+            progress := Rectangle {
+                x: D.scene-progress.x * stage.width / 100; y: D.scene-progress.y * stage.width / 100;
+                width: D.scene-progress.w * stage.width / 100; height: max(1px,D.scene-progress.h * stage.width / 100);
+                background: root.accent; border-radius: self.height/2;
+                Rectangle { width: parent.width * clamp(D.song-progress,0,1); height: parent.height; background: #ffffffc0; border-radius: parent.height/2; }
+                SampleText {
+                    y: parent.height + D.scene-font-em * stage.width / 100 * 0.42;
+                    width: parent.width / 2; height: D.scene-font-em * stage.width / 100 * 1.2;
+                    text: D.timer == "" ? "0:00" : D.timer; color: root.ink;
+                    font-family: D.timer-font == "" ? "Cascadia Mono" : D.timer-font;
+                    font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.95);
+                }
+                SampleText {
+                    y: parent.height + D.scene-font-em * stage.width / 100 * 0.42;
+                    x: parent.width / 2; width: parent.width / 2; height: D.scene-font-em * stage.width / 100 * 1.2;
+                    text: D.bar-seconds == "240" ? "04:00" : D.bar-seconds; color: root.ink;
+                    font-family: D.timer-font == "" ? "Cascadia Mono" : D.timer-font;
+                    font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.95); horizontal-alignment: right;
+                }
+            }
+            HorizontalLayout {
+                x: D.scene-controls.x * stage.width / 100; y: D.scene-controls.y * stage.width / 100;
+                width: D.scene-controls.w * stage.width / 100; height: D.scene-controls.h * stage.width / 100; spacing: D.scene-font-em * stage.width / 100 * 0.28;
+                SampleText { text: "↶"; horizontal-alignment: center; vertical-alignment: center; font-size: max(10px,root.unit*3.2); color: root.ink; }
+                Rectangle { width: root.unit * 4.8; height: self.width; border-radius: self.width/2; background: #ffffffb8; border-width: 1px; border-color: #ffffff; SampleText { text: "◀"; horizontal-alignment: center; vertical-alignment: center; font-size: max(7px,root.unit*1.8); color: root.ink; } }
+                Rectangle { width: root.unit * 6; height: self.width; border-radius: self.width/2; background: #ffffffdf; border-width: 1px; border-color: #ffffff; SampleText { text: "▶"; horizontal-alignment: center; vertical-alignment: center; font-size: max(8px,root.unit*2.2); color: root.ink; } }
+                Rectangle { width: root.unit * 4.8; height: self.width; border-radius: self.width/2; background: #ffffffb8; border-width: 1px; border-color: #ffffff; SampleText { text: "▶"; horizontal-alignment: center; vertical-alignment: center; font-size: max(7px,root.unit*1.8); color: root.ink; } }
+                SampleText { text: "↗"; horizontal-alignment: center; vertical-alignment: center; font-size: max(10px,root.unit*3.2); color: root.ink; }
+            }
+            if D.scene-has-brand : SampleText {
+                x: D.scene-brand.x * stage.width / 100; y: D.scene-brand.y * stage.width / 100; width: D.scene-brand.w * stage.width / 100; height: D.scene-brand.h * stage.width / 100;
+                text: D.brand-text == "" ? "舟粥电台" : D.brand-text;
+                color: root.ink; font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.92); horizontal-alignment: center;
+            }
+        }
+        panel := MoveLayer {
+            enabled: root.editable;
+            x: D.scene-panel.x * stage.width / 100;
+            y: D.scene-panel.y * stage.height / 100;
+            width: D.scene-panel.w * stage.width / 100;
+            height: D.scene-panel.h * stage.width / 100;
+            canvas-width: stage.width; canvas-height: stage.height;
+            current-x: panel.x; current-y: panel.y;
+            select => { if D.section > 1 { D.section = 0; } }
+            shifted(a,b) => { D.panel-x = a; D.panel-y = b; D.dirty = true; }
+        }
+        for i in root.lines : Rectangle {
+            x: panel.x; y: panel.y + panel.height + 3px + i * (root.line + 2px);
+            height: root.line;
+            width: panel.width * (D.show-history ? 0.57 : 1);
+            background: root.paper.with-alpha(clamp(D.panel-opacity.to-float()/100,0,1));
+            border-radius: 3px;
+            SampleText {
+                x: 5px; width: parent.width - 9px;
+                text: (i+1) + "   " + ((!D.has-current && i == 0) ? D.next : i==0 ? D.song : i==1 ? D.next : "待唱歌曲");
+                font-size: root.line*0.62; color: root.ink;
+            }
+        }
+        if D.show-history && D.history-count > 0 && !root.use-svg && !root.band : Rectangle {
+            width: D.show-list ? panel.width*0.40 : panel.width;
+            height: root.line*2+2px; x: panel.x + panel.width - self.width; y: panel.y + panel.height + 3px;
+            background: root.paper.with-alpha(0.82); border-radius: 4px;
+            SampleText { text: "已唱记录"; horizontal-alignment: center; font-size: root.line*0.65; color: root.ink; }
+        }
+        grip := Rectangle {
+            x: min(stage.width - self.width, panel.x + panel.width - self.width/2);
+            y: min(stage.height - self.height, panel.y + panel.height - self.height/2);
+            width: 18px; height: 18px; border-radius: 5px;
+            visible: root.editable && D.section <= 1;
+            Rectangle {
+                background: T.accent; border-radius: 5px;
+                Text { text: "↘"; color: T.surface; font-size: 14px; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            resize := TouchArea {
+                mouse-cursor: nwse-resize;
+                moved => {
+                    if self.pressed && stage.width > 0px {
+                        D.panel-width = clamp(round((panel.width + self.mouse-x - self.pressed-x) / stage.width * 1000)/10,10,100);
+                        D.dirty = true;
+                    }
+                }
+            }
+        }
+        for s[i] in D.stickers : tile := Rectangle {
+            x: stage.width * s.left / 100; y: stage.height * s.top / 100;
+            width: stage.width * max(0, s.size) / 100;
+            height: self.width * sticker-image.source.height / max(1, sticker-image.source.width);
+            transform-rotation: s.angle * 1deg;
+            visible: s.file == "heart.png" || s.file == "star.png" || s.file == "crown.png" || s.file == "note.png";
+            border-width: 1px;
+            border-color: root.editable && D.section == 2 && D.selected == i ? T.accent : transparent;
+            sticker-image := StickerImage {
+                width: 100%; height: 100%;
+                file: s.file;
+                visible: !root.use-svg;
+                opacity: s.opacity;
+            }
+            MoveLayer {
+                x: 0; y: 0; width: tile.width; height: tile.height;
+                enabled: root.editable;
+                rotation: s.angle * 1deg;
+                canvas-width: stage.width; canvas-height: stage.height;
+                current-x: tile.x; current-y: tile.y; sticker: true;
+                select => { D.selected = i; D.section = 2; }
+                shifted(a,b) => { D.change-sticker(i,"x",a); D.change-sticker(i,"y",b); }
+            }
+        }
+        if root.editable && D.section == 3 : reveal := Rectangle {
+            x: clamp(D.reveal-x.to-float(),0,99)*stage.width/100;
+            y: clamp(D.reveal-y.to-float(),0,99)*stage.height/100;
+            width: clamp(D.reveal-width.to-float(),5,100)*stage.width/100;
+            height: max(28px,stage.width * clamp(D.reveal-size.to-float(),1,30) / 50);
+            background: root.paper; border-radius: self.height/2;
+            border-color: T.accent; border-width: 2px;
+            SampleText {
+                text: "盲盒揭晓"; color: root.ink;
+                font-size: clamp(D.reveal-size.to-float(),1,30)*stage.width/100;
+                horizontal-alignment: center;
+                font-family: D.reveal-font == "" ? "Microsoft YaHei UI" : D.reveal-font;
+            }
+            MoveLayer {
+                canvas-width: stage.width; canvas-height: stage.height;
+                current-x: reveal.x; current-y: reveal.y;
+                shifted(a,b) => { D.reveal-x = a; D.reveal-y = b; D.dirty = true; }
+            }
+        }
+    }
+}
+
+export component DockPreview inherits Rectangle {
+    Canvas { editable: false; }
+    Label {
+        text: "叠层已隐藏";
+        color: T.sub;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        opacity: D.hidden ? 1 : 0;
+        animate opacity { duration: 150ms; }
+    }
+}

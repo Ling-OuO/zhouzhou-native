@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "1.0",
+  "platform": "douyin",
+  "roomId": "100000000001",
+  "messageId": null,
+  "timestamp": 1798703600000,
+  "receivedAt": 1798703600040,
+  "type": "live_ended",
+  "connectionState": "connected",
+  "user": null,
+  "payload": {
+    "endedAt": 1798703600000
+  }
+}

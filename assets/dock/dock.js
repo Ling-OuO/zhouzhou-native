@@ -250,11 +250,11 @@ function renderSettings(st) {
   const seg = (key, val, opts) => { const s = el('div', 'seg'); s.dataset.seg = key; for (const [v, lab] of opts) { const b = el('button', String(val) === String(v) ? 'on' : '', lab); b.type = 'button'; b.dataset.v = v; if (key === 'autoApproveLevel' && st.autoApproveEnabled === false) b.disabled = true; b.addEventListener('click', () => { s.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); const patch = {}; patch[key] = typeof v === 'number' ? v : v; saveSettings(patch); }); s.append(b); } return s; };
   const num = (key, val, step = '1') => { const i = el('input'); i.type = 'number'; i.step = step; i.value = val ?? ''; i.dataset.num = key; i.addEventListener('input', () => { const patch = {}; patch[key] = Number(i.value) || 0; saveSettings(patch); }); return i; };
   const txt = (key, val, oninput) => { const i = el('input'); i.type = 'text'; i.value = val ?? ''; i.dataset.txt = key; i.addEventListener('input', () => oninput(i)); return i; };
-  const room = txt('roomId', st.anchor?.roomId || '', (i) => { const m = i.value.match(/\d{10,16}/); saveSettings({ anchor: { ...(st.anchor || {}), roomId: m ? m[0] : '', name: st.anchor?.name || '' } }, m ? '直播间已保存，弹幕源 1 分钟内重连' : null); });
+  const room = txt('roomId', st.anchor?.roomId || '', (i) => { const m = i.value.match(/\d{10,20}/); saveSettings({ anchor: { ...(st.anchor || {}), roomId: m ? m[0] : '', name: st.anchor?.name || '' } }, m ? '直播间已保存，弹幕源 1 分钟内重连' : null); });
   room.style.width = '170px';
   f.append(
     group('弹幕', 'sing',
-      field('直播间 ID', '只接收这个房间的弹幕', room),
+      field('直播间 ID', '网页房间号或直播间链接，内部 ID 仅本场有效', room),
       field('自动通过', '灯牌够等级的观众直接入队', sw('autoApproveEnabled', st.autoApproveEnabled !== false)),
       field('灯牌档位', '达到该等级自动通过', seg('autoApproveLevel', st.autoApproveLevel ?? 5, [[1, '≥1'], [3, '≥3'], [5, '≥5'], [10, '≥10'], [15, '≥15']])),
       field('仅粉丝团可自动通过', '没有灯牌的观众一律进待确认', sw('autoApproveFanClubOnly', !!st.autoApproveFanClubOnly)),

@@ -273,7 +273,10 @@ async fn run_native_listener(
             let (room_id, identity_detail, owner_uid) = if is_internal_room_id(&configured_room) {
                 (
                     configured_room.clone(),
-                    format!("内部 room ID {}（跳过网页短号解析）", configured_room),
+                    format!(
+                        "内部 room ID {}（跳过网页短号解析，仅当前场次有效）",
+                        configured_room
+                    ),
                     configured_room.clone(),
                 )
             } else {
@@ -505,7 +508,7 @@ async fn wait_listener_tick(control: &mut watch::Receiver<ListenerCommand>, dura
 }
 
 async fn process_native_event(core: &Arc<AsyncMutex<CoreRuntime>>, event: &EventEnvelope) {
-    let (label, detail, message) = match &event.kind {
+    let (label, mut detail, message) = match &event.kind {
         EventKind::Chat { user, content, .. } => {
             let message = format!("{}：{}", user.nickname, content);
             ("SDK 已连接 · 收到弹幕", message.clone(), message)
@@ -526,6 +529,15 @@ async fn process_native_event(core: &Arc<AsyncMutex<CoreRuntime>>, event: &Event
     };
     let mut runtime = core.lock().await;
     let previous = runtime.danmaku_status().clone();
+    if matches!(
+        &event.kind,
+        EventKind::LiveStatus {
+            status: LiveStatus::Live,
+            ..
+        }
+    ) {
+        detail = connected_status_detail(&previous, &detail);
+    }
     let mut status = previous.as_object().cloned().unwrap_or_default();
     status.insert(
         "collector".to_string(),
@@ -746,6 +758,24 @@ fn is_internal_room_id(value: &str) -> bool {
     digits.len() >= 16 && digits.chars().all(|character| character.is_ascii_digit())
 }
 
+fn is_internal_room_status(status: &Value) -> bool {
+    let Some(room_id) = status.get("roomId").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(resolved_room_id) = status.get("resolvedRoomId").and_then(Value::as_str) else {
+        return false;
+    };
+    is_internal_room_id(room_id) && room_id == resolved_room_id
+}
+
+fn connected_status_detail(previous: &Value, fallback: &str) -> String {
+    if is_internal_room_status(previous) {
+        "内部 room ID 仅当前场次有效；若长时间无弹幕，请改用网页房间号或直播间链接".to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
 async fn update_danmaku_status(core: &Arc<AsyncMutex<CoreRuntime>>, status: Value) {
     let mut runtime = core.lock().await;
     let previous = runtime
@@ -922,5 +952,55 @@ impl HostActions for NativeHost {
 
     fn danmaku_status(&self) -> Value {
         self.block_on(async { self.core.lock().await.danmaku_status().clone() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_internal_room_ids() {
+        assert!(is_internal_room_id("7724749771189029641"));
+        assert!(is_internal_room_id("1234567890123456"));
+        assert!(!is_internal_room_id("123456789012345"));
+        assert!(!is_internal_room_id("25273989581"));
+        assert!(!is_internal_room_id("123456789012345a"));
+    }
+
+    #[test]
+    fn detects_internal_room_status() {
+        let internal = json!({
+            "roomId": "7724749771189029641",
+            "resolvedRoomId": "7724749771189029641"
+        });
+        assert!(is_internal_room_status(&internal));
+
+        let web_rid = json!({
+            "roomId": "25273989581",
+            "resolvedRoomId": "7725019966017915675"
+        });
+        assert!(!is_internal_room_status(&web_rid));
+    }
+
+    #[test]
+    fn uses_internal_room_hint_for_connected_detail() {
+        let internal = json!({
+            "roomId": "7724749771189029641",
+            "resolvedRoomId": "7724749771189029641"
+        });
+        assert_eq!(
+            connected_status_detail(&internal, "websocket connected"),
+            "内部 room ID 仅当前场次有效；若长时间无弹幕，请改用网页房间号或直播间链接"
+        );
+
+        let web_rid = json!({
+            "roomId": "25273989581",
+            "resolvedRoomId": "7725019966017915675"
+        });
+        assert_eq!(
+            connected_status_detail(&web_rid, "websocket connected"),
+            "websocket connected"
+        );
     }
 }

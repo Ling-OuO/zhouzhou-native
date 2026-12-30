@@ -1998,14 +1998,20 @@
                                     HorizontalLayout {
                                         spacing: 16px;
                                         Label { text: "房间号"; width: 88px; }
-                                        TextField {
+                                        VerticalLayout {
                                             horizontal-stretch: 1;
-                                            placeholder: "例如 1000000000000000001";
-                                            text <=> root.setting-room-id;
-                                            edited => {
-                                                root.live-dirty = true;
-                                                root.schedule-save();
+                                            min-width: 0px;
+                                            spacing: 4px;
+                                            TextField {
+                                                horizontal-stretch: 1;
+                                                placeholder: "例如 25273989581 或直播间链接";
+                                                text <=> root.setting-room-id;
+                                                edited => {
+                                                    root.live-dirty = true;
+                                                    root.schedule-save();
+                                                }
                                             }
+                                            Hint { text: "建议填写网页房间号或直播间链接；19 位内部 room ID 仅当前场次有效"; wrap: word-wrap; }
                                         }
                                     }
                                     HorizontalLayout {

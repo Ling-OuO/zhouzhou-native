@@ -71,13 +71,68 @@ setInterval(async () => {
 setInterval(() => { if (view) renderTimers(); }, 250);
 
 // ---------- 渲染 ----------
+function durationMs(item) {
+  if (!item || typeof item !== 'object') return null;
+  const positive = (value) => {
+    if (value == null || value === '') return null;
+    const n = typeof value === 'number' ? value : Number(String(value).trim());
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  for (const key of ['durationMs', 'duration_ms']) {
+    const n = positive(item[key]);
+    if (n != null) return Math.round(n);
+  }
+  for (const key of ['durationSec', 'duration_sec', 'durationSeconds', 'duration_seconds']) {
+    const n = positive(item[key]);
+    if (n != null) return Math.round(n * 1000);
+  }
+  for (const key of ['duration', 'durationText', 'duration_text', '时长']) {
+    const value = item[key];
+    if (value == null || value === '') continue;
+    if (typeof value === 'number' || /^\s*\d+(?:\.\d+)?\s*$/.test(String(value))) {
+      const n = positive(value);
+      if (n != null) return Math.round(n * 1000);
+      continue;
+    }
+    if (typeof value === 'string' && value.includes(':')) {
+      const parts = value.trim().split(':').map((part) => Number(part.trim()));
+      if (parts.length === 2 && parts.every(Number.isFinite) && parts[0] >= 0 && parts[1] >= 0 && parts[1] < 60) {
+        const ms = Math.round((parts[0] * 60 + parts[1]) * 1000);
+        if (ms > 0) return ms;
+      }
+      if (parts.length === 3 && parts.every(Number.isFinite) && parts[0] >= 0 && parts[1] >= 0 && parts[1] < 60 && parts[2] >= 0 && parts[2] < 60) {
+        const ms = Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000);
+        if (ms > 0) return ms;
+      }
+    }
+  }
+  return null;
+}
+function formatDuration(ms) {
+  if (!(ms > 0)) return '未知';
+  const total = Math.floor(ms / 1000);
+  const h = Math.floor(total / 3600), m = Math.floor(total % 3600 / 60), s = total % 60;
+  const mm = String(m).padStart(2, '0'), ss = String(s).padStart(2, '0');
+  return h > 0 ? String(h).padStart(2, '0') + ':' + mm + ':' + ss : mm + ':' + ss;
+}
+function durationText(item) { return formatDuration(durationMs(item)); }
+function isPausedSong(s) { return s.status === 'break' && s.break?.resumeTo === 'singing' && !!s.current; }
+function playbackStatusText(s, pausedSong, texts) {
+  if (s.status === 'singing') return '播放中';
+  if (pausedSong) return '已暂停';
+  if (s.status === 'break') return '休息中';
+  if (s.endedAt) return '已结束';
+  if (s.queue?.length) return '已入队';
+  return texts.empty || '当前无歌曲排队';
+}
 function render() {
   if (!view) return;
   const s = view.state, st = s.settings || {};
   const banner = $('restore-banner');
   if (view.last) { banner.hidden = false; $('r-n').textContent = view.last.sung; $('r-total').textContent = fmt.hms(view.last.totalMs); } else banner.hidden = true;
   const texts = st.statusTexts || {};
-  const sc = $('d-status'); sc.textContent = s.status === 'idle' && !s.queue.length ? (texts.empty || '当前无歌曲排队') : (texts[s.status] || s.status); sc.className = 'status-chip ' + s.status;
+  const pausedSong = isPausedSong(s);
+  const sc = $('d-status'); sc.textContent = playbackStatusText(s, pausedSong, texts); sc.className = 'status-chip ' + (pausedSong ? 'paused' : s.status);
   const cur = s.current;
   $('d-song').textContent = !cur ? '—' : (cur.kind === 'blindbox' && !cur.songId ? '盲盒 · ' + cur.value + '（按 F3 抽）' : cur.title + (cur.nick ? ' · ' + cur.nick + ' 点' : ''));
   const cueEl = $('d-cue'); const cue = cur && cur.cue; cueEl.hidden = !cue; if (cue) cueEl.textContent = '备注：' + cue;
@@ -108,20 +163,27 @@ function render() {
   $('pending-empty').hidden = s.pending.length > 0; $('approve-all').hidden = s.pending.length < 2;
   // 队列
   const suspended = s.suspended || [];
-  const ql = $('queue-list'); const qsig = s.queue.map((q) => q.itemId + q.title).join(',');
+  const activeIndex = (s.status === 'singing' || pausedSong) && s.queue.length
+    ? Math.max(0, s.queue.findIndex((q) => q.itemId === (cur && cur.itemId)))
+    : -1;
+  const stateOf = (q, i) => i === activeIndex ? (s.status === 'singing' ? 'playing' : 'paused') : 'queued';
+  const STATE_TEXT = { playing: '播放中', paused: '已暂停', queued: '已入队' };
+  const ql = $('queue-list');
+  const qsig = s.queue.map((q, i) => [q.itemId, q.title || '', q.value || '', q.kind || '', q.nick || '', stateOf(q, i), durationText(q)].join('|')).join(',');
   if (ql.dataset.sig !== qsig) { ql.dataset.sig = qsig; ql.replaceChildren(...s.queue.map((q, i) => {
-    const li = el('li', i === 0 ? 'current' : null);
+    const state = stateOf(q, i);
+    const li = el('li', state === 'queued' ? null : state + ' current');
     const val = el('span', 'val editable', (q.kind === 'blindbox' && !q.songId ? '盲盒 · ' + q.value : q.title)); val.title = '点击改名'; val.addEventListener('click', () => { const v = prompt('修改歌曲名：', q.title || q.value); if (v === null || !v.trim()) return; postAction('renameItem', { itemId: q.itemId, title: v.trim() }).then((r) => { if (r.ok) toast('已改名', 'check'); }); });
-    li.append(el('span', 'idx', String(i + 1)), val, el('span', 'src', q.nick || '手动'));
+    li.append(el('span', 'idx', String(i + 1)), val, el('span', 'src', (q.nick || '手动') + ' · ' + STATE_TEXT[state] + ' · ' + durationText(q)));
     const mk = (name, title, fn) => { const b = el('button', 'rowbtn'); b.title = title; b.append(icon(name)); b.addEventListener('click', fn); return b; };
     li.append(mk('arrow-up', '上移', () => postAction('moveItem', { itemId: q.itemId, toIndex: i - 1 })), mk('arrow-down', '下移', () => postAction('moveItem', { itemId: q.itemId, toIndex: i + 1 })), mk('sleep', '挂起（暂离）', () => postAction('suspendItem', { itemId: q.itemId })), mk('trash', '移除', () => postAction('removeItem', { itemId: q.itemId })));
     return li; })); }
   // 已挂起
-  const sl = $('suspended-list'); const susig = suspended.map((q) => q.itemId + q.title).join(',');
+  const sl = $('suspended-list'); const susig = suspended.map((q) => [q.itemId, q.title || '', q.value || '', q.kind || '', q.nick || '', durationText(q)].join('|')).join(',');
   if (sl.dataset.sig !== susig) { sl.dataset.sig = susig; sl.replaceChildren(...suspended.map((q) => {
     const li = el('li');
     const val = el('span', 'val', (q.kind === 'blindbox' && !q.songId ? '盲盒 · ' + q.value : q.title));
-    li.append(el('span', 'idx', '挂起'), val, el('span', 'src', q.nick || '手动'));
+    li.append(el('span', 'idx', '挂起'), val, el('span', 'src', (q.nick || '手动') + ' · ' + durationText(q)));
     const mk = (name, title, fn) => { const b = el('button', 'rowbtn'); b.title = title; b.append(icon(name)); b.addEventListener('click', fn); return b; };
     li.append(mk('play', '恢复排队（回到队尾）', () => postAction('resumeItem', { itemId: q.itemId })), mk('trash', '移除', () => postAction('removeItem', { itemId: q.itemId })));
     return li; })); }
@@ -137,7 +199,16 @@ function render() {
   const fsig = JSON.stringify(rows); if (fs && fs.dataset.sig !== fsig) { fs.dataset.sig = fsig; fs.replaceChildren(...(rows.length ? rows.map(([nick, v]) => { const r = el('div', 'field'); const l = el('div', 'lab'); l.append(el('b', null, nick)); r.append(l); const rt = el('span'); rt.append(el('span', 'badge', '已排 ' + v.ok)); if (v.pending) rt.append(el('span', 'badge dup', '待确认 ' + v.pending)); r.append(rt); return r; }) : [el('div', 'empty', '还没人点歌')])); }
   scheduleStatistics();
 }
-function renderTimers() { const s = view.state, t = deriveTimers(s); const tag = s.endedAt ? '已结束 ' : s.startedAt ? '开播 ' : ''; $('d-timer').textContent = (tag ? tag + fmt.hms(t.wallMs) + ' · ' : '') + (s.status === 'break' ? '休息 ' + fmt.mmss(t.breakMs) : '本首 ' + fmt.mmss(t.songMs)) + ' · 纯唱 ' + fmt.hms(t.totalMs); }
+function renderTimers() {
+  const s = view.state, t = deriveTimers(s);
+  const tag = s.endedAt ? '已结束 ' : s.startedAt ? '开播 ' : '';
+  const paused = isPausedSong(s);
+  const duration = s.current ? ' / ' + durationText(s.current) : '';
+  const current = s.status === 'break'
+    ? '休息 ' + fmt.mmss(t.breakMs) + (paused ? ' · 本首 ' + fmt.mmss(t.songMs) + duration : '')
+    : '本首 ' + fmt.mmss(t.songMs) + duration;
+  $('d-timer').textContent = (tag ? tag + fmt.hms(t.wallMs) + ' · ' : '') + current + ' · 纯唱 ' + fmt.hms(t.totalMs);
+}
 
 // ---------- 统计页（GET /statistics；仅激活时加载，SSE 变更做 250ms 防抖） ----------
 let statsTimer = null, statsBusy = false, statsAgain = false, statsLoadedAt = 0, statsErrorShown = false;

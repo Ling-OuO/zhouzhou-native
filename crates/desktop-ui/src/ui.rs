@@ -13,6 +13,9 @@
         can-up: bool,
         can-down: bool,
         current: bool,
+        status: string,
+        status-key: string,
+        duration: string,
         editable: bool, blindbox: bool, drawn: bool,
     }
 
@@ -640,8 +643,8 @@
                                     VerticalLayout {
                                         padding: root.narrow ? 16px : 20px; spacing: 12px;
                                         HorizontalLayout { height: 24px;
-                                            Rectangle { width: 76px; border-radius: 12px; background: root.is-break ? DesignTokens.selected : root.is-singing ? #ecfdf3 : DesignTokens.subtle;
-                                                Label { text: root.is-break ? "休息中" : root.is-singing ? "● 演唱中" : root.is-ended ? "已结束" : root.is-live ? "待命中" : "待开播"; color: root.is-break ? DesignTokens.accent : root.is-singing ? #166534 : DesignTokens.sub; horizontal-alignment: center; font-weight: 600; }
+                                            Rectangle { width: 76px; border-radius: 12px; background: root.paused-song ? DesignTokens.selected : root.is-break ? DesignTokens.selected : root.is-singing ? #ecfdf3 : DesignTokens.subtle;
+                                                Label { text: root.paused-song ? "已暂停" : root.is-singing ? "● 播放中" : root.is-break ? "休息中" : root.is-ended ? "已结束" : root.has-current ? "已入队" : root.is-live ? "待命中" : "待开播"; color: root.paused-song ? DesignTokens.accent : root.is-break ? DesignTokens.accent : root.is-singing ? #166534 : root.has-current ? DesignTokens.accent : DesignTokens.sub; horizontal-alignment: center; font-weight: 600; }
                                             }
                                             Rectangle { horizontal-stretch: 1; }
                                             Text { text: root.song-text + " / " + root.song-duration-text; font-family: "Consolas"; color: DesignTokens.sub; font-size: 15px; font-weight: 600; }
@@ -851,7 +854,7 @@
                                                                 color: track.highlighted ? DesignTokens.accent : DesignTokens.ink;
                                                             }
                                                             Hint {
-                                                                text: row.meta == "" ? row.detail : row.meta;
+                                                                text: row.status + " · " + row.duration + (row.meta == "" ? (row.detail == "" ? "" : " · " + row.detail) : " · " + row.meta);
                                                                 min-width: 0px;
                                                                 wrap: no-wrap; overflow: elide;
                                                             }
@@ -1252,7 +1255,7 @@
                             HorizontalLayout {
                                 height: 36px; spacing: 12px;
                                 SectionTitle { text: "待唱  ·  " + root.waiting-count + " 首"; vertical-alignment: center; }
-                                Hint { text: root.queue-start == 1 ? (root.paused-song ? "休息中  ·  " : "演唱中  ·  ") + root.current-title : "拖动序号调整演唱顺序"; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
+                                Hint { text: root.queue-start == 1 ? (root.paused-song ? "已暂停  ·  " : "播放中  ·  ") + root.current-title : "拖动序号调整演唱顺序"; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
                                 ActionButton { label: "点歌记录"; clicked => { root.workflow-filter = "all"; root.tab = 1; } }
                                 ActionButton { label: "清空队列"; danger: true; enabled: root.waiting-count > 0 || root.suspended-model.length > 0; clicked => { root.confirm-action = "clear"; } }
                             }
@@ -1274,7 +1277,7 @@
                                 HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 12px;
                                     Hint { text: "顺序"; width: 56px; }
                                     Hint { text: "曲目 / 演唱提示"; horizontal-stretch: 1; preferred-width: 0px; }
-                                    Hint { text: "点歌信息"; horizontal-stretch: 1; preferred-width: 0px; }
+                                    Hint { text: "点歌信息 / 状态 · 时长"; horizontal-stretch: 1; preferred-width: 0px; }
                                     Hint { text: "队列操作"; width: 252px; horizontal-alignment: center; }
                                 }
                             }
@@ -1310,7 +1313,10 @@
                                                 SectionTitle { text: song.title; overflow: elide; color: song.position == root.queue-start ? DesignTokens.accent : DesignTokens.ink; }
                                                 if song.detail != "" : Hint { text: song.detail; wrap: no-wrap; overflow: elide; }
                                             }
-                                            Label { text: song.meta; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; wrap: char-wrap; overflow: elide; color: DesignTokens.sub; }
+                                            VerticalLayout { alignment: center; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; spacing: 2px;
+                                                Label { text: song.meta; wrap: no-wrap; overflow: elide; color: DesignTokens.sub; }
+                                                Hint { text: song.status + "  ·  " + song.duration; wrap: no-wrap; overflow: elide; color: song.status-key == "playing" ? #166534 : song.status-key == "paused" ? DesignTokens.accent : DesignTokens.sub; }
+                                            }
                                             VerticalLayout { alignment: center; width: 252px;
                                                 HorizontalLayout { spacing: 4px;
                                                     ActionButton { compact: true; label: "置顶"; enabled: song.position > root.queue-start; clicked => { root.move-queue-requested(song.id, root.queue-start); } }
@@ -1362,7 +1368,7 @@
                                                         min-width: 0px;
                                                         spacing: 2px;
                                                         Label { text: song.title; overflow: elide; }
-                                                        Hint { text: song.meta == "" ? song.detail : song.meta; wrap: no-wrap; overflow: elide; }
+                                                        Hint { text: song.status + "  ·  " + song.duration + (song.meta == "" ? (song.detail == "" ? "" : "  ·  " + song.detail) : "  ·  " + song.meta); wrap: no-wrap; overflow: elide; }
                                                     }
                                                     ActionButton { compact: true; label: "恢复"; clicked => { root.resume-queue-requested(song.id); } }
                                                     ActionButton { compact: true; label: "移除"; danger: true; clicked => { root.remove-queue-requested(song.id); } }
@@ -1524,7 +1530,7 @@
                                     for filter in [
                                         { value: "all", caption: "全部" },
                                         { value: "pending", caption: "待处理 " + root.workflow-pending-count },
-                                        { value: "accepted", caption: "已接受 " + root.workflow-accepted-count },
+                                        { value: "accepted", caption: "已入队 " + root.workflow-accepted-count },
                                         { value: "playing", caption: "播放中 " + root.workflow-playing-count },
                                         { value: "completed", caption: "已完成 " + root.workflow-completed-count },
                                         { value: "failed", caption: "失败 " + root.workflow-failed-count },
@@ -1605,7 +1611,7 @@
                                                     text: item.status;
                                                     color: item.status-key == "playing" ? DesignTokens.live
                                                         : item.status-key == "failed" ? #b91c1c
-                                                        : item.status-key == "pending" || item.status-key == "accepted"
+                                                        : item.status-key == "pending" || item.status-key == "accepted" || item.status-key == "paused"
                                                             ? DesignTokens.accent : DesignTokens.sub;
                                                     font-weight: 600;
                                                     horizontal-alignment: right;

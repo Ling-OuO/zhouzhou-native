@@ -83,6 +83,7 @@ html[data-theme="dark"] .btn.small.primary { background: var(--pink); color: #2a
 .now-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .status-chip { font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 999px; background: var(--lav-bg); color: var(--ink); }
 .status-chip.singing { background: var(--pink-bg); color: var(--pink-d); } .status-chip.break { background: var(--amber-bg); color: #7a5600; }
+.status-chip.paused { background: var(--amber-bg); color: #7a5600; }
 .timer { color: var(--ink2); font-variant-numeric: tabular-nums; font-size: 12px; }
 .song { font-size: 20px; font-weight: 700; margin-top: 6px; word-break: break-all; }
 
@@ -90,6 +91,7 @@ html[data-theme="dark"] .btn.small.primary { background: var(--pink); color: #2a
 .list { margin: 0; padding: 0; list-style: none; max-height: 240px; overflow: auto; }
 .list li { display: flex; gap: 8px; align-items: center; padding: 6px 8px; border-radius: 12px; }
 .list li.first, .list li.current { background: var(--pink-bg); }
+.list li.playing { background: var(--pink-bg); } .list li.paused { background: var(--amber-bg); }
 .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--lav-bg); color: var(--ink); font-weight: 600; white-space: nowrap; }
 .badge.dup { background: var(--amber-bg); color: #7a5600; } .badge.none { background: var(--bg2); color: var(--ink3); }
 .nick { color: #4a7bd0; font-size: 12px; } html[data-theme="dark"] .nick { color: #9fbcff; }

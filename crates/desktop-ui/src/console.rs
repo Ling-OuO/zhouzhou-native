@@ -969,7 +969,7 @@ fn apply_snapshot(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot, hotkey_warning
         snapshot
             .duration_sec
             .map(|sec| format!("{:02}:{:02}", sec / 60, sec % 60))
-            .unwrap_or_else(|| "--:--".into())
+            .unwrap_or_else(|| "未知".into())
             .into(),
     );
     update_progress(ui, snapshot.song_ms);
@@ -1130,6 +1130,9 @@ fn queue_rows(snapshot: &ConsoleSnapshot) -> ModelRc<QueueRow> {
             can_up: item.can_move_up,
             can_down: item.can_move_down,
             current: item.is_current,
+            status: item.status_label.clone().into(),
+            status_key: item.status_key.clone().into(),
+            duration: item.duration_text.clone().into(),
             editable: item.editable,
             blindbox: item.kind_key == "blindbox",
             drawn: item.kind_key == "blindbox" && item.editable,
@@ -1152,6 +1155,9 @@ fn suspended_rows(snapshot: &ConsoleSnapshot) -> ModelRc<QueueRow> {
             can_up: false,
             can_down: false,
             current: false,
+            status: item.status_label.clone().into(),
+            status_key: item.status_key.clone().into(),
+            duration: item.duration_text.clone().into(),
             editable: item.editable,
             blindbox: item.kind_key == "blindbox",
             drawn: item.kind_key == "blindbox" && item.editable,
@@ -1181,7 +1187,11 @@ fn pending_rows(snapshot: &ConsoleSnapshot) -> ModelRc<PendingRow> {
 fn workflow_rows(snapshot: &ConsoleSnapshot) -> ModelRc<WorkflowRow> {
     let mut items = snapshot.workflow.items.clone();
     items.sort_by_key(|item| std::cmp::Reverse(item.updated_at.max(item.requested_at)));
-    let current_id = snapshot.current.as_ref().map(|item| item.id.as_str());
+    let current_id = snapshot
+        .queue
+        .iter()
+        .find(|item| item.is_current)
+        .map(|item| item.id.as_str());
     let rows = items
         .into_iter()
         .map(|item| WorkflowRow {
@@ -1562,8 +1572,9 @@ fn pending_signature(snapshot: &ConsoleSnapshot) -> String {
 
 fn workflow_signature(snapshot: &ConsoleSnapshot) -> String {
     let current_id = snapshot
-        .current
-        .as_ref()
+        .queue
+        .iter()
+        .find(|item| item.is_current)
         .map(|item| item.id.as_str())
         .unwrap_or("");
     content_signature("w", |hasher| {
@@ -1753,9 +1764,96 @@ mod tests {
         let snapshot = build_snapshot(&view, &SongLibrary::default());
         let rows = queue_rows(&snapshot);
         assert_eq!(rows.row_count(), 2);
-        assert!(rows.row_data(0).unwrap().current);
-        assert!(rows.row_data(0).unwrap().can_down);
-        assert!(!rows.row_data(0).unwrap().can_up);
+        let first = rows.row_data(0).unwrap();
+        assert!(!first.current);
+        assert_eq!(first.status, "已入队");
+        assert_eq!(first.status_key, "queued");
+        assert_eq!(first.duration, "未知");
+        assert!(first.can_down);
+        assert!(!first.can_up);
+        let second = rows.row_data(1).unwrap();
+        assert!(!second.current);
+        assert!(second.can_up);
+        assert!(!second.can_down);
+    }
+
+    #[test]
+    fn queue_and_workflow_rows_follow_real_playback_state() {
+        let mut view = json!({
+            "state": {
+                "status": "idle",
+                "queue": [
+                    {"itemId": "q1", "kind": "song", "value": "第一首", "title": "第一首", "durationSec": 269},
+                    {"itemId": "q2", "kind": "song", "value": "第二首", "title": "第二首"}
+                ],
+                "current": {"itemId": "q1", "kind": "song", "value": "第一首", "title": "第一首", "durationSec": 269},
+                "pending": [],
+                "sung": [],
+                "settings": {}
+            },
+            "timers": {"wallMs": 0, "songMs": 0, "totalMs": 0, "breakMs": 0},
+            "workflow": {
+                "items": [
+                    {"itemId": "q1", "title": "第一首", "status": "accepted"},
+                    {"itemId": "q2", "title": "第二首", "status": "accepted"}
+                ]
+            },
+            "last": null,
+            "serverTime": 1
+        });
+        let idle = build_snapshot(&view, &SongLibrary::default());
+        let idle_rows = queue_rows(&idle);
+        let idle_first = idle_rows.row_data(0).unwrap();
+        assert!(!idle_first.current);
+        assert_eq!(idle_first.status, "已入队");
+        assert_eq!(idle_first.duration, "04:29");
+        let idle_workflow = workflow_rows(&idle);
+        assert!(!idle_workflow.row_data(0).unwrap().current);
+        assert_eq!(idle_workflow.row_data(0).unwrap().status, "已入队");
+        let idle_signatures = model_signatures(&idle, "");
+
+        view["state"]["status"] = json!("singing");
+        let singing = build_snapshot(&view, &SongLibrary::default());
+        let singing_rows = queue_rows(&singing);
+        let singing_first = singing_rows.row_data(0).unwrap();
+        assert!(singing_first.current);
+        assert_eq!(singing_first.status, "播放中");
+        assert_eq!(singing_first.status_key, "playing");
+        assert!(!singing_rows.row_data(1).unwrap().current);
+        assert_eq!(singing_rows.row_data(1).unwrap().status, "已入队");
+        let singing_workflow = workflow_rows(&singing);
+        assert!(singing_workflow.row_data(0).unwrap().current);
+        assert_eq!(singing_workflow.row_data(0).unwrap().status, "播放中");
+        assert_eq!(singing_workflow.row_data(0).unwrap().status_key, "playing");
+        assert!(!singing_workflow.row_data(1).unwrap().current);
+        assert_eq!(singing.workflow.playing_count, 1);
+        let singing_signatures = model_signatures(&singing, "");
+        assert_ne!(idle_signatures.queue, singing_signatures.queue);
+        assert_ne!(idle_signatures.workflow, singing_signatures.workflow);
+
+        view["state"]["status"] = json!("break");
+        view["state"]["break"] = json!({"resumeTo": "singing"});
+        let paused = build_snapshot(&view, &SongLibrary::default());
+        let paused_rows = queue_rows(&paused);
+        let paused_first = paused_rows.row_data(0).unwrap();
+        assert!(paused_first.current);
+        assert_eq!(paused_first.status, "已暂停");
+        assert_eq!(paused_first.status_key, "paused");
+        let paused_workflow = workflow_rows(&paused);
+        let paused_item = paused_workflow.row_data(0).unwrap();
+        assert!(paused_item.current);
+        assert_eq!(paused_item.status, "已暂停");
+        assert_eq!(paused_item.status_key, "accepted");
+        assert_eq!(paused.workflow.playing_count, 0);
+        assert_eq!(paused.workflow.accepted_count, 2);
+        assert_ne!(
+            singing_signatures.queue,
+            model_signatures(&paused, "").queue
+        );
+        assert_ne!(
+            singing_signatures.workflow,
+            model_signatures(&paused, "").workflow
+        );
     }
 
     #[test]
@@ -1818,6 +1916,9 @@ mod tests {
         assert_eq!(rows.row_count(), 1);
         assert_eq!(rows.row_data(0).unwrap().title, "稻香");
         assert!(!rows.row_data(0).unwrap().current);
+        assert_eq!(rows.row_data(0).unwrap().status, "已挂起");
+        assert_eq!(rows.row_data(0).unwrap().status_key, "suspended");
+        assert_eq!(rows.row_data(0).unwrap().duration, "未知");
         assert!(!rows.row_data(0).unwrap().can_up);
         assert!(!rows.row_data(0).unwrap().can_down);
     }

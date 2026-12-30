@@ -1154,7 +1154,7 @@ pub fn parse_tags(raw: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use zhouzhou_application::SystemRandom;
-    use zhouzhou_domain::StoredEvent;
+    use zhouzhou_domain::{DanmakuInput, StoredEvent};
 
     fn test_backend() -> (tokio::runtime::Runtime, ConsoleBackend) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1311,6 +1311,151 @@ mod tests {
             "skipped"
         );
         drop(runtime);
+    }
+
+    #[test]
+    fn queue_center_tracks_enqueue_play_pause_resume_finish_skip_and_failure() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let now = 1_800_000_000_000i64;
+        let library: SongLibrary = serde_json::from_value(json!({
+            "songs": [
+                {"id": "song-1", "title": "晴天", "durationSec": 269},
+                {"id": "song-2", "title": "夜曲", "durationSec": 226}
+            ]
+        }))
+        .unwrap();
+        let core = CoreRuntime::fresh(
+            json!({
+                "anchor": {"roomId": "728800"},
+                "acceptRequests": true,
+                "reviewEnabled": true,
+                "autoApproveEnabled": false
+            }),
+            library,
+            now,
+        );
+        let backend =
+            ConsoleBackend::new(Arc::new(AsyncMutex::new(core)), runtime.handle().clone());
+
+        backend.start_stream(now).unwrap();
+        backend.add_song("晴天", now + 1).unwrap();
+        let queued = backend.snapshot_at(now + 2).unwrap();
+        assert_eq!(queued.status_label, "直播中");
+        assert_eq!(queued.queue.len(), 1);
+        assert!(!queued.queue[0].is_current);
+        assert_eq!(queued.queue[0].status_key, "queued");
+        assert_eq!(queued.queue[0].status_label, "已入队");
+        assert_eq!(queued.queue[0].duration_text, "04:29");
+        assert_eq!(queued.workflow.playing_count, 0);
+        let first_id = queued.queue[0].id.clone();
+        let first_workflow = queued
+            .workflow
+            .items
+            .iter()
+            .find(|item| item.item_id == first_id)
+            .unwrap();
+        assert_eq!(first_workflow.status_key, "accepted");
+        assert_eq!(first_workflow.status_label, "已入队");
+
+        backend.press_hotkey("F1", None, now + 3).unwrap();
+        let singing = backend.snapshot_at(now + 4).unwrap();
+        assert!(singing.is_singing);
+        assert_eq!(singing.status_label, "播放中");
+        assert!(singing.queue[0].is_current);
+        assert_eq!(singing.queue[0].status_label, "播放中");
+        assert_eq!(singing.workflow.playing_count, 1);
+
+        backend.press_hotkey("F2", None, now + 5).unwrap();
+        let paused = backend.snapshot_at(now + 6).unwrap();
+        assert!(paused.is_break);
+        assert!(paused.paused_song);
+        assert_eq!(paused.status_key, "break");
+        assert_eq!(paused.status_label, "已暂停");
+        assert!(paused.queue[0].is_current);
+        assert_eq!(paused.queue[0].status_key, "paused");
+        assert_eq!(paused.queue[0].status_label, "已暂停");
+        assert_eq!(paused.workflow.playing_count, 0);
+        let paused_workflow = paused
+            .workflow
+            .items
+            .iter()
+            .find(|item| item.item_id == first_id)
+            .unwrap();
+        assert_eq!(paused_workflow.status_key, "accepted");
+        assert_eq!(paused_workflow.status_label, "已暂停");
+
+        backend.press_hotkey("F2", None, now + 7).unwrap();
+        let resumed = backend.snapshot_at(now + 8).unwrap();
+        assert!(resumed.is_singing);
+        assert!(resumed.queue[0].is_current);
+        assert_eq!(resumed.queue[0].status_label, "播放中");
+        assert_eq!(resumed.workflow.playing_count, 1);
+
+        backend.press_hotkey("F1", None, now + 9).unwrap();
+        let finished = backend.snapshot_at(now + 10).unwrap();
+        assert_eq!(finished.status_label, "直播中");
+        assert_eq!(finished.sung_count, 1);
+        assert_eq!(finished.sung[0].title, "晴天");
+        assert!(finished.queue.is_empty());
+        assert_eq!(finished.workflow.playing_count, 0);
+        let finished_workflow = finished
+            .workflow
+            .items
+            .iter()
+            .find(|item| item.item_id == first_id)
+            .unwrap();
+        assert_eq!(finished_workflow.status_key, "completed");
+        assert_eq!(finished_workflow.status_label, "已完成");
+
+        backend.add_song("夜曲", now + 11).unwrap();
+        backend.press_hotkey("F5", None, now + 12).unwrap();
+        let skipped = backend.snapshot_at(now + 13).unwrap();
+        assert!(skipped.queue.is_empty());
+        assert_eq!(skipped.sung_count, 1);
+        let skipped_workflow = skipped
+            .workflow
+            .items
+            .iter()
+            .find(|item| item.title == "夜曲")
+            .unwrap();
+        assert_eq!(skipped_workflow.status_key, "skipped");
+        assert_eq!(skipped_workflow.status_label, "已跳过");
+
+        let ingest = runtime.block_on(async {
+            backend.runtime.lock().await.ingest_danmaku(
+                "dyhub",
+                &DanmakuInput {
+                    nick: Some("小舟".into()),
+                    badge: None,
+                    text: "排队 晴天".into(),
+                    ts: Some(now + 14),
+                    source: "dyhub".into(),
+                    room_id: Some(json!("728800")),
+                },
+                now + 14,
+            )
+        });
+        assert!(ingest.is_ok());
+        let pending = backend.snapshot_at(now + 15).unwrap();
+        assert_eq!(pending.pending_count, 1);
+        let request_id = pending.pending[0].request_id.clone();
+        backend.reject_request(&request_id, now + 16).unwrap();
+        let rejected = backend.snapshot_at(now + 17).unwrap();
+        assert_eq!(rejected.pending_count, 0);
+        let rejected_workflow = rejected
+            .workflow
+            .items
+            .iter()
+            .find(|item| item.request_id == request_id)
+            .unwrap();
+        assert_eq!(rejected_workflow.status_key, "failed");
+        assert_eq!(rejected_workflow.status_label, "失败");
+        assert!(rejected_workflow.reason.contains("拒绝"));
+        assert_eq!(rejected.workflow.playing_count, 0);
     }
 
     #[test]

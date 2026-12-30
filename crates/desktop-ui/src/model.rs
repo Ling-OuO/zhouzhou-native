@@ -28,6 +28,9 @@ pub struct QueueItemData {
     pub meta: String,
     pub detail: String,
     pub is_current: bool,
+    pub status_key: String,
+    pub status_label: String,
+    pub duration_text: String,
     pub can_move_up: bool,
     pub can_move_down: bool,
     pub editable: bool,
@@ -450,6 +453,8 @@ pub(crate) fn build_snapshot_from_view(
     let is_break = domain_status == "break";
     let is_singing = domain_status == "singing";
     let is_idle = domain_status == "idle";
+    let paused_song =
+        is_break && state.pointer("/break/resumeTo").and_then(Value::as_str) == Some("singing");
     let locked = state
         .get("locked")
         .and_then(Value::as_bool)
@@ -462,12 +467,48 @@ pub(crate) fn build_snapshot_from_view(
     let current = state.get("current").and_then(parse_current_item);
     let queue_values = state.get("queue").and_then(Value::as_array);
     let queue_len = queue_values.map(Vec::len).unwrap_or(0);
+    let active_queue_index = if is_singing || paused_song {
+        current
+            .as_ref()
+            .map(|item| item.id.as_str())
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
+                queue_values.and_then(|values| {
+                    values
+                        .iter()
+                        .position(|value| string_field(value, "itemId") == id)
+                })
+            })
+            .or_else(|| (queue_len > 0).then_some(0))
+    } else {
+        None
+    };
     let queue = queue_values
         .map(|values| {
             values
                 .iter()
                 .enumerate()
-                .map(|(index, value)| parse_queue_item(value, index, queue_len))
+                .map(|(index, value)| {
+                    let is_current = active_queue_index == Some(index);
+                    let (status_key, status_label) = if is_current {
+                        if is_singing {
+                            ("playing", "播放中")
+                        } else {
+                            ("paused", "已暂停")
+                        }
+                    } else {
+                        ("queued", "已入队")
+                    };
+                    parse_queue_item(
+                        value,
+                        index,
+                        queue_len,
+                        status_key,
+                        status_label,
+                        is_current,
+                        library,
+                    )
+                })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -478,7 +519,7 @@ pub(crate) fn build_snapshot_from_view(
             values
                 .iter()
                 .enumerate()
-                .map(|(index, value)| parse_suspended_item(value, index))
+                .map(|(index, value)| parse_suspended_item(value, index, library))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -515,8 +556,8 @@ pub(crate) fn build_snapshot_from_view(
     let (status_key, status_label, status_detail) = status_copy(
         has_started,
         is_ended,
-        is_break,
-        is_singing,
+        domain_status,
+        paused_song,
         locked,
         current.as_ref(),
         pending.len(),
@@ -527,7 +568,8 @@ pub(crate) fn build_snapshot_from_view(
     let room_id = settings.room_id.clone();
     let danmaku = view.danmaku;
     let danmaku_events = parse_danmaku_events(danmaku);
-    let workflow = parse_workflow(view.workflow);
+    let mut workflow = parse_workflow(view.workflow);
+    reconcile_workflow(&mut workflow, &queue);
     let (danmaku_status_label, danmaku_status_detail) = if room_id.trim().is_empty() {
         (
             danmaku
@@ -586,8 +628,7 @@ pub(crate) fn build_snapshot_from_view(
         is_live,
         is_ended,
         is_singing,
-        paused_song: is_break
-            && state.pointer("/break/resumeTo").and_then(Value::as_str) == Some("singing"),
+        paused_song,
         is_break,
         is_idle,
         overlay_hidden,
@@ -598,19 +639,8 @@ pub(crate) fn build_snapshot_from_view(
         library_count: library_items.len() as i32,
         wall_ms,
         song_ms,
-        duration_sec: state
-            .pointer("/current/songId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .and_then(|id| library.songs.iter().find(|song| song.id == id))
-            .or_else(|| {
-                library.songs.iter().find(|song| {
-                    Some(song.title.as_str())
-                        == state.pointer("/current/title").and_then(Value::as_str)
-                })
-            })
-            .and_then(|song| song.duration_sec())
-            .filter(|sec| *sec > 0),
+        duration_sec: duration_ms_for_item(state.get("current").unwrap_or(&Value::Null), library)
+            .and_then(|ms| (ms >= 1000).then_some((ms / 1000) as u64)),
         total_ms,
         break_ms,
         wall_text: format_duration(wall_ms),
@@ -744,6 +774,16 @@ pub(crate) fn parse_workflow(value: &Value) -> WorkflowSnapshot {
                         .and_then(Value::as_str)
                         .unwrap_or("pending")
                         .to_string();
+                    let status_label = match workflow_status_label(&status_key) {
+                        "未知" => item
+                            .get("statusLabel")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or("未知")
+                            .to_string(),
+                        label => label.to_string(),
+                    };
                     Some(WorkflowItemData {
                         item_id,
                         request_id: optional_string(item, "requestId").unwrap_or_default(),
@@ -763,12 +803,7 @@ pub(crate) fn parse_workflow(value: &Value) -> WorkflowSnapshot {
                         nick: optional_string(item, "nick").unwrap_or_default(),
                         source: string_field(item, "source"),
                         status_key: status_key.clone(),
-                        status_label: item
-                            .get("statusLabel")
-                            .and_then(Value::as_str)
-                            .filter(|value| !value.trim().is_empty())
-                            .unwrap_or_else(|| workflow_status_label(&status_key))
-                            .to_string(),
+                        status_label,
                         reason: optional_string(item, "reason").unwrap_or_default(),
                         requested_at: item.get("requestedAt").and_then(Value::as_i64).unwrap_or(0),
                         accepted_at: item.get("acceptedAt").and_then(Value::as_i64),
@@ -824,13 +859,58 @@ fn count_workflow_items(items: &[WorkflowItemData], status: &str) -> u64 {
 fn workflow_status_label(status: &str) -> &'static str {
     match status {
         "pending" => "待处理",
-        "accepted" => "已接受",
+        "accepted" => "已入队",
+        "paused" => "已暂停",
+        "suspended" => "已挂起",
         "playing" => "播放中",
         "completed" => "已完成",
         "failed" => "失败",
         "skipped" => "已跳过",
         _ => "未知",
     }
+}
+
+fn reconcile_workflow(workflow: &mut WorkflowSnapshot, queue: &[QueueItemData]) {
+    for item in &mut workflow.items {
+        if let Some(queued) = queue
+            .iter()
+            .find(|queued| !queued.id.is_empty() && queued.id == item.item_id)
+        {
+            let (status_key, status_label) = match queued.status_key.as_str() {
+                "playing" => ("playing", "播放中"),
+                "paused" => ("accepted", "已暂停"),
+                _ => ("accepted", "已入队"),
+            };
+            item.status_key = status_key.to_string();
+            item.status_label = status_label.to_string();
+            if item.title.trim().is_empty() {
+                item.title = queued.title.clone();
+            }
+        } else if matches!(item.status_key.as_str(), "playing" | "paused") {
+            item.status_key = "accepted".to_string();
+            item.status_label = "已入队".to_string();
+        }
+    }
+
+    let (mut pending, mut accepted, mut playing) = (0_u64, 0_u64, 0_u64);
+    let (mut completed, mut failed, mut skipped) = (0_u64, 0_u64, 0_u64);
+    for item in &workflow.items {
+        match item.status_key.as_str() {
+            "pending" => pending += 1,
+            "accepted" | "paused" => accepted += 1,
+            "playing" => playing += 1,
+            "completed" => completed += 1,
+            "failed" => failed += 1,
+            "skipped" => skipped += 1,
+            _ => {}
+        }
+    }
+    workflow.pending_count = pending;
+    workflow.accepted_count = accepted;
+    workflow.playing_count = playing;
+    workflow.completed_count = completed;
+    workflow.failed_count = failed;
+    workflow.skipped_count = skipped;
 }
 
 #[cfg(test)]
@@ -1060,12 +1140,14 @@ pub(crate) fn snapshot_sessions(sessions: &[ManagedSession]) -> Vec<SessionEntry
 fn status_copy(
     has_started: bool,
     is_ended: bool,
-    is_break: bool,
-    is_singing: bool,
+    domain_status: &str,
+    paused_song: bool,
     locked: bool,
     current: Option<&CurrentItem>,
     pending_count: usize,
 ) -> (String, String, String) {
+    let is_break = domain_status == "break";
+    let is_singing = domain_status == "singing";
     if locked {
         return (
             "locked".to_string(),
@@ -1081,6 +1163,13 @@ fn status_copy(
         );
     }
     if is_break {
+        if paused_song && current.is_some() {
+            return (
+                "break".to_string(),
+                "已暂停".to_string(),
+                "当前歌曲已暂停，按 F2 结束休息并继续。".to_string(),
+            );
+        }
         return (
             "break".to_string(),
             "休息中".to_string(),
@@ -1089,9 +1178,9 @@ fn status_copy(
     }
     if is_singing {
         let detail = current
-            .map(|item| format!("正在演唱：{}", item.title))
+            .map(|item| format!("正在播放：{}", item.title))
             .unwrap_or_else(|| "歌曲计时进行中".to_string());
-        return ("singing".to_string(), "演唱中".to_string(), detail);
+        return ("singing".to_string(), "播放中".to_string(), detail);
     }
     if has_started {
         let detail = if pending_count > 0 {
@@ -1133,7 +1222,15 @@ fn parse_current_item(value: &Value) -> Option<CurrentItem> {
     })
 }
 
-fn parse_queue_item(value: &Value, index: usize, len: usize) -> QueueItemData {
+fn parse_queue_item(
+    value: &Value,
+    index: usize,
+    len: usize,
+    status_key: &str,
+    status_label: &str,
+    is_current: bool,
+    library: &SongLibrary,
+) -> QueueItemData {
     let item = parse_item(value);
     let detail = format_parts(&[("", &item.credit), ("", &item.cue)]);
     let editable = item.kind_key != "blindbox"
@@ -1150,19 +1247,145 @@ fn parse_queue_item(value: &Value, index: usize, len: usize) -> QueueItemData {
         title: item.title,
         meta: item.meta,
         detail,
-        is_current: index == 0,
+        is_current,
+        status_key: status_key.to_string(),
+        status_label: status_label.to_string(),
+        duration_text: duration_ms_for_item(value, library)
+            .map(format_duration)
+            .unwrap_or_else(|| "未知".to_string()),
         can_move_up: index > 0,
         can_move_down: index + 1 < len,
         editable,
     }
 }
 
-fn parse_suspended_item(value: &Value, index: usize) -> QueueItemData {
-    let mut item = parse_queue_item(value, index, 0);
+fn parse_suspended_item(value: &Value, index: usize, library: &SongLibrary) -> QueueItemData {
+    let mut item = parse_queue_item(value, index, 0, "suspended", "已挂起", false, library);
     item.is_current = false;
     item.can_move_up = false;
     item.can_move_down = false;
     item
+}
+
+fn duration_ms_for_item(value: &Value, library: &SongLibrary) -> Option<i64> {
+    if !value.is_object() {
+        return None;
+    }
+    duration_ms_from_fields(value).or_else(|| library_duration_ms(value, library))
+}
+
+fn duration_ms_from_fields(value: &Value) -> Option<i64> {
+    for key in ["durationMs", "duration_ms"] {
+        if let Some(ms) = value.get(key).and_then(positive_number) {
+            let ms = ms.round();
+            if ms >= 1.0 && ms <= i64::MAX as f64 {
+                return Some(ms as i64);
+            }
+        }
+    }
+    for key in [
+        "durationSec",
+        "duration_sec",
+        "durationSeconds",
+        "duration_seconds",
+    ] {
+        if let Some(ms) = value
+            .get(key)
+            .and_then(positive_number)
+            .and_then(seconds_to_ms)
+        {
+            return Some(ms);
+        }
+    }
+    ["duration", "durationText", "duration_text", "时长"]
+        .iter()
+        .find_map(|key| value.get(*key).and_then(duration_value_ms))
+}
+
+fn duration_value_ms(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(_) => positive_number(value).and_then(seconds_to_ms),
+        Value::String(text) => parse_duration_text_ms(text),
+        _ => None,
+    }
+}
+
+fn positive_number(value: &Value) -> Option<f64> {
+    let number = match value {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    (number.is_finite() && number > 0.0).then_some(number)
+}
+
+fn parse_duration_text_ms(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let parts = text.split(':').collect::<Vec<_>>();
+    match parts.as_slice() {
+        [raw] => raw.trim().parse::<f64>().ok().and_then(seconds_to_ms),
+        [minutes, seconds] => {
+            let minutes = minutes.trim().parse::<f64>().ok()?;
+            let seconds = seconds.trim().parse::<f64>().ok()?;
+            if minutes < 0.0 || seconds < 0.0 || seconds >= 60.0 {
+                return None;
+            }
+            seconds_to_ms(minutes * 60.0 + seconds)
+        }
+        [hours, minutes, seconds] => {
+            let hours = hours.trim().parse::<f64>().ok()?;
+            let minutes = minutes.trim().parse::<f64>().ok()?;
+            let seconds = seconds.trim().parse::<f64>().ok()?;
+            if hours < 0.0 || minutes < 0.0 || seconds < 0.0 || minutes >= 60.0 || seconds >= 60.0 {
+                return None;
+            }
+            seconds_to_ms(hours * 3600.0 + minutes * 60.0 + seconds)
+        }
+        _ => None,
+    }
+}
+
+fn seconds_to_ms(seconds: f64) -> Option<i64> {
+    let milliseconds = (seconds * 1000.0).round();
+    (seconds.is_finite() && seconds > 0.0 && milliseconds >= 1.0 && milliseconds <= i64::MAX as f64)
+        .then_some(milliseconds as i64)
+}
+
+fn library_duration_ms(value: &Value, library: &SongLibrary) -> Option<i64> {
+    let song_id = value
+        .get("songId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let title = {
+        let title = string_field(value, "title");
+        if title.trim().is_empty()
+            && value.get("kind").and_then(Value::as_str).unwrap_or("song") == "song"
+        {
+            string_field(value, "value")
+        } else {
+            title
+        }
+    };
+    let title = title.trim();
+    let song = song_id
+        .and_then(|id| library.songs.iter().find(|song| song.id == id))
+        .or_else(|| {
+            if title.is_empty() {
+                return None;
+            }
+            library
+                .songs
+                .iter()
+                .find(|song| song.title == title || song.aliases().any(|alias| alias == title))
+        })?;
+    song.duration_sec()
+        .filter(|seconds| *seconds > 0)
+        .and_then(|seconds| i64::try_from(seconds).ok())
+        .and_then(|seconds| seconds.checked_mul(1000))
 }
 
 struct ParsedItem {
@@ -1694,6 +1917,160 @@ mod tests {
         assert!(snapshot.queue[0].editable);
         assert!(!snapshot.queue[1].editable);
         assert!(snapshot.queue[2].editable);
+    }
+
+    #[test]
+    fn queue_items_distinguish_queued_playing_and_paused_states() {
+        let mut view = json!({
+            "state": {
+                "status": "idle",
+                "queue": [
+                    {"itemId": "q1", "kind": "song", "value": "晴天", "title": "晴天"},
+                    {"itemId": "q2", "kind": "song", "value": "夜曲", "title": "夜曲"}
+                ],
+                "current": {"itemId": "q1", "kind": "song", "value": "晴天", "title": "晴天"},
+                "pending": [],
+                "sung": [],
+                "settings": {}
+            },
+            "timers": {"wallMs": 0, "songMs": 0, "totalMs": 0, "breakMs": 0},
+            "last": null,
+            "serverTime": 1
+        });
+        let idle = build_snapshot(&view, &SongLibrary::default());
+        assert!(!idle.queue[0].is_current);
+        assert_eq!(idle.queue[0].status_key, "queued");
+        assert_eq!(idle.queue[0].status_label, "已入队");
+        assert!(!idle.queue[1].is_current);
+        assert_eq!(idle.queue[1].status_label, "已入队");
+
+        view["state"]["status"] = json!("singing");
+        let singing = build_snapshot(&view, &SongLibrary::default());
+        assert!(singing.queue[0].is_current);
+        assert_eq!(singing.queue[0].status_key, "playing");
+        assert_eq!(singing.queue[0].status_label, "播放中");
+        assert!(!singing.queue[1].is_current);
+        assert_eq!(singing.queue[1].status_key, "queued");
+        assert_eq!(singing.status_label, "播放中");
+
+        view["state"]["status"] = json!("break");
+        view["state"]["break"] = json!({"resumeTo": "singing"});
+        let paused = build_snapshot(&view, &SongLibrary::default());
+        assert!(paused.paused_song);
+        assert_eq!(paused.status_key, "break");
+        assert_eq!(paused.status_label, "已暂停");
+        assert!(paused.queue[0].is_current);
+        assert_eq!(paused.queue[0].status_key, "paused");
+        assert_eq!(paused.queue[0].status_label, "已暂停");
+        assert!(!paused.queue[1].is_current);
+        assert_eq!(paused.queue[1].status_label, "已入队");
+
+        view["state"]["break"] = json!({"resumeTo": "idle"});
+        let resting = build_snapshot(&view, &SongLibrary::default());
+        assert!(!resting.paused_song);
+        assert_eq!(resting.status_label, "休息中");
+        assert!(!resting.queue[0].is_current);
+        assert_eq!(resting.queue[0].status_label, "已入队");
+    }
+
+    #[test]
+    fn queue_durations_use_payload_fields_library_and_unknown() {
+        let library: SongLibrary = serde_json::from_value(json!({
+            "songs": [
+                {"id": "song-1", "title": "晴天", "aliases": ["晴"], "durationSec": 269},
+                {"id": "song-2", "title": "夜曲", "durationSec": 226}
+            ]
+        }))
+        .unwrap();
+        let view = json!({
+            "state": {
+                "status": "idle",
+                "queue": [
+                    {"itemId": "q1", "kind": "song", "title": "A", "durationMs": 65000, "durationSec": 999},
+                    {"itemId": "q2", "kind": "song", "title": "B", "durationSec": 125},
+                    {"itemId": "q3", "kind": "song", "title": "C", "duration": "1:02:03"},
+                    {"itemId": "q4", "kind": "song", "title": "晴天"},
+                    {"itemId": "q5", "kind": "song", "title": "晴"},
+                    {"itemId": "q6", "kind": "song", "title": "未知曲目"},
+                    {"itemId": "q7", "kind": "song", "title": "D", "durationSec": 0},
+                    {"itemId": "q8", "kind": "song", "title": "E", "duration": "bad"},
+                    {"itemId": "q9", "kind": "blindbox", "value": "流行"}
+                ],
+                "current": {"itemId": "q4", "kind": "song", "title": "晴天"},
+                "pending": [],
+                "sung": [],
+                "settings": {}
+            },
+            "timers": {"wallMs": 0, "songMs": 0, "totalMs": 0, "breakMs": 0},
+            "last": null,
+            "serverTime": 1
+        });
+        let snapshot = build_snapshot(&view, &library);
+        assert_eq!(snapshot.queue[0].duration_text, "01:05");
+        assert_eq!(snapshot.queue[1].duration_text, "02:05");
+        assert_eq!(snapshot.queue[2].duration_text, "01:02:03");
+        assert_eq!(snapshot.queue[3].duration_text, "04:29");
+        assert_eq!(snapshot.queue[4].duration_text, "04:29");
+        assert_eq!(snapshot.queue[5].duration_text, "未知");
+        assert_eq!(snapshot.queue[6].duration_text, "未知");
+        assert_eq!(snapshot.queue[7].duration_text, "未知");
+        assert_eq!(snapshot.queue[8].duration_text, "未知");
+        assert_eq!(snapshot.duration_sec, Some(269));
+    }
+
+    #[test]
+    fn workflow_reconciles_stale_playback_state_with_queue() {
+        let mut view = json!({
+            "state": {
+                "status": "idle",
+                "queue": [
+                    {"itemId": "q1", "kind": "song", "value": "晴天", "title": "晴天"},
+                    {"itemId": "q2", "kind": "song", "value": "夜曲", "title": "夜曲"}
+                ],
+                "current": {"itemId": "q1", "kind": "song", "value": "晴天", "title": "晴天"},
+                "pending": [],
+                "sung": [],
+                "settings": {}
+            },
+            "timers": {"wallMs": 0, "songMs": 0, "totalMs": 0, "breakMs": 0},
+            "workflow": {
+                "items": [
+                    {"itemId": "q1", "title": "晴天", "status": "playing", "statusLabel": "播放中"},
+                    {"itemId": "q2", "title": "夜曲", "status": "accepted", "statusLabel": "已接受"},
+                    {"itemId": "q3", "title": "过期播放", "status": "playing"},
+                    {"itemId": "q4", "title": "已唱", "status": "completed"},
+                    {"itemId": "q5", "title": "失败", "status": "failed"},
+                    {"itemId": "q6", "title": "挂起", "status": "suspended"}
+                ]
+            },
+            "last": null,
+            "serverTime": 1
+        });
+        let idle = build_snapshot(&view, &SongLibrary::default());
+        assert_eq!(idle.workflow.items[0].status_key, "accepted");
+        assert_eq!(idle.workflow.items[0].status_label, "已入队");
+        assert_eq!(idle.workflow.items[1].status_label, "已入队");
+        assert_eq!(idle.workflow.items[2].status_key, "accepted");
+        assert_eq!(idle.workflow.playing_count, 0);
+        assert_eq!(idle.workflow.accepted_count, 3);
+        assert_eq!(idle.workflow.completed_count, 1);
+        assert_eq!(idle.workflow.failed_count, 1);
+
+        view["state"]["status"] = json!("singing");
+        let singing = build_snapshot(&view, &SongLibrary::default());
+        assert_eq!(singing.workflow.items[0].status_key, "playing");
+        assert_eq!(singing.workflow.items[0].status_label, "播放中");
+        assert_eq!(singing.workflow.playing_count, 1);
+        assert_eq!(singing.workflow.accepted_count, 2);
+
+        view["state"]["status"] = json!("break");
+        view["state"]["break"] = json!({"resumeTo": "singing"});
+        let paused = build_snapshot(&view, &SongLibrary::default());
+        assert_eq!(paused.workflow.items[0].status_key, "accepted");
+        assert_eq!(paused.workflow.items[0].status_label, "已暂停");
+        assert_eq!(paused.workflow.items[1].status_label, "已入队");
+        assert_eq!(paused.workflow.playing_count, 0);
+        assert_eq!(paused.workflow.accepted_count, 3);
     }
 
     #[test]

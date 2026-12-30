@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use serde_json::{json, Value};
-use zhouzhou_domain::SongLibrary;
+use zhouzhou_application::ManagedSession;
+use zhouzhou_domain::{SongLibrary, Statistics};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CurrentItem {
@@ -14,7 +17,7 @@ pub struct CurrentItem {
     pub is_drawn: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct QueueItemData {
     pub position: i32,
     pub index_label: String,
@@ -30,7 +33,7 @@ pub struct QueueItemData {
     pub editable: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PendingItemData {
     pub request_id: String,
     pub kind_key: String,
@@ -43,7 +46,7 @@ pub struct PendingItemData {
     pub is_first: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SungItemData {
     pub index_label: String,
     pub title: String,
@@ -51,7 +54,7 @@ pub struct SungItemData {
     pub duration_text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LibraryItemData {
     pub id: String,
     pub title: String,
@@ -67,7 +70,7 @@ pub struct LibraryItemData {
     pub raw_cue: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DanmakuEventData {
     pub at: i64,
     pub kind: String,
@@ -87,7 +90,7 @@ pub struct DanmakuEventData {
     pub failure_reason: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WorkflowItemData {
     pub item_id: String,
     pub request_id: String,
@@ -120,7 +123,7 @@ pub struct WorkflowSnapshot {
     pub items: Vec<WorkflowItemData>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct StatEntry {
     pub title: String,
     pub requests: u64,
@@ -129,7 +132,7 @@ pub struct StatEntry {
     pub weekly_sung: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FanStatEntry {
     pub nick: String,
     pub requests: u64,
@@ -163,7 +166,7 @@ pub struct RestoreSummary {
     pub wall_text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SessionEntry {
     pub session_id: String,
     pub created_at: i64,
@@ -243,6 +246,8 @@ pub struct ConsoleSnapshot {
     pub status_label: String,
     pub status_detail: String,
     pub session_id: String,
+    pub revision: u64,
+    pub library_revision: u64,
     pub has_started: bool,
     pub is_live: bool,
     pub is_ended: bool,
@@ -269,7 +274,7 @@ pub struct ConsoleSnapshot {
     pub queue: Vec<QueueItemData>,
     pub pending: Vec<PendingItemData>,
     pub sung: Vec<SungItemData>,
-    pub library: Vec<LibraryItemData>,
+    pub library: Arc<[LibraryItemData]>,
     pub restore: Option<RestoreSummary>,
     pub settings: SettingsSnapshot,
     pub overlay: OverlaySnapshot,
@@ -329,6 +334,60 @@ impl ConsoleSnapshot {
 }
 
 pub fn build_snapshot(view: &Value, library: &SongLibrary) -> ConsoleSnapshot {
+    let library_items = Arc::from(build_library_items(library));
+    build_snapshot_with_library_items(view, library, library_items)
+}
+
+pub(crate) fn build_library_items(library: &SongLibrary) -> Vec<LibraryItemData> {
+    library
+        .songs
+        .iter()
+        .map(|song| {
+            let artist = extra_string(song, "artist");
+            let lyricist = extra_string(song, "lyricist");
+            let composer = extra_string(song, "composer");
+            let raw_cue = extra_string(song, "cue");
+            let credit =
+                format_parts(&[("歌手", &artist), ("作词", &lyricist), ("作曲", &composer)]);
+            let tags = if song.tags.is_empty() {
+                "未分类".to_string()
+            } else {
+                song.tags.join(" / ")
+            };
+            LibraryItemData {
+                id: song.id.clone(),
+                title: song.title.clone(),
+                duration: song
+                    .duration_sec()
+                    .map(|seconds| format!("{:02}:{:02}", seconds / 60, seconds % 60))
+                    .unwrap_or_default(),
+                aliases: song.aliases().collect::<Vec<_>>().join(","),
+                allow_blindbox: song.allow_blindbox(),
+                tags,
+                credit: if credit.is_empty() {
+                    "暂无署名".to_string()
+                } else {
+                    credit
+                },
+                cue: if raw_cue.trim().is_empty() {
+                    "暂无提示词".to_string()
+                } else {
+                    format!("提示：{}", raw_cue.trim())
+                },
+                artist,
+                lyricist,
+                composer,
+                raw_cue,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn build_snapshot_with_library_items(
+    view: &Value,
+    library: &SongLibrary,
+    library_items: Arc<[LibraryItemData]>,
+) -> ConsoleSnapshot {
     let state = view.get("state").unwrap_or(&Value::Null);
     let timers = view.get("timers").unwrap_or(&Value::Null);
 
@@ -441,49 +500,6 @@ pub fn build_snapshot(view: &Value, library: &SongLibrary) -> ConsoleSnapshot {
     let overlay = parse_overlay(view, state, timers);
     let restore = parse_restore(view.get("last"));
 
-    let library_items = library
-        .songs
-        .iter()
-        .map(|song| {
-            let artist = extra_string(song, "artist");
-            let lyricist = extra_string(song, "lyricist");
-            let composer = extra_string(song, "composer");
-            let raw_cue = extra_string(song, "cue");
-            let credit =
-                format_parts(&[("歌手", &artist), ("作词", &lyricist), ("作曲", &composer)]);
-            let tags = if song.tags.is_empty() {
-                "未分类".to_string()
-            } else {
-                song.tags.join(" / ")
-            };
-            LibraryItemData {
-                id: song.id.clone(),
-                title: song.title.clone(),
-                duration: song
-                    .duration_sec()
-                    .map(|seconds| format!("{:02}:{:02}", seconds / 60, seconds % 60))
-                    .unwrap_or_default(),
-                aliases: song.aliases().collect::<Vec<_>>().join(","),
-                allow_blindbox: song.allow_blindbox(),
-                tags,
-                credit: if credit.is_empty() {
-                    "暂无署名".to_string()
-                } else {
-                    credit
-                },
-                cue: if raw_cue.trim().is_empty() {
-                    "暂无提示词".to_string()
-                } else {
-                    format!("提示：{}", raw_cue.trim())
-                },
-                artist,
-                lyricist,
-                composer,
-                raw_cue,
-            }
-        })
-        .collect::<Vec<_>>();
-
     let f1_label = if is_singing {
         "完成当前歌曲"
     } else if current.is_some() {
@@ -505,6 +521,11 @@ pub fn build_snapshot(view: &Value, library: &SongLibrary) -> ConsoleSnapshot {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+        revision: view.get("revision").and_then(Value::as_u64).unwrap_or(0),
+        library_revision: view
+            .get("libraryRevision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
         has_started,
         is_live,
         is_ended,
@@ -755,10 +776,12 @@ fn workflow_status_label(status: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn stat_count(value: &Value, key: &str) -> u64 {
     value.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
+#[cfg(test)]
 fn stat_text(value: &Value, key: &str, fallback: &str) -> String {
     let text = value
         .get(key)
@@ -772,6 +795,7 @@ fn stat_text(value: &Value, key: &str, fallback: &str) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_statistics(value: &Value) -> StatisticsSnapshot {
     let weekly_hottest = value
         .get("weeklyHottest")
@@ -843,6 +867,48 @@ pub(crate) fn parse_statistics(value: &Value) -> StatisticsSnapshot {
     }
 }
 
+pub(crate) fn snapshot_statistics(statistics: &Statistics) -> StatisticsSnapshot {
+    let song_entry = |entry: &zhouzhou_domain::SongStatRow| StatEntry {
+        title: if entry.title.trim().is_empty() {
+            "未知歌曲".to_string()
+        } else {
+            entry.title.clone()
+        },
+        requests: entry.requests,
+        sung: entry.sung,
+        weekly_requests: entry.weekly_requests,
+        weekly_sung: entry.weekly_sung,
+    };
+    StatisticsSnapshot {
+        generated_at: statistics.generated_at,
+        week_start_ms: statistics.week_start_ms,
+        week_end_ms: statistics.week_end_ms,
+        week_label: statistics.week_label.clone(),
+        session_count: statistics.session_count,
+        total_requests: statistics.total_requests,
+        total_sung: statistics.total_sung,
+        weekly_requests: statistics.weekly_requests,
+        weekly_sung: statistics.weekly_sung,
+        weekly_hottest: statistics.weekly_hottest.iter().map(song_entry).collect(),
+        songs: statistics.songs.iter().map(song_entry).collect(),
+        fans: statistics
+            .fans
+            .iter()
+            .map(|entry| FanStatEntry {
+                nick: if entry.nick.trim().is_empty() {
+                    "匿名观众".to_string()
+                } else {
+                    entry.nick.clone()
+                },
+                requests: entry.requests,
+                sung: entry.sung,
+                weekly_requests: entry.weekly_requests,
+                weekly_sung: entry.weekly_sung,
+            })
+            .collect(),
+    }
+}
+
 fn optional_string(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)
@@ -852,6 +918,7 @@ fn optional_string(value: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_sessions(value: &Value) -> Vec<SessionEntry> {
     let items = value
         .as_array()
@@ -895,6 +962,39 @@ pub(crate) fn parse_sessions(value: &Value) -> Vec<SessionEntry> {
                 sung_count: summary.get("sung").and_then(Value::as_i64).unwrap_or(0),
                 total_ms: summary.get("totalMs").and_then(Value::as_i64).unwrap_or(0),
                 wall_ms: summary.get("wallMs").and_then(Value::as_i64).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn snapshot_sessions(sessions: &[ManagedSession]) -> Vec<SessionEntry> {
+    sessions
+        .iter()
+        .filter_map(|session| {
+            let session_id = session.session_id.trim();
+            if session_id.is_empty() {
+                return None;
+            }
+            Some(SessionEntry {
+                session_id: session_id.to_string(),
+                created_at: session.created_at,
+                started_at: session.started_at,
+                ended_at: session.ended_at,
+                status: session.status.clone(),
+                archived_at: session.archived_at,
+                restored_from: session
+                    .restored_from
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|origin| !origin.is_empty())
+                    .map(str::to_owned),
+                current: session.current,
+                can_restore: session.can_restore,
+                can_delete: session.can_delete,
+                event_count: session.event_count as u64,
+                sung_count: session.summary.sung,
+                total_ms: session.summary.total_ms,
+                wall_ms: session.summary.wall_ms,
             })
         })
         .collect()
@@ -1668,5 +1768,30 @@ mod tests {
         assert!(sessions[1].can_restore);
         assert!(sessions[1].can_delete);
         assert_eq!(sessions[1].event_count, 8);
+    }
+
+    #[test]
+    fn snapshot_parses_revision_fields_and_defaults_to_zero() {
+        let view = json!({
+            "state": {"queue": [], "pending": [], "sung": [], "settings": {}},
+            "timers": {"wallMs": 0, "songMs": 0, "totalMs": 0, "breakMs": 0},
+            "last": null,
+            "serverTime": 1
+        });
+        let legacy = build_snapshot(&view, &SongLibrary::default());
+        assert_eq!(legacy.revision, 0);
+        assert_eq!(legacy.library_revision, 0);
+
+        let revised = json!({
+            "revision": 42,
+            "libraryRevision": 7,
+            "state": {"queue": [], "pending": [], "sung": [], "settings": {}},
+            "timers": {"wallMs": 0, "songMs": 0, "totalMs": 0, "breakMs": 0},
+            "last": null,
+            "serverTime": 1
+        });
+        let snapshot = build_snapshot(&revised, &SongLibrary::default());
+        assert_eq!(snapshot.revision, 42);
+        assert_eq!(snapshot.library_revision, 7);
     }
 }

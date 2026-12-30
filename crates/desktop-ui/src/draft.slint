@@ -84,6 +84,13 @@ export global OverlayDraft {
     in-out property <image> scene-image;
     in-out property <bool> scene-image-ready: form == "walkman";
     in-out property <string> scene-key;
+    in-out property <string> preview-source-key;
+    in-out property <int> preview-epoch-minute;
+    in-out property <int> preview-epoch-minute-ms;
+    in-out property <int> preview-base-wall-ms;
+    in-out property <int> preview-base-song-ms;
+    in-out property <int> preview-base-total-ms;
+    in-out property <int> preview-base-break-ms;
     in-out property <SceneRect> scene-panel;
     in-out property <SceneRect> scene-status;
     in-out property <SceneRect> scene-art;

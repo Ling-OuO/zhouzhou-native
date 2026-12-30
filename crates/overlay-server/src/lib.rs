@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_stream::stream;
@@ -96,9 +96,13 @@ pub struct ServerContext {
 
 struct CachedCover {
     name: String,
-    modified: SystemTime,
-    uri: Arc<str>,
+    modified: Option<SystemTime>,
+    uri: Option<Arc<str>>,
+    checked_at: Instant,
 }
+
+const COVER_CACHE_TTL: Duration = Duration::from_secs(1);
+const COVER_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 impl ServerContext {
     pub fn new(runtime: Arc<Mutex<CoreRuntime>>, assets_dir: PathBuf, data_dir: PathBuf) -> Self {
@@ -283,7 +287,7 @@ async fn root_entry() -> Response {
 
 async fn walkman_svg(State(context): State<ServerContext>) -> Response {
     let now = now_ms();
-    let mut view = context.runtime.lock().await.view(now);
+    let mut view = context.runtime.lock().await.render_view(now);
     view["timers"]["nowMs"] = json!(now);
     let state = &view["state"];
     let layout = &state["settings"]["layout"];
@@ -317,6 +321,76 @@ async fn walkman_cover(context: &ServerContext, panel: &Value) -> Option<Arc<str
     {
         return None;
     }
+    {
+        let cover = context.cover.lock().await;
+        if let Some(cached) = cover.as_ref() {
+            if cached.name == name && cached.checked_at.elapsed() < COVER_CACHE_TTL {
+                return cached.uri.clone();
+            }
+        }
+    }
+    let modified = cover_modified(context, name).await;
+    let Some(modified) = modified else {
+        *context.cover.lock().await = Some(CachedCover {
+            name: name.to_owned(),
+            modified: None,
+            uri: None,
+            checked_at: Instant::now(),
+        });
+        return None;
+    };
+    {
+        let mut cover = context.cover.lock().await;
+        if let Some(cached) = cover.as_mut() {
+            if cached.name == name && cached.modified == Some(modified) {
+                if let Some(uri) = cached.uri.clone() {
+                    cached.checked_at = Instant::now();
+                    return Some(uri);
+                }
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut read_ok = false;
+    let file = context.data_dir.join("frames").join(name);
+    if let Ok(file) = tokio::fs::File::open(file).await {
+        if file
+            .take(COVER_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .is_ok()
+        {
+            read_ok = true;
+        }
+    }
+    let uri = if read_ok {
+        tokio::task::spawn_blocking(move || cover_uri(&bytes))
+            .await
+            .ok()
+            .flatten()
+            .map(Arc::<str>::from)
+    } else {
+        None
+    };
+    let Some(uri) = uri else {
+        *context.cover.lock().await = Some(CachedCover {
+            name: name.to_owned(),
+            modified: Some(modified),
+            uri: None,
+            checked_at: Instant::now(),
+        });
+        return None;
+    };
+    *context.cover.lock().await = Some(CachedCover {
+        name: name.to_owned(),
+        modified: Some(modified),
+        uri: Some(uri.clone()),
+        checked_at: Instant::now(),
+    });
+    Some(uri)
+}
+
+async fn cover_modified(context: &ServerContext, name: &str) -> Option<SystemTime> {
     let directory = context.data_dir.join("frames");
     if tokio::fs::symlink_metadata(&directory)
         .await
@@ -325,38 +399,13 @@ async fn walkman_cover(context: &ServerContext, panel: &Value) -> Option<Arc<str
     {
         return None;
     }
-    let file = directory.join(name);
-    let metadata = tokio::fs::symlink_metadata(&file).await.ok()?;
-    let max_size = 8 * 1024 * 1024;
-    if !metadata.is_file() || metadata.len() > max_size {
-        return None;
-    }
-    let modified = metadata.modified().ok()?;
-    let mut cover = context.cover.lock().await;
-    if let Some(cached) = cover
-        .as_ref()
-        .filter(|cached| cached.name == name && cached.modified == modified)
-    {
-        return Some(cached.uri.clone());
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    tokio::fs::File::open(file)
-        .await
-        .ok()?
-        .take(max_size + 1)
-        .read_to_end(&mut bytes)
+    let metadata = tokio::fs::symlink_metadata(directory.join(name))
         .await
         .ok()?;
-    let uri: Arc<str> = tokio::task::spawn_blocking(move || cover_uri(&bytes))
-        .await
-        .ok()??
-        .into();
-    *cover = Some(CachedCover {
-        name: name.to_owned(),
-        modified,
-        uri: uri.clone(),
-    });
-    Some(uri)
+    if !metadata.is_file() || metadata.len() > COVER_MAX_BYTES {
+        return None;
+    }
+    metadata.modified().ok()
 }
 
 fn entry_redirect(path: &str, uri: &Uri) -> Response {
@@ -663,6 +712,7 @@ async fn frame_upload(State(context): State<ServerContext>, body: Bytes) -> Resp
             json!({"ok": false, "error": error.to_string()}),
         );
     }
+    *context.cover.lock().await = None;
     json_response(StatusCode::OK, json!({"ok": true, "name": name}))
 }
 
@@ -805,7 +855,11 @@ async fn events_get(
             };
             match notification {
                 Ok(notification) => {
-                    if let Ok(data) = serde_json::to_string(&notification.data) {
+                    if let Some(encoded) = notification.encoded {
+                        yield Ok(Event::default()
+                            .event(notification.event)
+                            .data(encoded.as_ref()));
+                    } else if let Ok(data) = serde_json::to_string(&notification.data) {
                         yield Ok(Event::default().event(notification.event).data(data));
                     }
                 }

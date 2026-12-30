@@ -17,6 +17,10 @@ use std::{
     sync::Arc,
 };
 
+const PREVIEW_WIDTH: u32 = 540;
+const PREVIEW_HEIGHT: u32 = 960;
+const PREVIEW_MAX_FPS: i64 = 30;
+
 fn signature(layout: &Value) -> String {
     let mut content = layout.clone();
     // Computed by the live browser source, not editable and not a competing draft.
@@ -166,7 +170,11 @@ fn copy_url(ui: &ConsoleWindow) {
     }
 }
 
-pub(super) fn install(ui: &ConsoleWindow, bridge: Arc<dyn ConsoleBridge>) {
+pub(super) fn install(
+    ui: &ConsoleWindow,
+    bridge: Arc<dyn ConsoleBridge>,
+    refresh_after_dispatch: bool,
+) {
     let d = ui.global::<OverlayDraft>();
     d.set_url(bridge.preview_url().into());
     let weak = ui.as_weak();
@@ -314,7 +322,9 @@ pub(super) fn install(ui: &ConsoleWindow, bridge: Arc<dyn ConsoleBridge>) {
                 d.set_dirty(false);
                 d.set_conflict(false);
                 d.set_baseline("".into());
-                refresh_window(&ui, bridge.as_ref(), false);
+                if refresh_after_dispatch {
+                    refresh_window(&ui, bridge.as_ref(), false);
+                }
                 set_notice(&ui, &receipt.message, false);
             }
             Err(error) => set_notice(&ui, &error.diagnostic_text(), true),
@@ -356,20 +366,22 @@ pub(super) fn sync(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot) {
     d.set_history_count(snapshot.sung_count.max(0));
     d.set_hidden(snapshot.overlay_hidden);
     sync_form(&d, o);
+    set_preview_clock(&d, snapshot.server_time, &o.timers);
 
-    let weak = ui.as_weak();
-    let overlay = o.clone();
-    let server_time = snapshot.server_time;
-    let mut hasher = DefaultHasher::new();
-    overlay.state.hash(&mut hasher);
-    let state_key = hasher.finish();
-    d.on_tick_preview(move |elapsed| {
-        let Some(ui) = weak.upgrade() else { return };
-        let draft = ui.global::<OverlayDraft>();
-        let elapsed = i64::from(elapsed);
-        let now = server_time.saturating_add(elapsed);
-        render_preview(&draft, &overlay, state_key, now, elapsed);
-    });
+    let state_key = preview_state_key(snapshot);
+    let source_key = format!("{state_key:016x}");
+    if d.get_preview_source_key() != source_key {
+        let weak = ui.as_weak();
+        let overlay = o.clone();
+        d.on_tick_preview(move |elapsed| {
+            let Some(ui) = weak.upgrade() else { return };
+            let draft = ui.global::<OverlayDraft>();
+            let elapsed = i64::from(elapsed);
+            let now = preview_server_time(&draft).saturating_add(elapsed);
+            render_preview(&draft, &overlay, state_key, now, elapsed);
+        });
+        d.set_preview_source_key(source_key.into());
+    }
     // The initial snapshot arrives before the console window is shown.
     if (super::window_active(ui) && super::preview_selected(ui))
         || (d.get_scene_key().is_empty()
@@ -482,8 +494,95 @@ fn merge_draft(target: &mut Value, patch: Value) {
     }
 }
 
+fn preview_state_key(snapshot: &ConsoleSnapshot) -> u64 {
+    if snapshot.revision != 0 {
+        return snapshot.revision;
+    }
+    let mut hasher = DefaultHasher::new();
+    snapshot.overlay.state.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn preview_epoch_parts(server_time: i64) -> (i32, i32) {
+    let minute = server_time
+        .div_euclid(60_000)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let remainder = server_time.rem_euclid(60_000) as i32;
+    (minute, remainder)
+}
+
+fn preview_server_time(draft: &OverlayDraft<'_>) -> i64 {
+    i64::from(draft.get_preview_epoch_minute())
+        .saturating_mul(60_000)
+        .saturating_add(i64::from(draft.get_preview_epoch_minute_ms()))
+}
+
+fn preview_timer_value(timers: &Value, field: &str) -> i32 {
+    timers[field]
+        .as_i64()
+        .unwrap_or_default()
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+fn set_preview_clock(draft: &OverlayDraft<'_>, server_time: i64, timers: &Value) {
+    let (minute, remainder) = preview_epoch_parts(server_time);
+    if draft.get_preview_epoch_minute() != minute {
+        draft.set_preview_epoch_minute(minute);
+    }
+    if draft.get_preview_epoch_minute_ms() != remainder {
+        draft.set_preview_epoch_minute_ms(remainder);
+    }
+    let wall = preview_timer_value(timers, "wallMs");
+    if draft.get_preview_base_wall_ms() != wall {
+        draft.set_preview_base_wall_ms(wall);
+    }
+    let song = preview_timer_value(timers, "songMs");
+    if draft.get_preview_base_song_ms() != song {
+        draft.set_preview_base_song_ms(song);
+    }
+    let total = preview_timer_value(timers, "totalMs");
+    if draft.get_preview_base_total_ms() != total {
+        draft.set_preview_base_total_ms(total);
+    }
+    let rest = preview_timer_value(timers, "breakMs");
+    if draft.get_preview_base_break_ms() != rest {
+        draft.set_preview_base_break_ms(rest);
+    }
+}
+
+fn preview_timer_bases(draft: &OverlayDraft<'_>) -> [i64; 4] {
+    [
+        i64::from(draft.get_preview_base_wall_ms()),
+        i64::from(draft.get_preview_base_song_ms()),
+        i64::from(draft.get_preview_base_total_ms()),
+        i64::from(draft.get_preview_base_break_ms()),
+    ]
+}
+
+#[cfg(test)]
+fn timer_bases(timers: &Value) -> [i64; 4] {
+    ["wallMs", "songMs", "totalMs", "breakMs"]
+        .map(|field| timers[field].as_i64().unwrap_or_default())
+}
+
+#[cfg(test)]
 fn preview_timers(overlay: &OverlaySnapshot, now: i64, elapsed: i64) -> Value {
+    preview_timers_from_base(overlay, timer_bases(&overlay.timers), now, elapsed)
+}
+
+fn preview_timers_from_base(
+    overlay: &OverlaySnapshot,
+    base: [i64; 4],
+    now: i64,
+    elapsed: i64,
+) -> Value {
     let mut timers = overlay.timers.clone();
+    for (field, value) in ["wallMs", "songMs", "totalMs", "breakMs"]
+        .into_iter()
+        .zip(base)
+    {
+        timers[field] = json!(value);
+    }
     timers["nowMs"] = json!(now);
     let state = &overlay.state;
     if !state["startedAt"].is_null() && state["endedAt"].is_null() {
@@ -504,6 +603,13 @@ fn preview_timers(overlay: &OverlaySnapshot, now: i64, elapsed: i64) -> Value {
     timers
 }
 
+fn preview_fps(layout: &Value) -> i64 {
+    layout["renderFps"]
+        .as_i64()
+        .unwrap_or(30)
+        .clamp(15, PREVIEW_MAX_FPS)
+}
+
 fn scene_key(layout: &Value, state_key: u64, timers: &Value, singing: bool) -> String {
     let mut hasher = DefaultHasher::new();
     layout.hash(&mut hasher);
@@ -513,9 +619,9 @@ fn scene_key(layout: &Value, state_key: u64, timers: &Value, singing: bool) -> S
         (milliseconds(field) / 1000).hash(&mut hasher);
     }
     if singing || layout["ambient"]["on"] == true || layout["panel"]["decos"]["star"] == true {
-        let fps = layout["renderFps"].as_i64().unwrap_or(30).clamp(15, 60);
-        let frame_ms = (1000 / fps).max(1);
-        (milliseconds("nowMs") / frame_ms).hash(&mut hasher);
+        let now = milliseconds("nowMs").max(0);
+        let frame = now.saturating_mul(preview_fps(layout)) / 1000;
+        frame.hash(&mut hasher);
     }
     format!("{:016x}", hasher.finish())
 }
@@ -527,6 +633,17 @@ fn update_walkman_image(draft: &OverlayDraft<'_>, key: String, svg: &str) -> boo
     draft.set_scene_image(image);
     draft.set_scene_key(key.into());
     true
+}
+
+fn render_preview_svg(layout: &Value, state: &Value, timers: &Value, cover: &str) -> String {
+    zhouzhou_domain::walkman_svg::render_with_cover_sized(
+        layout,
+        state,
+        timers,
+        Some(cover),
+        PREVIEW_WIDTH,
+        PREVIEW_HEIGHT,
+    )
 }
 
 fn render_preview(
@@ -552,7 +669,7 @@ fn render_preview(
     }
     let state = &overlay.state;
     let singing = state["status"] == "singing" && state["endedAt"].is_null();
-    let timers = preview_timers(overlay, now, elapsed);
+    let timers = preview_timers_from_base(overlay, preview_timer_bases(draft), now, elapsed);
     let reveal_active = state["reveal"]["at"].as_i64().is_some_and(|start| {
         let duration = state["settings"]["revealSeconds"].as_f64().unwrap_or(3.0) * 1000.0;
         (now.saturating_sub(start) as f64) < duration
@@ -563,12 +680,7 @@ fn render_preview(
     }
     if walkman {
         let cover = draft.get_cover_uri();
-        let svg = zhouzhou_domain::walkman_svg::render_with_cover(
-            &layout,
-            state,
-            &timers,
-            Some(cover.as_str()),
-        );
+        let svg = render_preview_svg(&layout, state, &timers, cover.as_str());
         if !update_walkman_image(draft, key, &svg) {
             return;
         }
@@ -711,6 +823,67 @@ mod tests {
                 scene_key(&animated, 1, &json!({"nowMs": 10250}), false)
             );
         }
+    }
+
+    #[test]
+    fn preview_caps_animation_fps_at_thirty() {
+        let at_60 = json!({
+            "renderFps": 60,
+            "ambient": {"on": true},
+            "panel": {"form": "walkman"}
+        });
+        let at_15 = json!({
+            "renderFps": 15,
+            "ambient": {"on": true},
+            "panel": {"form": "walkman"}
+        });
+        assert_eq!(preview_fps(&at_60), 30);
+        assert_eq!(preview_fps(&at_15), 15);
+        let key = |layout: &Value, now_ms| scene_key(layout, 7, &json!({"nowMs": now_ms}), false);
+        assert_eq!(key(&at_60, 10000), key(&at_60, 10017));
+        assert_ne!(key(&at_60, 10000), key(&at_60, 10034));
+        assert_eq!(key(&at_15, 10000), key(&at_15, 10066));
+        assert_ne!(key(&at_15, 10000), key(&at_15, 10067));
+    }
+
+    #[test]
+    fn preview_state_key_prefers_revision_and_falls_back_to_state_hash() {
+        let view = json!({
+            "state": {"status": "idle", "settings": {"layout": {"panel": {"form": "walkman"}}}},
+            "timers": {},
+            "serverTime": 10000
+        });
+        let mut snapshot = build_snapshot(&view, &SongLibrary::default());
+        snapshot.revision = 42;
+        let revision_key = preview_state_key(&snapshot);
+        assert_eq!(revision_key, 42);
+        snapshot.overlay.state["status"] = json!("singing");
+        assert_eq!(preview_state_key(&snapshot), revision_key);
+
+        snapshot.revision = 0;
+        let hashed = preview_state_key(&snapshot);
+        snapshot.overlay.state["status"] = json!("break");
+        assert_ne!(preview_state_key(&snapshot), hashed);
+        assert_eq!(
+            preview_state_key(&snapshot),
+            preview_state_key(&snapshot.clone())
+        );
+    }
+
+    #[test]
+    fn preview_renders_half_resolution_svg() {
+        let layout = json!({"panel": {"form": "walkman", "showArt": false}});
+        let state = json!({
+            "startedAt": null,
+            "endedAt": null,
+            "status": "idle",
+            "queue": [],
+            "current": null,
+            "sung": []
+        });
+        let timers = json!({"wallMs": 0, "songMs": 0, "totalMs": 0, "breakMs": 0});
+        let svg = render_preview_svg(&layout, &state, &timers, "");
+        assert!(svg.contains(r#"width="540" height="960" viewBox="0 0 1080 1920""#));
     }
 
     struct PreviewPlatform;
@@ -870,6 +1043,36 @@ mod tests {
         draft.invoke_tick_preview(0);
         assert!(draft.get_scene_image_ready());
         assert_ne!(draft.get_scene_image(), Image::default());
+    }
+
+    #[test]
+    fn same_revision_updates_preview_clock_and_timer_base() {
+        let ui = preview_window();
+        let draft = ui.global::<OverlayDraft>();
+        let mut view = json!({
+            "state": {
+                "status": "singing", "startedAt": 1000, "endedAt": null,
+                "settings": {"layout": {"panel": {"form": "walkman", "barSec": 100}}}
+            },
+            "timers": {"wallMs": 9000, "songMs": 2000, "totalMs": 6000, "breakMs": 0},
+            "serverTime": 10000
+        });
+        let mut snapshot = build_snapshot(&view, &SongLibrary::default());
+        snapshot.revision = 9;
+        sync(&ui, &snapshot);
+        let source_key = draft.get_preview_source_key();
+        assert_eq!(source_key, format!("{:016x}", 9_u64));
+
+        view["timers"]["wallMs"] = json!(11000);
+        view["timers"]["songMs"] = json!(4000);
+        view["serverTime"] = json!(12000);
+        let mut updated = build_snapshot(&view, &SongLibrary::default());
+        updated.revision = 9;
+        sync(&ui, &updated);
+        assert_eq!(draft.get_preview_source_key(), source_key);
+        draft.invoke_tick_preview(0);
+        assert_eq!(draft.get_song_progress(), 0.04);
+        assert_eq!(draft.get_preview_epoch_minute_ms(), 12000);
     }
 
     #[test]

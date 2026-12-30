@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{Datelike, Local, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
@@ -107,6 +108,131 @@ pub struct WorkflowSnapshot {
 pub struct ServerEvent {
     pub event: String,
     pub data: Value,
+    #[serde(skip)]
+    pub encoded: Option<Arc<str>>,
+}
+
+struct CachedState {
+    revision: u64,
+    state: Arc<State>,
+}
+
+struct CachedStateValue {
+    revision: u64,
+    value: Arc<Value>,
+}
+
+#[derive(Clone, Debug)]
+enum WorkflowNowPatch {
+    PlayingStarted { item_index: usize },
+    FixedUpdatedAt { item_index: usize, updated_at: i64 },
+    SungExisting { item_index: usize, ms: i64 },
+    SungNew { item_index: usize, ms: i64 },
+}
+
+struct CachedWorkflow {
+    revision: u64,
+    snapshot: WorkflowSnapshot,
+    now_patches: Vec<WorkflowNowPatch>,
+}
+
+struct CachedWalkmanScene {
+    revision: u64,
+    scene: Arc<Value>,
+}
+
+struct CachedStatistics {
+    revision: u64,
+    week_start_ms: i64,
+    week_end_ms: i64,
+    week_label: String,
+    statistics: Statistics,
+}
+
+struct CachedManagedSessions {
+    revision: u64,
+    base_now: i64,
+    sessions: Vec<ManagedSession>,
+    fallback_created: Vec<usize>,
+}
+
+struct CachedSessionEntries {
+    revision: u64,
+    base_now: i64,
+    entries: Vec<(ManagedSession, Vec<StoredEvent>)>,
+    fallback_created: Vec<usize>,
+}
+
+struct BuiltSession {
+    session: ManagedSession,
+    events: Option<Vec<StoredEvent>>,
+    created_from_now: bool,
+}
+
+struct LibraryIndex {
+    by_title: HashMap<String, usize>,
+    by_alias: HashMap<String, usize>,
+}
+
+struct CachedLibraryIndex {
+    library_revision: u64,
+    index: Arc<LibraryIndex>,
+}
+
+fn lock_cache<T>(cache: &Mutex<T>) -> MutexGuard<'_, T> {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn sort_managed_sessions(sessions: &mut [ManagedSession]) {
+    sessions.sort_by(|left, right| {
+        right
+            .current
+            .cmp(&left.current)
+            .then_with(|| right.created_at.cmp(&left.created_at))
+            .then_with(|| right.session_id.cmp(&left.session_id))
+    });
+}
+
+fn apply_managed_sessions_now(
+    sessions: &mut [ManagedSession],
+    fallback_created: &[usize],
+    base_now: i64,
+    now: i64,
+) {
+    if now == base_now || fallback_created.is_empty() {
+        return;
+    }
+    for &index in fallback_created {
+        if let Some(session) = sessions.get_mut(index) {
+            session.created_at = now;
+        }
+    }
+    sort_managed_sessions(sessions);
+}
+
+fn apply_session_entries_now(
+    entries: &mut [(ManagedSession, Vec<StoredEvent>)],
+    fallback_created: &[usize],
+    base_now: i64,
+    now: i64,
+) {
+    if now == base_now || fallback_created.is_empty() {
+        return;
+    }
+    for &index in fallback_created {
+        if let Some((session, _)) = entries.get_mut(index) {
+            session.created_at = now;
+        }
+    }
+    entries.sort_by(|(left, _), (right, _)| {
+        right
+            .current
+            .cmp(&left.current)
+            .then_with(|| right.created_at.cmp(&left.created_at))
+            .then_with(|| right.session_id.cmp(&left.session_id))
+    });
 }
 
 pub trait RuntimePersistence: Send {
@@ -188,6 +314,16 @@ pub struct CoreRuntime {
     danmaku_stats: Map<String, Value>,
     dedup_dropped: u64,
     danmaku_status: Value,
+    revision: u64,
+    library_revision: u64,
+    state_cache: Mutex<Option<CachedState>>,
+    state_value_cache: Mutex<Option<CachedStateValue>>,
+    workflow_cache: Mutex<Option<CachedWorkflow>>,
+    walkman_scene_cache: Mutex<Option<CachedWalkmanScene>>,
+    statistics_cache: Mutex<Option<CachedStatistics>>,
+    managed_sessions_cache: Mutex<Option<CachedManagedSessions>>,
+    session_entries_cache: Mutex<Option<CachedSessionEntries>>,
+    library_index_cache: Mutex<Option<CachedLibraryIndex>>,
     notifications: broadcast::Sender<ServerEvent>,
     changed: tokio::sync::watch::Sender<()>,
     persistence: Option<Box<dyn RuntimePersistence>>,
@@ -289,20 +425,81 @@ fn workflow_title(value: &Value) -> String {
     workflow_string(value, "value")
 }
 
-fn workflow_item_mut<'a>(
-    items: &'a mut [WorkflowItem],
+fn workflow_find_item_index(
+    items: &[WorkflowItem],
+    by_item_id: &HashMap<String, Vec<usize>>,
     item_id: &str,
-) -> Option<&'a mut WorkflowItem> {
-    items.iter_mut().find(|item| item.item_id == item_id)
+) -> Option<usize> {
+    by_item_id.get(item_id).and_then(|indices| {
+        indices
+            .iter()
+            .copied()
+            .filter(|index| {
+                items
+                    .get(*index)
+                    .is_some_and(|item| item.item_id == item_id)
+            })
+            .min()
+    })
 }
 
-fn workflow_item_by_request_mut<'a>(
-    items: &'a mut [WorkflowItem],
+fn workflow_find_request_index(
+    by_request_id: &HashMap<String, usize>,
     request_id: &str,
-) -> Option<&'a mut WorkflowItem> {
-    items
-        .iter_mut()
-        .find(|item| item.request_id.as_deref() == Some(request_id))
+) -> Option<usize> {
+    by_request_id.get(request_id).copied()
+}
+
+fn workflow_register_item(
+    items: &[WorkflowItem],
+    by_item_id: &mut HashMap<String, Vec<usize>>,
+    by_request_id: &mut HashMap<String, usize>,
+    index: usize,
+) {
+    let Some(item) = items.get(index) else {
+        return;
+    };
+    by_item_id
+        .entry(item.item_id.clone())
+        .or_default()
+        .push(index);
+    if let Some(request_id) = item.request_id.as_deref() {
+        by_request_id.entry(request_id.to_string()).or_insert(index);
+    }
+}
+
+fn workflow_rename_item_id(
+    items: &mut [WorkflowItem],
+    by_item_id: &mut HashMap<String, Vec<usize>>,
+    index: usize,
+    new_item_id: String,
+) {
+    let Some(item) = items.get_mut(index) else {
+        return;
+    };
+    if item.item_id == new_item_id {
+        return;
+    }
+    let old_item_id = std::mem::replace(&mut item.item_id, new_item_id.clone());
+    if let Some(indices) = by_item_id.get_mut(&old_item_id) {
+        indices.retain(|candidate| *candidate != index);
+        if indices.is_empty() {
+            by_item_id.remove(&old_item_id);
+        }
+    }
+    by_item_id.entry(new_item_id).or_default().push(index);
+}
+
+fn workflow_push_item(
+    items: &mut Vec<WorkflowItem>,
+    by_item_id: &mut HashMap<String, Vec<usize>>,
+    by_request_id: &mut HashMap<String, usize>,
+    item: WorkflowItem,
+) -> usize {
+    let index = items.len();
+    items.push(item);
+    workflow_register_item(items, by_item_id, by_request_id, index);
+    index
 }
 
 fn workflow_set_status(item: &mut WorkflowItem, status: &str, at: i64, reason: Option<String>) {
@@ -358,13 +555,17 @@ fn workflow_snapshot_from_events(
     events: &[StoredEvent],
     state: &State,
     now: i64,
-) -> WorkflowSnapshot {
+) -> (WorkflowSnapshot, Vec<WorkflowNowPatch>) {
     let undone: HashSet<i64> = events
         .iter()
         .filter(|event| event.kind == "undo")
         .filter_map(|event| event.p.get("targetSeq").and_then(Value::as_i64))
         .collect();
     let mut items = Vec::<WorkflowItem>::new();
+    let mut by_item_id: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_request_id: HashMap<String, usize> = HashMap::new();
+    let mut now_patches: Vec<WorkflowNowPatch> = Vec::new();
+    let mut playing_fallback_index: Option<usize> = None;
 
     for event in events {
         if event.kind == "undo" {
@@ -392,22 +593,26 @@ fn workflow_snapshot_from_events(
                 } else {
                     "pending"
                 };
-                items.push(workflow_item_from_payload(
-                    item_id,
-                    Some(request_id),
-                    payload,
-                    status,
-                    event.t,
-                ));
+                workflow_push_item(
+                    &mut items,
+                    &mut by_item_id,
+                    &mut by_request_id,
+                    workflow_item_from_payload(item_id, Some(request_id), payload, status, event.t),
+                );
             }
             "request_approve" => {
                 let request_id = workflow_string(payload, "requestId");
                 if request_id.is_empty() {
                     continue;
                 }
-                if let Some(item) = workflow_item_by_request_mut(&mut items, &request_id) {
-                    item.item_id = format!("q_{}", event.seq);
-                    workflow_set_status(item, "accepted", event.t, None);
+                if let Some(index) = workflow_find_request_index(&by_request_id, &request_id) {
+                    workflow_rename_item_id(
+                        &mut items,
+                        &mut by_item_id,
+                        index,
+                        format!("q_{}", event.seq),
+                    );
+                    workflow_set_status(&mut items[index], "accepted", event.t, None);
                 } else {
                     let mut item = workflow_item_from_payload(
                         format!("q_{}", event.seq),
@@ -417,7 +622,7 @@ fn workflow_snapshot_from_events(
                         event.t,
                     );
                     item.reason = Some("缺少原始点歌事件".to_string());
-                    items.push(item);
+                    workflow_push_item(&mut items, &mut by_item_id, &mut by_request_id, item);
                 }
             }
             "request_reject" => {
@@ -425,9 +630,9 @@ fn workflow_snapshot_from_events(
                 if request_id.is_empty() {
                     continue;
                 }
-                if let Some(item) = workflow_item_by_request_mut(&mut items, &request_id) {
+                if let Some(index) = workflow_find_request_index(&by_request_id, &request_id) {
                     workflow_set_status(
-                        item,
+                        &mut items[index],
                         "failed",
                         event.t,
                         Some("主播拒绝了这条点歌".to_string()),
@@ -441,35 +646,38 @@ fn workflow_snapshot_from_events(
                         event.t,
                     );
                     item.reason = Some("主播拒绝了这条点歌".to_string());
-                    items.push(item);
+                    workflow_push_item(&mut items, &mut by_item_id, &mut by_request_id, item);
                 }
             }
             "queue_add" => {
                 let item_id = workflow_optional_string(payload, "itemId")
                     .unwrap_or_else(|| format!("q_{}", event.seq));
-                items.push(workflow_item_from_payload(
-                    item_id, None, payload, "accepted", event.t,
-                ));
+                workflow_push_item(
+                    &mut items,
+                    &mut by_item_id,
+                    &mut by_request_id,
+                    workflow_item_from_payload(item_id, None, payload, "accepted", event.t),
+                );
             }
             "queue_rename" => {
                 let item_id = workflow_string(payload, "itemId");
-                if let Some(item) = workflow_item_mut(&mut items, &item_id) {
+                if let Some(index) = workflow_find_item_index(&items, &by_item_id, &item_id) {
                     let title = workflow_string(payload, "title");
                     if !title.is_empty() {
-                        item.title = title.clone();
-                        item.value = title;
+                        items[index].title = title.clone();
+                        items[index].value = title;
                     }
-                    item.updated_at = event.t;
+                    items[index].updated_at = event.t;
                 }
             }
             "blindbox_draw" => {
                 let item_id = workflow_string(payload, "itemId");
-                if let Some(item) = workflow_item_mut(&mut items, &item_id) {
+                if let Some(index) = workflow_find_item_index(&items, &by_item_id, &item_id) {
                     let title = workflow_string(payload, "title");
                     if !title.is_empty() {
-                        item.title = title;
+                        items[index].title = title;
                     }
-                    item.updated_at = event.t;
+                    items[index].updated_at = event.t;
                 }
             }
             "song_start" | "song_resing" => {
@@ -481,26 +689,31 @@ fn workflow_snapshot_from_events(
                         .map(|item| item.item_id.clone())
                 });
                 if let Some(item_id) = item_id {
-                    if let Some(item) = workflow_item_mut(&mut items, &item_id) {
-                        workflow_set_status(item, "playing", event.t, None);
+                    if let Some(index) = workflow_find_item_index(&items, &by_item_id, &item_id) {
+                        workflow_set_status(&mut items[index], "playing", event.t, None);
                     }
                 }
             }
             "song_finish" | "song_skip" => {
                 let skipping = kind == "song_skip";
-                let current = match workflow_optional_string(payload, "itemId") {
-                    Some(id) => workflow_item_mut(&mut items, &id),
-                    None => items.iter_mut().rev().find(|item| {
-                        item.status == "playing" || (skipping && item.status == "accepted")
-                    }),
+                let current_index = match workflow_optional_string(payload, "itemId") {
+                    Some(id) => workflow_find_item_index(&items, &by_item_id, &id),
+                    None => items
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, item)| {
+                            item.status == "playing" || (skipping && item.status == "accepted")
+                        })
+                        .map(|(index, _)| index),
                 };
-                if let Some(item) = current {
+                if let Some(index) = current_index {
                     let status = if skipping { "skipped" } else { "completed" };
-                    workflow_set_status(item, status, event.t, None);
+                    workflow_set_status(&mut items[index], status, event.t, None);
                 }
                 if let Some(next_id) = payload.get("nextItemId").and_then(Value::as_str) {
-                    if let Some(next) = workflow_item_mut(&mut items, next_id) {
-                        workflow_set_status(next, "playing", event.t, None);
+                    if let Some(index) = workflow_find_item_index(&items, &by_item_id, next_id) {
+                        workflow_set_status(&mut items[index], "playing", event.t, None);
                     }
                 }
             }
@@ -516,8 +729,13 @@ fn workflow_snapshot_from_events(
             }
             "queue_remove" => {
                 let item_id = workflow_string(payload, "itemId");
-                if let Some(item) = workflow_item_mut(&mut items, &item_id) {
-                    workflow_set_status(item, "failed", event.t, Some("已从队列移除".to_string()));
+                if let Some(index) = workflow_find_item_index(&items, &by_item_id, &item_id) {
+                    workflow_set_status(
+                        &mut items[index],
+                        "failed",
+                        event.t,
+                        Some("已从队列移除".to_string()),
+                    );
                 }
             }
             "request_failed" | "request_error" | "song_failed" | "song_error"
@@ -525,16 +743,15 @@ fn workflow_snapshot_from_events(
                 let request_id = workflow_optional_string(payload, "requestId");
                 let item_id = workflow_optional_string(payload, "itemId").or_else(|| {
                     request_id.as_deref().and_then(|request_id| {
-                        items
-                            .iter()
-                            .find(|item| item.request_id.as_deref() == Some(request_id))
+                        workflow_find_request_index(&by_request_id, request_id)
+                            .and_then(|index| items.get(index))
                             .map(|item| item.item_id.clone())
                     })
                 });
                 let item_id = item_id.unwrap_or_else(|| format!("event_{}", event.seq));
-                if let Some(item) = workflow_item_mut(&mut items, &item_id) {
+                if let Some(index) = workflow_find_item_index(&items, &by_item_id, &item_id) {
                     workflow_set_status(
-                        item,
+                        &mut items[index],
                         "failed",
                         event.t,
                         Some(workflow_failure_reason(payload, "处理失败")),
@@ -543,7 +760,7 @@ fn workflow_snapshot_from_events(
                     let mut item =
                         workflow_item_from_payload(item_id, request_id, payload, "failed", event.t);
                     item.reason = Some(workflow_failure_reason(payload, "处理失败"));
-                    items.push(item);
+                    workflow_push_item(&mut items, &mut by_item_id, &mut by_request_id, item);
                 }
             }
             _ => {}
@@ -551,58 +768,92 @@ fn workflow_snapshot_from_events(
     }
 
     for request in &state.pending {
-        if !items
-            .iter()
-            .any(|item| item.request_id.as_deref() == Some(request.request_id.as_str()))
-        {
+        if !by_request_id.contains_key(&request.request_id) {
             let payload = serde_json::to_value(request).unwrap_or_else(|_| json!({}));
-            items.push(workflow_item_from_payload(
-                format!("request_{}", request.request_id),
-                Some(request.request_id.clone()),
-                &payload,
-                "pending",
-                request.at,
-            ));
+            workflow_push_item(
+                &mut items,
+                &mut by_item_id,
+                &mut by_request_id,
+                workflow_item_from_payload(
+                    format!("request_{}", request.request_id),
+                    Some(request.request_id.clone()),
+                    &payload,
+                    "pending",
+                    request.at,
+                ),
+            );
         }
     }
 
-    for (index, queued) in state.queue.iter().enumerate() {
+    for (queue_index, queued) in state.queue.iter().enumerate() {
         let item_id = queued.item_id.clone();
         let payload = serde_json::to_value(queued).unwrap_or_else(|_| json!({}));
-        if let Some(item) = workflow_item_mut(&mut items, &item_id) {
-            if index == 0 && matches!(state.status, zhouzhou_domain::Status::Singing) {
-                let started = state.song.started_at.or(item.started_at).unwrap_or(now);
-                workflow_set_status(item, "playing", started, None);
-            } else if !matches!(item.status.as_str(), "completed" | "failed" | "skipped") {
-                workflow_set_status(item, "accepted", item.updated_at, None);
+        if let Some(index) = workflow_find_item_index(&items, &by_item_id, &item_id) {
+            if queue_index == 0 && matches!(state.status, zhouzhou_domain::Status::Singing) {
+                let fallback = state.song.started_at.is_none() && items[index].started_at.is_none();
+                let started = state
+                    .song
+                    .started_at
+                    .or(items[index].started_at)
+                    .unwrap_or(now);
+                workflow_set_status(&mut items[index], "playing", started, None);
+                if fallback {
+                    now_patches.push(WorkflowNowPatch::PlayingStarted { item_index: index });
+                    playing_fallback_index = Some(index);
+                }
+            } else if !matches!(
+                items[index].status.as_str(),
+                "completed" | "failed" | "skipped"
+            ) {
+                let updated_at = items[index].updated_at;
+                workflow_set_status(&mut items[index], "accepted", updated_at, None);
             }
-            if item.title.is_empty() {
-                item.title = workflow_title(&payload);
+            if items[index].title.is_empty() {
+                items[index].title = workflow_title(&payload);
             }
         } else {
-            let status = if index == 0 && matches!(state.status, zhouzhou_domain::Status::Singing) {
-                "playing"
-            } else {
-                "accepted"
-            };
-            items.push(workflow_item_from_payload(
-                item_id, None, &payload, status, queued.at,
-            ));
+            let status =
+                if queue_index == 0 && matches!(state.status, zhouzhou_domain::Status::Singing) {
+                    "playing"
+                } else {
+                    "accepted"
+                };
+            workflow_push_item(
+                &mut items,
+                &mut by_item_id,
+                &mut by_request_id,
+                workflow_item_from_payload(item_id, None, &payload, status, queued.at),
+            );
         }
     }
 
     for sung in &state.sung {
-        if let Some(item) = workflow_item_mut(&mut items, &sung.item_id) {
-            if item.status == "completed" {
+        if let Some(index) = workflow_find_item_index(&items, &by_item_id, &sung.item_id) {
+            if items[index].status == "completed" {
                 continue;
             }
+            let fallback = sung.started_at.is_none();
             let finished_at = sung
                 .started_at
                 .unwrap_or(now)
                 .saturating_add(sung.ms.max(0));
-            workflow_set_status(item, "completed", finished_at, None);
+            workflow_set_status(&mut items[index], "completed", finished_at, None);
+            if fallback {
+                now_patches.push(WorkflowNowPatch::SungExisting {
+                    item_index: index,
+                    ms: sung.ms.max(0),
+                });
+            } else if playing_fallback_index == Some(index) {
+                now_patches.push(WorkflowNowPatch::FixedUpdatedAt {
+                    item_index: index,
+                    updated_at: finished_at,
+                });
+            }
         } else {
-            items.push(WorkflowItem {
+            let fallback = sung.started_at.is_none();
+            let requested_at = sung.started_at.unwrap_or(now);
+            let finished_at = requested_at.saturating_add(sung.ms.max(0));
+            let item = WorkflowItem {
                 item_id: sung.item_id.clone(),
                 request_id: None,
                 kind: "song".to_string(),
@@ -613,16 +864,19 @@ fn workflow_snapshot_from_events(
                 status: "completed".to_string(),
                 status_label: workflow_status_label("completed").to_string(),
                 reason: None,
-                requested_at: sung.started_at.unwrap_or(now),
+                requested_at,
                 accepted_at: sung.started_at,
                 started_at: sung.started_at,
-                finished_at: Some(
-                    sung.started_at
-                        .unwrap_or(now)
-                        .saturating_add(sung.ms.max(0)),
-                ),
-                updated_at: sung.started_at.unwrap_or(now),
-            });
+                finished_at: Some(finished_at),
+                updated_at: requested_at,
+            };
+            let index = workflow_push_item(&mut items, &mut by_item_id, &mut by_request_id, item);
+            if fallback {
+                now_patches.push(WorkflowNowPatch::SungNew {
+                    item_index: index,
+                    ms: sung.ms.max(0),
+                });
+            }
         }
     }
 
@@ -648,7 +902,48 @@ fn workflow_snapshot_from_events(
             _ => {}
         }
     }
-    snapshot
+    (snapshot, now_patches)
+}
+
+fn apply_workflow_now_patches(
+    snapshot: &mut WorkflowSnapshot,
+    now_patches: &[WorkflowNowPatch],
+    now: i64,
+) {
+    for patch in now_patches {
+        match *patch {
+            WorkflowNowPatch::PlayingStarted { item_index } => {
+                if let Some(item) = snapshot.items.get_mut(item_index) {
+                    item.started_at = Some(now);
+                    item.updated_at = now;
+                }
+            }
+            WorkflowNowPatch::FixedUpdatedAt {
+                item_index,
+                updated_at,
+            } => {
+                if let Some(item) = snapshot.items.get_mut(item_index) {
+                    item.updated_at = updated_at;
+                }
+            }
+            WorkflowNowPatch::SungExisting { item_index, ms } => {
+                if let Some(item) = snapshot.items.get_mut(item_index) {
+                    let finished_at = now.saturating_add(ms);
+                    item.finished_at = Some(finished_at);
+                    item.updated_at = finished_at;
+                }
+            }
+            WorkflowNowPatch::SungNew { item_index, ms } => {
+                if let Some(item) = snapshot.items.get_mut(item_index) {
+                    item.requested_at = now;
+                    item.accepted_at = None;
+                    item.started_at = None;
+                    item.finished_at = Some(now.saturating_add(ms));
+                    item.updated_at = now;
+                }
+            }
+        }
+    }
 }
 
 pub fn fold_total_ms(events: &[StoredEvent]) -> i64 {
@@ -729,6 +1024,26 @@ fn normalize_title(value: &str) -> String {
         .chars()
         .filter(|character| !character.is_whitespace() && !IGNORED.contains(character))
         .collect()
+}
+
+fn build_library_index(library: &SongLibrary) -> LibraryIndex {
+    let mut by_title = HashMap::new();
+    let mut by_alias = HashMap::new();
+    for (index, song) in library.songs.iter().enumerate() {
+        let title_key = normalize_title(&song.title);
+        if !title_key.is_empty() {
+            by_title.entry(title_key).or_insert(index);
+        }
+        if !song.title.trim().is_empty() {
+            for alias in song.aliases() {
+                let alias_key = normalize_title(alias);
+                if !alias_key.is_empty() {
+                    by_alias.entry(alias_key).or_insert(index);
+                }
+            }
+        }
+    }
+    LibraryIndex { by_title, by_alias }
 }
 
 fn local_midnight_ms(date: chrono::NaiveDate) -> Result<i64, String> {
@@ -874,14 +1189,54 @@ impl CoreRuntime {
                 "lastAt": 0,
                 "lastMessage": ""
             }),
+            revision: 0,
+            library_revision: 0,
+            state_cache: Mutex::new(None),
+            state_value_cache: Mutex::new(None),
+            workflow_cache: Mutex::new(None),
+            walkman_scene_cache: Mutex::new(None),
+            statistics_cache: Mutex::new(None),
+            managed_sessions_cache: Mutex::new(None),
+            session_entries_cache: Mutex::new(None),
+            library_index_cache: Mutex::new(None),
             notifications,
             changed: tokio::sync::watch::channel(()).0,
             persistence,
         }
     }
 
+    fn clear_caches(&mut self, clear_library_index: bool) {
+        *lock_cache(&self.state_cache) = None;
+        *lock_cache(&self.state_value_cache) = None;
+        *lock_cache(&self.workflow_cache) = None;
+        *lock_cache(&self.walkman_scene_cache) = None;
+        *lock_cache(&self.statistics_cache) = None;
+        *lock_cache(&self.managed_sessions_cache) = None;
+        *lock_cache(&self.session_entries_cache) = None;
+        if clear_library_index {
+            *lock_cache(&self.library_index_cache) = None;
+        }
+    }
+
+    fn mark_dirty(&mut self, library_changed: bool) {
+        self.revision = self.revision.saturating_add(1);
+        if library_changed {
+            self.library_revision = self.library_revision.saturating_add(1);
+        }
+        self.clear_caches(library_changed);
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn library_revision(&self) -> u64 {
+        self.library_revision
+    }
+
     pub fn set_persistence(&mut self, persistence: Box<dyn RuntimePersistence>) {
         self.persistence = Some(persistence);
+        self.mark_dirty(false);
     }
 
     /// Native consumers only need to know that a fresher snapshot exists.
@@ -898,6 +1253,7 @@ impl CoreRuntime {
         let _ = self.notifications.send(ServerEvent {
             event: event.to_string(),
             data,
+            encoded: None,
         });
     }
 
@@ -928,6 +1284,7 @@ impl CoreRuntime {
         self.events = events;
         self.session_id = session_id;
         self.last = last;
+        self.mark_dirty(true);
     }
 
     pub fn events(&self) -> &[StoredEvent] {
@@ -960,6 +1317,7 @@ impl CoreRuntime {
 
     pub fn set_danmaku_status(&mut self, status: Value, now: i64) {
         self.danmaku_status = status;
+        self.mark_dirty(false);
         self.push(now);
     }
 
@@ -981,32 +1339,116 @@ impl CoreRuntime {
             .insert("ignored".to_string(), json!(ignored + 1));
     }
 
-    pub fn state(&self) -> State {
+    fn state_arc(&self) -> Arc<State> {
+        if let Some(cached) = lock_cache(&self.state_cache).as_ref() {
+            if cached.revision == self.revision {
+                return Arc::clone(&cached.state);
+            }
+        }
         // Live configuration also changes outside the event log (POST /settings,
         // restored backups and the native editor). Older settings_update events
         // must not shadow these newer saved values on every replay.
         let mut state = fold(&self.events, json!({}), Some(&self.library));
         state.settings = self.settings.clone();
+        let state = Arc::new(state);
+        let mut cache = lock_cache(&self.state_cache);
+        if let Some(cached) = cache.as_ref() {
+            if cached.revision == self.revision {
+                return Arc::clone(&cached.state);
+            }
+        }
+        *cache = Some(CachedState {
+            revision: self.revision,
+            state: Arc::clone(&state),
+        });
         state
     }
 
+    fn state_value_arc(&self) -> Arc<Value> {
+        if let Some(cached) = lock_cache(&self.state_value_cache).as_ref() {
+            if cached.revision == self.revision {
+                return Arc::clone(&cached.value);
+            }
+        }
+        let state = self.state_arc();
+        let value = Arc::new(serde_json::to_value(&*state).unwrap_or_else(|_| json!({})));
+        let mut cache = lock_cache(&self.state_value_cache);
+        if let Some(cached) = cache.as_ref() {
+            if cached.revision == self.revision {
+                return Arc::clone(&cached.value);
+            }
+        }
+        *cache = Some(CachedStateValue {
+            revision: self.revision,
+            value: Arc::clone(&value),
+        });
+        value
+    }
+
+    pub fn state(&self) -> State {
+        (*self.state_arc()).clone()
+    }
+
     pub fn workflow_status(&self, now: i64) -> WorkflowSnapshot {
-        let state = self.state();
-        workflow_snapshot_from_events(&self.events, &state, now)
+        if let Some(cached) = lock_cache(&self.workflow_cache).as_ref() {
+            if cached.revision == self.revision {
+                let mut snapshot = cached.snapshot.clone();
+                snapshot.generated_at = now;
+                apply_workflow_now_patches(&mut snapshot, &cached.now_patches, now);
+                return snapshot;
+            }
+        }
+        let state = self.state_arc();
+        let (snapshot, now_patches) = workflow_snapshot_from_events(&self.events, &state, now);
+        let mut cache = lock_cache(&self.workflow_cache);
+        if let Some(cached) = cache.as_ref() {
+            if cached.revision == self.revision {
+                let mut hit = cached.snapshot.clone();
+                hit.generated_at = now;
+                apply_workflow_now_patches(&mut hit, &cached.now_patches, now);
+                return hit;
+            }
+        }
+        *cache = Some(CachedWorkflow {
+            revision: self.revision,
+            snapshot: snapshot.clone(),
+            now_patches,
+        });
+        snapshot
+    }
+
+    fn walkman_scene(&self, layout: &Value, state_value: &Value) -> Value {
+        if let Some(cached) = lock_cache(&self.walkman_scene_cache).as_ref() {
+            if cached.revision == self.revision {
+                return (*cached.scene).clone();
+            }
+        }
+        let scene = Arc::new(build_walkman_scene(layout, state_value).to_value());
+        let mut cache = lock_cache(&self.walkman_scene_cache);
+        if let Some(cached) = cache.as_ref() {
+            if cached.revision == self.revision {
+                return (*cached.scene).clone();
+            }
+        }
+        *cache = Some(CachedWalkmanScene {
+            revision: self.revision,
+            scene: Arc::clone(&scene),
+        });
+        (*scene).clone()
     }
 
     pub fn view(&self, now: i64) -> Value {
-        let state = self.state();
+        let state = self.state_arc();
         let timers = derive_timers(&state, now);
-        let workflow = workflow_snapshot_from_events(&self.events, &state, now);
-        let mut state_value = serde_json::to_value(&state).unwrap_or_else(|_| json!({}));
+        let workflow = self.workflow_status(now);
+        let mut state_value = (*self.state_value_arc()).clone();
         self.inject_credits(&mut state_value);
         let layout = state
             .settings
             .get("layout")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let walkman_scene = build_walkman_scene(&layout, &state_value).to_value();
+        let walkman_scene = self.walkman_scene(&layout, &state_value);
         let last = self.last.as_ref().map(|last| {
             let mut value = serde_json::to_value(&last.summary).unwrap_or_else(|_| json!({}));
             if let Some(object) = value.as_object_mut() {
@@ -1024,38 +1466,90 @@ impl CoreRuntime {
             "danmaku": self.danmaku_status,
             "workflow": workflow,
             "render": {"walkman": walkman_scene},
+            "revision": self.revision,
+            "libraryRevision": self.library_revision,
             "serverTime": now
         })
     }
 
+    pub fn render_view(&self, now: i64) -> Value {
+        let state = self.state_arc();
+        let timers = derive_timers(&state, now);
+        let mut state_value = (*self.state_value_arc()).clone();
+        self.inject_current_credit(&mut state_value);
+        json!({
+            "state": state_value,
+            "timers": timers
+        })
+    }
+
     fn inject_credits(&self, state_value: &mut Value) {
+        let is_song = |value: &Value| value.get("kind").and_then(Value::as_str) == Some("song");
+        let has_song = state_value.get("current").is_some_and(is_song)
+            || state_value
+                .get("queue")
+                .and_then(Value::as_array)
+                .is_some_and(|queue| queue.iter().any(is_song));
+        if !has_song {
+            return;
+        }
+        let index = self.library_index();
         if let Some(current) = state_value.get_mut("current") {
-            self.inject_credit(current);
+            self.inject_credit_with_index(current, &index);
         }
         if let Some(queue) = state_value.get_mut("queue").and_then(Value::as_array_mut) {
             for item in queue {
-                self.inject_credit(item);
+                self.inject_credit_with_index(item, &index);
             }
         }
     }
 
-    fn library_song(&self, title: &str) -> Option<&Song> {
+    fn inject_current_credit(&self, state_value: &mut Value) {
+        if let Some(current) = state_value.get_mut("current") {
+            self.inject_credit(current);
+        }
+    }
+
+    fn library_index(&self) -> Arc<LibraryIndex> {
+        if let Some(cached) = lock_cache(&self.library_index_cache).as_ref() {
+            if cached.library_revision == self.library_revision {
+                return Arc::clone(&cached.index);
+            }
+        }
+        let index = Arc::new(build_library_index(&self.library));
+        let mut cache = lock_cache(&self.library_index_cache);
+        if let Some(cached) = cache.as_ref() {
+            if cached.library_revision == self.library_revision {
+                return Arc::clone(&cached.index);
+            }
+        }
+        *cache = Some(CachedLibraryIndex {
+            library_revision: self.library_revision,
+            index: Arc::clone(&index),
+        });
+        index
+    }
+
+    fn library_song_with_index<'a>(
+        &'a self,
+        index: &LibraryIndex,
+        title: &str,
+    ) -> Option<&'a Song> {
         let normalized = normalize_title(title);
         if normalized.is_empty() {
             return None;
         }
-        let songs = &self.library.songs;
-        songs
-            .iter()
-            .find(|song| normalize_title(&song.title) == normalized)
-            .or_else(|| {
-                songs.iter().find(|song| {
-                    !song.title.trim().is_empty()
-                        && song
-                            .aliases()
-                            .any(|alias| normalize_title(alias) == normalized)
-                })
-            })
+        let song_index = index
+            .by_title
+            .get(&normalized)
+            .or_else(|| index.by_alias.get(&normalized))
+            .copied()?;
+        self.library.songs.get(song_index)
+    }
+
+    fn library_song(&self, title: &str) -> Option<&Song> {
+        let index = self.library_index();
+        self.library_song_with_index(&index, title)
     }
 
     fn inject_credit(&self, target: &mut Value) {
@@ -1070,7 +1564,23 @@ impl CoreRuntime {
         if title.is_empty() {
             return;
         }
-        let Some(song) = self.library_song(&title) else {
+        let index = self.library_index();
+        self.inject_credit_with_index(target, &index);
+    }
+
+    fn inject_credit_with_index(&self, target: &mut Value, index: &LibraryIndex) {
+        if target.get("kind").and_then(Value::as_str) != Some("song") {
+            return;
+        }
+        let title = target
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if title.is_empty() {
+            return;
+        }
+        let Some(song) = self.library_song_with_index(index, &title) else {
             return;
         };
         let artist = song
@@ -1091,6 +1601,11 @@ impl CoreRuntime {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let cue = song
+            .extra
+            .get("cue")
+            .filter(|cue| js::truthy(Some(cue)))
+            .map(|cue| js::slice_utf16(&js::string(Some(cue)), 200));
         if let Some(object) = target.as_object_mut() {
             if !(artist.is_empty() && lyricist.is_empty() && composer.is_empty()) {
                 object.insert(
@@ -1100,11 +1615,8 @@ impl CoreRuntime {
             } else {
                 object.remove("credit");
             }
-            if let Some(cue) = song.extra.get("cue").filter(|cue| js::truthy(Some(cue))) {
-                object.insert(
-                    "cue".to_string(),
-                    Value::String(js::slice_utf16(&js::string(Some(cue)), 200)),
-                );
+            if let Some(cue) = cue {
+                object.insert("cue".to_string(), Value::String(cue));
             } else {
                 object.remove("cue");
             }
@@ -1114,36 +1626,74 @@ impl CoreRuntime {
     fn push(&self, now: i64) {
         self.changed.send_replace(());
         if self.notifications.receiver_count() != 0 {
-            self.emit("state", self.view(now));
+            let view = self.view(now);
+            let encoded: Arc<str> =
+                Arc::from(serde_json::to_string(&view).unwrap_or_else(|_| "null".to_string()));
+            let _ = self.notifications.send(ServerEvent {
+                event: "state".to_string(),
+                data: view,
+                encoded: Some(encoded),
+            });
         }
     }
 
     pub fn recap(&self, now: i64) -> String {
-        let state = self.state();
+        let state = self.state_arc();
         let timers = derive_timers(&state, now);
         recap_markdown(&state, &timers, &self.session_id)
     }
 
     pub fn statistics(&self, now: i64) -> Result<Statistics, String> {
+        let window = statistics_window(now)?;
+        if let Some(cached) = lock_cache(&self.statistics_cache).as_ref() {
+            if cached.revision == self.revision
+                && cached.week_start_ms == window.start_ms
+                && cached.week_end_ms == window.end_ms
+                && cached.week_label == window.label
+            {
+                let mut statistics = cached.statistics.clone();
+                statistics.generated_at = now;
+                return Ok(statistics);
+            }
+        }
         let history = match self.persistence.as_ref() {
             Some(persistence) => persistence.history_sessions()?,
             None => Vec::new(),
         };
-        let window = statistics_window(now)?;
         let library_titles: Vec<String> = self
             .library
             .songs
             .iter()
             .map(|song| song.title.clone())
             .collect();
-        Ok(compute_statistics(
+        let statistics = compute_statistics(
             &history,
             &self.session_id,
             &self.events,
             &library_titles,
             &window,
             now,
-        ))
+        );
+        let mut cache = lock_cache(&self.statistics_cache);
+        if let Some(cached) = cache.as_ref() {
+            if cached.revision == self.revision
+                && cached.week_start_ms == window.start_ms
+                && cached.week_end_ms == window.end_ms
+                && cached.week_label == window.label
+            {
+                let mut hit = cached.statistics.clone();
+                hit.generated_at = now;
+                return Ok(hit);
+            }
+        }
+        *cache = Some(CachedStatistics {
+            revision: self.revision,
+            week_start_ms: window.start_ms,
+            week_end_ms: window.end_ms,
+            week_label: window.label.clone(),
+            statistics: statistics.clone(),
+        });
+        Ok(statistics)
     }
 
     pub fn current_session(&self, now: i64) -> ManagedSession {
@@ -1165,7 +1715,7 @@ impl CoreRuntime {
         }
     }
 
-    fn session_entries(&self, now: i64) -> Result<Vec<(ManagedSession, Vec<StoredEvent>)>, String> {
+    fn build_sessions(&self, now: i64, include_events: bool) -> Result<Vec<BuiltSession>, String> {
         let records = match self.persistence.as_ref() {
             Some(persistence) => persistence.session_records()?,
             None => Vec::new(),
@@ -1173,68 +1723,205 @@ impl CoreRuntime {
         let mut entries = Vec::with_capacity(records.len() + 1);
         let mut current_seen = false;
         for record in records {
-            let is_current = record.session_id == self.session_id;
-            let events = if is_current {
-                self.events.clone()
-            } else {
-                record.events
-            };
+            let StoredSession {
+                session_id,
+                created_at,
+                started_at,
+                ended_at,
+                status,
+                archived_at,
+                restored_from,
+                events,
+            } = record;
+            let is_current = session_id == self.session_id;
             if is_current {
                 current_seen = true;
             }
-            let summary = summarize(&events);
+            let (summary, event_count, first_at, events_restored_from) = if is_current {
+                (
+                    summarize(&self.events),
+                    self.events.len(),
+                    self.events.first().map(|event| event.t),
+                    restored_from_events(&self.events),
+                )
+            } else {
+                (
+                    summarize(&events),
+                    events.len(),
+                    events.first().map(|event| event.t),
+                    restored_from_events(&events),
+                )
+            };
+            let (created_at, created_from_now) = if created_at > 0 {
+                (created_at, false)
+            } else if let Some(first_at) = first_at {
+                (first_at, false)
+            } else {
+                (now, true)
+            };
+            let restored_from = restored_from
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .or(events_restored_from);
             let status = if is_current {
                 "active".to_string()
-            } else if record.status == "ended" {
+            } else if status == "ended" {
                 "ended".to_string()
             } else {
                 "archived".to_string()
             };
-            let created_at = if record.created_at > 0 {
-                record.created_at
-            } else {
-                events.first().map(|event| event.t).unwrap_or(now)
-            };
-            let restored_from = record
-                .restored_from
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .or_else(|| restored_from_events(&events));
             let session = ManagedSession {
-                session_id: record.session_id,
+                session_id,
                 created_at,
-                started_at: summary.started_at.or(record.started_at),
-                ended_at: summary.ended_at.or(record.ended_at),
+                started_at: summary.started_at.or(started_at),
+                ended_at: summary.ended_at.or(ended_at),
                 status,
-                archived_at: if is_current { None } else { record.archived_at },
+                archived_at: if is_current { None } else { archived_at },
                 restored_from,
                 current: is_current,
                 can_restore: !is_current,
                 can_delete: !is_current,
-                event_count: events.len(),
+                event_count,
                 summary,
             };
-            entries.push((session, events));
+            let stored_events = if include_events {
+                Some(if is_current {
+                    self.events.clone()
+                } else {
+                    events
+                })
+            } else {
+                None
+            };
+            entries.push(BuiltSession {
+                session,
+                events: stored_events,
+                created_from_now,
+            });
         }
         if !current_seen {
-            entries.push((self.current_session(now), self.events.clone()));
+            let summary = summarize(&self.events);
+            let (created_at, created_from_now) = match self.events.first().map(|event| event.t) {
+                Some(first_at) => (first_at, false),
+                None => (now, true),
+            };
+            let session = ManagedSession {
+                session_id: self.session_id.clone(),
+                created_at,
+                started_at: summary.started_at,
+                ended_at: summary.ended_at,
+                status: "active".to_string(),
+                archived_at: None,
+                restored_from: restored_from_events(&self.events),
+                current: true,
+                can_restore: false,
+                can_delete: false,
+                event_count: self.events.len(),
+                summary,
+            };
+            let stored_events = if include_events {
+                Some(self.events.clone())
+            } else {
+                None
+            };
+            entries.push(BuiltSession {
+                session,
+                events: stored_events,
+                created_from_now,
+            });
         }
-        entries.sort_by(|(left, _), (right, _)| {
+        entries.sort_by(|left, right| {
             right
+                .session
                 .current
-                .cmp(&left.current)
-                .then_with(|| right.created_at.cmp(&left.created_at))
-                .then_with(|| right.session_id.cmp(&left.session_id))
+                .cmp(&left.session.current)
+                .then_with(|| right.session.created_at.cmp(&left.session.created_at))
+                .then_with(|| right.session.session_id.cmp(&left.session.session_id))
+        });
+        Ok(entries)
+    }
+
+    fn session_entries(&self, now: i64) -> Result<Vec<(ManagedSession, Vec<StoredEvent>)>, String> {
+        if let Some(cached) = lock_cache(&self.session_entries_cache).as_ref() {
+            if cached.revision == self.revision {
+                let mut entries = cached.entries.clone();
+                apply_session_entries_now(
+                    &mut entries,
+                    &cached.fallback_created,
+                    cached.base_now,
+                    now,
+                );
+                return Ok(entries);
+            }
+        }
+        let built = self.build_sessions(now, true)?;
+        let mut entries = Vec::with_capacity(built.len());
+        let mut fallback_created = Vec::new();
+        for (index, item) in built.into_iter().enumerate() {
+            if item.created_from_now {
+                fallback_created.push(index);
+            }
+            entries.push((item.session, item.events.unwrap_or_default()));
+        }
+        let mut cache = lock_cache(&self.session_entries_cache);
+        if let Some(cached) = cache.as_ref() {
+            if cached.revision == self.revision {
+                let mut hit = cached.entries.clone();
+                apply_session_entries_now(&mut hit, &cached.fallback_created, cached.base_now, now);
+                return Ok(hit);
+            }
+        }
+        *cache = Some(CachedSessionEntries {
+            revision: self.revision,
+            base_now: now,
+            entries: entries.clone(),
+            fallback_created,
         });
         Ok(entries)
     }
 
     pub fn managed_sessions(&self, now: i64) -> Result<Vec<ManagedSession>, String> {
-        Ok(self
-            .session_entries(now)?
-            .into_iter()
-            .map(|(session, _)| session)
-            .collect())
+        if let Some(cached) = lock_cache(&self.managed_sessions_cache).as_ref() {
+            if cached.revision == self.revision {
+                let mut sessions = cached.sessions.clone();
+                apply_managed_sessions_now(
+                    &mut sessions,
+                    &cached.fallback_created,
+                    cached.base_now,
+                    now,
+                );
+                return Ok(sessions);
+            }
+        }
+        let built = self.build_sessions(now, false)?;
+        let mut sessions = Vec::with_capacity(built.len());
+        let mut fallback_created = Vec::new();
+        for (index, item) in built.into_iter().enumerate() {
+            if item.created_from_now {
+                fallback_created.push(index);
+            }
+            sessions.push(item.session);
+        }
+        let mut cache = lock_cache(&self.managed_sessions_cache);
+        if let Some(cached) = cache.as_ref() {
+            if cached.revision == self.revision {
+                let mut hit = cached.sessions.clone();
+                apply_managed_sessions_now(
+                    &mut hit,
+                    &cached.fallback_created,
+                    cached.base_now,
+                    now,
+                );
+                return Ok(hit);
+            }
+        }
+        *cache = Some(CachedManagedSessions {
+            revision: self.revision,
+            base_now: now,
+            sessions: sessions.clone(),
+            fallback_created,
+        });
+        Ok(sessions)
     }
 
     pub fn new_session(&mut self, now: i64) -> Result<String, String> {
@@ -1278,6 +1965,7 @@ impl CoreRuntime {
             p: json!({"fromSessionId": source_id}),
         });
         let session_id = self.next_session_id(now)?;
+        self.mark_dirty(false);
         let old_id = self.session_id.clone();
         if let Some(persistence) = self.persistence.as_mut() {
             persistence.replace_session(&session_id, &events)?;
@@ -1300,19 +1988,22 @@ impl CoreRuntime {
             return Err("不能删除当前正在使用的场次".to_string());
         }
         let last_deleted = self.last.as_ref().is_some_and(|last| last.session_id == id);
-        {
+        let deleted = {
             let Some(persistence) = self.persistence.as_mut() else {
                 return Err("当前运行环境不支持场次管理".to_string());
             };
-            if !persistence.delete_session_record(id)? {
-                return Err(format!("场次不存在：{id}"));
-            }
-            if last_deleted {
-                persistence.set_last(None)?;
-                persistence.dismiss_last(id)?;
-            }
+            persistence.delete_session_record(id)?
+        };
+        if !deleted {
+            return Err(format!("场次不存在：{id}"));
         }
+        self.mark_dirty(false);
         if last_deleted {
+            let Some(persistence) = self.persistence.as_mut() else {
+                return Err("当前运行环境不支持场次管理".to_string());
+            };
+            persistence.set_last(None)?;
+            persistence.dismiss_last(id)?;
             self.last = None;
         }
         self.push(now);
@@ -1406,6 +2097,7 @@ impl CoreRuntime {
         };
         let old_id = self.session_id.clone();
         let session_id = self.next_session_id(now)?;
+        self.mark_dirty(false);
         let event = StoredEvent {
             seq: 1,
             t: now,
@@ -1435,6 +2127,7 @@ impl CoreRuntime {
             return Ok(false);
         };
         let session_id = self.next_session_id(now)?;
+        self.mark_dirty(false);
         let mut events = last.events.clone();
         let event = StoredEvent {
             seq: events.len() as i64 + 1,
@@ -1458,6 +2151,7 @@ impl CoreRuntime {
     pub fn dismiss_restore(&mut self, now: i64) -> Result<(), String> {
         let old = self.last.take().map(|last| last.session_id);
         if let Some(session_id) = old {
+            self.mark_dirty(false);
             if let Some(persistence) = self.persistence.as_mut() {
                 persistence.set_last(None)?;
                 persistence.dismiss_last(&session_id)?;
@@ -1526,7 +2220,8 @@ impl CoreRuntime {
             }
             _ => {}
         }
-        let ended = self.state().ended_at.unwrap_or(0) != 0;
+        let mut state = self.state_arc();
+        let ended = state.ended_at.unwrap_or(0) != 0;
         if ended
             && matches!(
                 name,
@@ -1534,6 +2229,7 @@ impl CoreRuntime {
             )
         {
             self.reset(now, true)?;
+            state = self.state_arc();
         }
         if name == "addSong" {
             if let Some(song) = args
@@ -1545,7 +2241,6 @@ impl CoreRuntime {
             }
         }
         let outcome = {
-            let state = self.state();
             let rng = std::cell::RefCell::new(&mut *self.random);
             let draw = |tag: &str, drawn: &[String], library: &SongLibrary| {
                 draw_with_rng(library, tag, drawn, &mut **rng.borrow_mut())
@@ -1567,10 +2262,25 @@ impl CoreRuntime {
                 return Ok(ActionResponse { ok: false, body });
             }
         };
-        let stored = self.append_pending(&pending, now)?;
+        let events_changed = !pending.is_empty();
+        if events_changed {
+            self.mark_dirty(false);
+        }
+        let stored = match self.append_pending(&pending, now) {
+            Ok(stored) => stored,
+            Err(error) => {
+                if !events_changed {
+                    self.mark_dirty(false);
+                }
+                return Err(error);
+            }
+        };
         if matches!(name, "endStream" | "endSession") {
             if let Some(object) = self.settings.as_object_mut() {
                 object.insert("autoStartBlockedAt".to_string(), json!(now));
+            }
+            if !events_changed {
+                self.mark_dirty(false);
             }
             self.persist_settings()?;
         }
@@ -1578,6 +2288,9 @@ impl CoreRuntime {
         if name == "updateSettings" {
             if let Some(patch) = args.get("patch").filter(|v| v.is_object()) {
                 merge_settings(&mut self.settings, patch);
+                if !events_changed {
+                    self.mark_dirty(false);
+                }
                 self.persist_settings()?;
             }
         }
@@ -1598,6 +2311,7 @@ impl CoreRuntime {
             persistence.save_settings(&updated)?;
         }
         self.settings = updated;
+        self.mark_dirty(false);
         self.push(now);
         Ok(self.settings.clone())
     }
@@ -1608,6 +2322,7 @@ impl CoreRuntime {
             .filter(|settings| js::truthy(Some(settings)))
             .cloned()
             .ok_or_else(|| "bad backup".to_string())?;
+        let library_present = backup.get("library").is_some();
         if let Some(target) = self.settings.as_object_mut() {
             if let Some(incoming) = settings.as_object() {
                 for (key, value) in incoming {
@@ -1616,10 +2331,16 @@ impl CoreRuntime {
             }
         }
         if let Some(library) = backup.get("library").cloned() {
-            let parsed: SongLibrary =
-                serde_json::from_value(library).map_err(|error| error.to_string())?;
+            let parsed: SongLibrary = match serde_json::from_value(library) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    self.mark_dirty(false);
+                    return Err(error.to_string());
+                }
+            };
             self.library = parsed;
         }
+        self.mark_dirty(library_present);
         self.persist_settings()?;
         self.persist_library()?;
         self.push(now);
@@ -1762,6 +2483,7 @@ impl CoreRuntime {
             }
         }
         if changed {
+            self.mark_dirty(true);
             self.persist_library()?;
             self.push(now);
         }
@@ -1783,7 +2505,7 @@ impl CoreRuntime {
         now: i64,
     ) -> Result<Value, String> {
         self.last_danmaku_at.insert(source.to_string(), now);
-        let state = self.state();
+        let state = self.state_arc();
         // Resolve aliases before the router checks duplicate requests. The short
         // song prefix also handles titles ending in 盲盒 without changing their kind.
         let canonical_input = zhouzhou_domain::parse_command(&input.text)
@@ -1827,6 +2549,7 @@ impl CoreRuntime {
         if result.events.is_empty() {
             return Ok(json!({"ok": true, "decision": decision}));
         }
+        self.mark_dirty(false);
         let stored = self.append_pending(&result.events, now)?;
         let accepted = self
             .danmaku_stats
@@ -1840,14 +2563,16 @@ impl CoreRuntime {
     }
 
     pub fn should_auto_start(&self, dyhub: Option<&Value>) -> bool {
-        should_auto_start(&self.state(), dyhub, &self.settings)
+        let state = self.state_arc();
+        should_auto_start(&state, dyhub, &self.settings)
     }
 
     pub fn auto_start(&mut self, dyhub: Option<&Value>, now: i64) -> Result<bool, String> {
         if !self.should_auto_start(dyhub) {
             return Ok(false);
         }
-        if self.state().ended_at.unwrap_or(0) != 0 {
+        let state = self.state_arc();
+        if state.ended_at.unwrap_or(0) != 0 {
             self.reset(now, true)?;
         }
         let response = self.perform_action("startStream", json!({}), now)?;
@@ -1858,6 +2583,7 @@ impl CoreRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use zhouzhou_domain::{Badge, ItemKind};
 
     #[test]
@@ -2190,5 +2916,589 @@ mod tests {
 
         let cross_year = label_for(2026, 12, 29);
         assert_eq!(cross_year.label, "2026年12月28日 – 2027年1月3日");
+    }
+
+    #[derive(Clone, Default)]
+    struct CountingPersistence {
+        history_calls: std::sync::Arc<AtomicUsize>,
+        record_calls: std::sync::Arc<AtomicUsize>,
+        sessions: Vec<StoredSession>,
+        history: Vec<SessionSlice>,
+    }
+
+    impl RuntimePersistence for CountingPersistence {
+        fn append_events(
+            &mut self,
+            _session_id: &str,
+            _events: &[StoredEvent],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn replace_session(
+            &mut self,
+            _session_id: &str,
+            _events: &[StoredEvent],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn set_last(&mut self, _last: Option<&LastSession>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn dismiss_last(&mut self, _session_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn save_settings(&mut self, _settings: &Value) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn save_library(&mut self, _library: &SongLibrary) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn session_records(&self) -> Result<Vec<StoredSession>, String> {
+            self.record_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.sessions.clone())
+        }
+
+        fn history_sessions(&self) -> Result<Vec<SessionSlice>, String> {
+            self.history_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.history.clone())
+        }
+
+        fn delete_session_record(&mut self, session_id: &str) -> Result<bool, String> {
+            let before = self.sessions.len();
+            self.sessions
+                .retain(|session| session.session_id != session_id);
+            Ok(self.sessions.len() != before)
+        }
+    }
+
+    fn runtime_with_persistence(persistence: CountingPersistence) -> CoreRuntime {
+        CoreRuntime::from_parts(
+            json!({}),
+            json!({}),
+            SongLibrary::default(),
+            vec![StoredEvent {
+                seq: 1,
+                t: 1_000,
+                kind: "session_new".into(),
+                p: json!({"sessionId": "s1", "startedAt": 1_000}),
+            }],
+            "s1".into(),
+            None,
+            Box::new(SequenceRandom::new(vec![0, 0, 0, 0])),
+            Some(Box::new(persistence)),
+        )
+    }
+
+    #[test]
+    fn revisions_track_state_settings_library_and_session_mutations() {
+        let mut runtime = make_runtime();
+        assert_eq!(runtime.revision(), 0);
+        assert_eq!(runtime.library_revision(), 0);
+        let initial = runtime.view(1_000);
+        assert_eq!(initial["revision"], 0);
+        assert_eq!(initial["libraryRevision"], 0);
+
+        runtime
+            .update_settings(json!({"anchor":{"name":"主播"}}), 2_000)
+            .unwrap();
+        assert_eq!(runtime.revision(), 1);
+        assert_eq!(runtime.library_revision(), 0);
+        assert_eq!(runtime.view(2_000)["revision"], 1);
+
+        runtime
+            .library_op(&json!({"op":"add","title":"晴天"}), 3_000)
+            .unwrap();
+        assert_eq!(runtime.revision(), 2);
+        assert_eq!(runtime.library_revision(), 1);
+
+        runtime
+            .perform_action("addSong", json!({"value":"晴天"}), 4_000)
+            .unwrap();
+        assert_eq!(runtime.revision(), 3);
+        assert_eq!(runtime.library_revision(), 1);
+
+        runtime.new_session(5_000).unwrap();
+        assert_eq!(runtime.revision(), 4);
+        assert_eq!(runtime.library_revision(), 1);
+
+        runtime.replace_loaded_state(
+            json!({}),
+            json!({}),
+            SongLibrary::default(),
+            vec![StoredEvent {
+                seq: 1,
+                t: 6_000,
+                kind: "session_new".into(),
+                p: json!({"sessionId":"s2","startedAt":6_000}),
+            }],
+            "s2".into(),
+            None,
+        );
+        assert_eq!(runtime.revision(), 5);
+        assert_eq!(runtime.library_revision(), 2);
+
+        runtime
+            .replace_backup(
+                &json!({"settings":{"anchor":{"name":"新主播"}},"library":{"songs":[]}}),
+                7_000,
+            )
+            .unwrap();
+        assert_eq!(runtime.revision(), 6);
+        assert_eq!(runtime.library_revision(), 3);
+        assert_eq!(runtime.state().settings["anchor"]["name"], "新主播");
+    }
+
+    #[test]
+    fn cached_state_refreshes_after_mutations() {
+        let mut runtime = make_runtime();
+        assert!(runtime.state().queue.is_empty());
+        runtime
+            .perform_action("addSong", json!({"value":"晴天"}), 2_000)
+            .unwrap();
+        assert_eq!(runtime.state().queue.len(), 1);
+        runtime
+            .update_settings(json!({"anchor":{"name":"新主播"}}), 3_000)
+            .unwrap();
+        assert_eq!(runtime.state().settings["anchor"]["name"], "新主播");
+        runtime
+            .library_op(&json!({"op":"add","title":"稻香"}), 4_000)
+            .unwrap();
+        assert_eq!(runtime.state().queue[0].title, "晴天");
+        runtime.new_session(5_000).unwrap();
+        assert!(runtime.state().queue.is_empty());
+    }
+
+    #[test]
+    fn library_index_and_credits_refresh_across_library_mutations() {
+        let mut runtime = make_runtime();
+        runtime
+            .library_op(
+                &json!({"op":"add","title":"晴天","artist":"周杰伦","aliases":["Sunny"]}),
+                1_500,
+            )
+            .unwrap();
+        assert_eq!(runtime.library_song("晴 天").unwrap().title, "晴天");
+        assert_eq!(runtime.library_song("sun-ny").unwrap().title, "晴天");
+        let song_id = runtime.library().songs[0].id.clone();
+
+        runtime
+            .perform_action("addSong", json!({"value":"sunny"}), 2_000)
+            .unwrap();
+        let full = runtime.view(2_500);
+        assert_eq!(full["state"]["current"]["credit"]["artist"], "周杰伦");
+        assert_eq!(full["state"]["queue"][0]["credit"]["artist"], "周杰伦");
+
+        let rendered = runtime.render_view(2_500);
+        assert_eq!(rendered.as_object().unwrap().len(), 2);
+        assert_eq!(rendered["state"]["current"]["credit"]["artist"], "周杰伦");
+        assert!(rendered["state"]["queue"][0].get("credit").is_none());
+        assert!(rendered.get("workflow").is_none());
+        assert!(rendered.get("last").is_none());
+        assert!(rendered.get("danmaku").is_none());
+        assert!(rendered.get("render").is_none());
+        assert!(rendered.get("serverTime").is_none());
+        assert_eq!(rendered["timers"], full["timers"]);
+
+        runtime
+            .library_op(
+                &json!({"op":"update","id":song_id,"artist":"新署名","aliases":["Clear"]}),
+                3_000,
+            )
+            .unwrap();
+        assert!(runtime.library_song("sunny").is_none());
+        assert_eq!(runtime.library_song("clear").unwrap().title, "晴天");
+        let updated = runtime.view(3_500);
+        assert_eq!(updated["state"]["current"]["credit"]["artist"], "新署名");
+        assert_eq!(updated["state"]["queue"][0]["credit"]["artist"], "新署名");
+
+        runtime
+            .library_op(&json!({"op":"delete","id":song_id}), 4_000)
+            .unwrap();
+        assert!(runtime.library_song("晴天").is_none());
+        let deleted = runtime.view(4_500);
+        assert!(deleted["state"]["current"].get("credit").is_none());
+        assert!(deleted["state"]["queue"][0].get("credit").is_none());
+    }
+
+    #[test]
+    fn workflow_cache_updates_fallback_timestamps_and_events() {
+        let events = vec![
+            StoredEvent {
+                seq: 1,
+                t: 1_000,
+                kind: "session_new".into(),
+                p: json!({"sessionId":"s1","startedAt":1_000}),
+            },
+            StoredEvent {
+                seq: 2,
+                t: 2_000,
+                kind: "queue_add".into(),
+                p: json!({"itemId":"q_2","kind":"song","value":"歌"}),
+            },
+            StoredEvent {
+                seq: 3,
+                t: 3_000,
+                kind: "song_finish".into(),
+                p: json!({}),
+            },
+        ];
+        let runtime = CoreRuntime::from_parts(
+            json!({}),
+            json!({}),
+            SongLibrary::default(),
+            events,
+            "s1".into(),
+            None,
+            Box::new(SequenceRandom::new(vec![])),
+            None,
+        );
+        let first = runtime.workflow_status(10_000);
+        let first_item = first
+            .items
+            .iter()
+            .find(|item| item.item_id == "q_2")
+            .unwrap();
+        assert_eq!(first.generated_at, 10_000);
+        assert_eq!(first_item.status, "completed");
+        assert_eq!(first_item.finished_at, Some(10_000));
+
+        let second = runtime.workflow_status(20_000);
+        let second_item = second
+            .items
+            .iter()
+            .find(|item| item.item_id == "q_2")
+            .unwrap();
+        assert_eq!(second.generated_at, 20_000);
+        assert_eq!(second_item.finished_at, Some(20_000));
+        assert_eq!(second_item.updated_at, 20_000);
+
+        let mut runtime = make_runtime();
+        runtime
+            .perform_action("addSong", json!({"value":"晴天"}), 2_000)
+            .unwrap();
+        assert_eq!(runtime.workflow_status(3_000).accepted_count, 1);
+        runtime.perform_action("F1", json!({}), 4_000).unwrap();
+        let playing = runtime.workflow_status(5_000);
+        assert_eq!(playing.playing_count, 1);
+        assert_eq!(playing.completed_count, 0);
+        runtime.new_session(6_000).unwrap();
+        assert!(runtime.workflow_status(7_000).items.is_empty());
+    }
+
+    #[test]
+    fn workflow_cache_matches_uncached_replay_across_now_values() {
+        let events = vec![
+            StoredEvent {
+                seq: 1,
+                t: 1_000,
+                kind: "session_new".into(),
+                p: json!({"sessionId":"s1","startedAt":1_000}),
+            },
+            StoredEvent {
+                seq: 2,
+                t: 2_000,
+                kind: "request_in".into(),
+                p: json!({"requestId":"r1","kind":"song","value":"A","nick":"n","source":"danmaku"}),
+            },
+            StoredEvent {
+                seq: 3,
+                t: 2_500,
+                kind: "request_approve".into(),
+                p: json!({"requestId":"r1"}),
+            },
+            StoredEvent {
+                seq: 4,
+                t: 3_000,
+                kind: "queue_add".into(),
+                p: json!({"itemId":"q_4","kind":"song","value":"B"}),
+            },
+            StoredEvent {
+                seq: 5,
+                t: 4_000,
+                kind: "song_finish".into(),
+                p: json!({"itemId":"q_3"}),
+            },
+            StoredEvent {
+                seq: 6,
+                t: 5_000,
+                kind: "song_finish".into(),
+                p: json!({"itemId":"q_4"}),
+            },
+            StoredEvent {
+                seq: 7,
+                t: 6_000,
+                kind: "queue_add".into(),
+                p: json!({"itemId":"q_4","kind":"song","value":"B2"}),
+            },
+            StoredEvent {
+                seq: 8,
+                t: 7_000,
+                kind: "queue_rename".into(),
+                p: json!({"itemId":"q_4","title":"B3"}),
+            },
+            StoredEvent {
+                seq: 9,
+                t: 8_000,
+                kind: "queue_remove".into(),
+                p: json!({"itemId":"q_4"}),
+            },
+        ];
+        let runtime = CoreRuntime::from_parts(
+            json!({}),
+            json!({}),
+            SongLibrary::default(),
+            events,
+            "s1".into(),
+            None,
+            Box::new(SequenceRandom::new(vec![])),
+            None,
+        );
+        let state = runtime.state_arc();
+        for now in [20_000, 500, 10_000, 30_000] {
+            let (expected, _) = workflow_snapshot_from_events(&runtime.events, &state, now);
+            assert_eq!(runtime.workflow_status(now), expected, "now={now}");
+        }
+    }
+
+    #[test]
+    fn library_index_and_render_credit_refresh_after_loaded_state_backup_and_bulk() {
+        let mut runtime = make_runtime();
+        runtime
+            .library_op(
+                &json!({"op":"add","title":"晴天","artist":"A","aliases":["Sunny"]}),
+                1_500,
+            )
+            .unwrap();
+        assert_eq!(runtime.library_song("sunny").unwrap().title, "晴天");
+
+        let loaded_library: SongLibrary = serde_json::from_value(json!({"songs":[{
+            "id":"moon","title":"月光","artist":"B","aliases":["Moon"]
+        }]}))
+        .unwrap();
+        runtime.replace_loaded_state(
+            json!({}),
+            json!({}),
+            loaded_library,
+            vec![StoredEvent {
+                seq: 1,
+                t: 1_600,
+                kind: "session_new".into(),
+                p: json!({"sessionId":"s2","startedAt":1_600}),
+            }],
+            "s2".into(),
+            None,
+        );
+        assert!(runtime.library_song("晴天").is_none());
+        assert_eq!(runtime.library_song("moon").unwrap().title, "月光");
+        runtime
+            .perform_action("addSong", json!({"value":"Moon"}), 2_000)
+            .unwrap();
+        let view = runtime.view(2_100);
+        assert_eq!(view["state"]["current"]["credit"]["artist"], "B");
+        let rendered = runtime.render_view(2_100);
+        assert_eq!(rendered["state"]["current"]["credit"]["artist"], "B");
+
+        let library_revision = runtime.library_revision();
+        runtime
+            .library_op(&json!({"op":"bulk","text":"稻香 | 流行\n"}), 3_000)
+            .unwrap();
+        assert!(runtime.library_revision() > library_revision);
+        assert_eq!(runtime.library_song("稻香").unwrap().title, "稻香");
+
+        let library_revision = runtime.library_revision();
+        runtime
+            .replace_backup(
+                &json!({
+                    "settings":{"anchor":{"name":"新主播"}},
+                    "library":{"songs":[{
+                        "id":"nocturne","title":"夜曲","artist":"C","aliases":["Nocturne"]
+                    }]}
+                }),
+                4_000,
+            )
+            .unwrap();
+        assert!(runtime.library_revision() > library_revision);
+        assert_eq!(runtime.library_song("nocturne").unwrap().title, "夜曲");
+        assert!(runtime.library_song("稻香").is_none());
+        assert!(runtime.view(4_100)["state"]["current"]
+            .get("credit")
+            .is_none());
+    }
+
+    #[test]
+    fn statistics_cache_reuses_results_and_invalidates_on_mutations() {
+        let history_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let persistence = CountingPersistence {
+            history_calls: history_calls.clone(),
+            ..Default::default()
+        };
+        let mut runtime = runtime_with_persistence(persistence);
+
+        let first = runtime.statistics(10_000).unwrap();
+        assert_eq!(history_calls.load(Ordering::SeqCst), 1);
+        let second = runtime.statistics(11_000).unwrap();
+        assert_eq!(history_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first.generated_at, 10_000);
+        assert_eq!(second.generated_at, 11_000);
+
+        runtime
+            .perform_action("addSong", json!({"value":"晴天"}), 12_000)
+            .unwrap();
+        runtime.statistics(13_000).unwrap();
+        assert_eq!(history_calls.load(Ordering::SeqCst), 2);
+
+        runtime
+            .update_settings(json!({"anchor":{"name":"主播"}}), 14_000)
+            .unwrap();
+        runtime.statistics(15_000).unwrap();
+        assert_eq!(history_calls.load(Ordering::SeqCst), 3);
+
+        runtime
+            .library_op(&json!({"op":"add","title":"晴天"}), 16_000)
+            .unwrap();
+        runtime.statistics(17_000).unwrap();
+        assert_eq!(history_calls.load(Ordering::SeqCst), 4);
+
+        runtime.new_session(18_000).unwrap();
+        runtime.statistics(19_000).unwrap();
+        assert_eq!(history_calls.load(Ordering::SeqCst), 5);
+
+        runtime
+            .statistics(19_000 + 8 * 24 * 60 * 60 * 1_000)
+            .unwrap();
+        assert_eq!(history_calls.load(Ordering::SeqCst), 6);
+
+        let replacement_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let replacement = CountingPersistence {
+            history_calls: replacement_calls.clone(),
+            ..Default::default()
+        };
+        runtime.set_persistence(Box::new(replacement));
+        runtime.statistics(20_000).unwrap();
+        assert_eq!(replacement_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn managed_sessions_and_exports_reuse_revision_caches() {
+        let record_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let persistence = CountingPersistence {
+            record_calls: record_calls.clone(),
+            sessions: vec![StoredSession {
+                session_id: "old".into(),
+                created_at: 500,
+                started_at: None,
+                ended_at: None,
+                status: "archived".into(),
+                archived_at: Some(600),
+                restored_from: None,
+                events: vec![
+                    StoredEvent {
+                        seq: 1,
+                        t: 500,
+                        kind: "session_new".into(),
+                        p: json!({}),
+                    },
+                    StoredEvent {
+                        seq: 2,
+                        t: 550,
+                        kind: "queue_add".into(),
+                        p: json!({"itemId":"q_2","kind":"song","value":"旧歌"}),
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let mut runtime = runtime_with_persistence(persistence);
+
+        let first = runtime.managed_sessions(10_000).unwrap();
+        assert_eq!(record_calls.load(Ordering::SeqCst), 1);
+        let second = runtime.managed_sessions(11_000).unwrap();
+        assert_eq!(record_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first, second);
+        let old = first
+            .iter()
+            .find(|session| session.session_id == "old")
+            .unwrap();
+        assert_eq!(old.event_count, 2);
+        assert_eq!(old.status, "archived");
+        assert!(old.can_restore);
+
+        let export = runtime.export_session("old", 10_500).unwrap();
+        assert_eq!(record_calls.load(Ordering::SeqCst), 2);
+        let export_again = runtime.export_session("old", 11_500).unwrap();
+        assert_eq!(record_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(export.events, export_again.events);
+        assert_eq!(export.exported_at, 10_500);
+        assert_eq!(export_again.exported_at, 11_500);
+
+        runtime.new_session(12_000).unwrap();
+        runtime.managed_sessions(13_000).unwrap();
+        assert_eq!(record_calls.load(Ordering::SeqCst), 3);
+
+        runtime.delete_session("old", 14_000).unwrap();
+        let after_delete = runtime.managed_sessions(15_000).unwrap();
+        assert_eq!(record_calls.load(Ordering::SeqCst), 4);
+        assert!(after_delete
+            .iter()
+            .all(|session| session.session_id != "old"));
+    }
+
+    #[test]
+    fn session_summary_cache_refreshes_fallback_creation_time() {
+        let record_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let persistence = CountingPersistence {
+            record_calls: record_calls.clone(),
+            ..Default::default()
+        };
+        let runtime = CoreRuntime::from_parts(
+            json!({}),
+            json!({}),
+            SongLibrary::default(),
+            Vec::new(),
+            "s1".into(),
+            None,
+            Box::new(SequenceRandom::new(vec![])),
+            Some(Box::new(persistence)),
+        );
+
+        let first = runtime.managed_sessions(10_000).unwrap();
+        assert_eq!(first[0].created_at, 10_000);
+        let second = runtime.managed_sessions(20_000).unwrap();
+        assert_eq!(second[0].created_at, 20_000);
+        assert_eq!(record_calls.load(Ordering::SeqCst), 1);
+
+        let export = runtime.export_session("s1", 30_000).unwrap();
+        assert_eq!(export.session.created_at, 30_000);
+        assert_eq!(record_calls.load(Ordering::SeqCst), 2);
+        let export_again = runtime.export_session("s1", 40_000).unwrap();
+        assert_eq!(export_again.session.created_at, 40_000);
+        assert_eq!(record_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn state_broadcast_includes_encoded_json_and_actions_do_not() {
+        let mut runtime = make_runtime();
+        let mut receiver = runtime.subscribe();
+        runtime
+            .perform_action("addSong", json!({"value":"晴天"}), 2_000)
+            .unwrap();
+        let action = receiver.try_recv().unwrap();
+        assert_eq!(action.event, "action");
+        assert!(action.encoded.is_none());
+
+        let state = receiver.try_recv().unwrap();
+        assert_eq!(state.event, "state");
+        let encoded = state.encoded.as_deref().expect("encoded state");
+        assert_eq!(encoded, serde_json::to_string(&state.data).unwrap());
+        let decoded: Value = serde_json::from_str(encoded).unwrap();
+        assert_eq!(decoded["revision"], runtime.revision());
+        assert_eq!(decoded["libraryRevision"], runtime.library_revision());
+        assert_eq!(decoded["state"]["queue"], state.data["state"]["queue"]);
     }
 }

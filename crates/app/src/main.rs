@@ -590,6 +590,7 @@ fn lock_data_directory(directory: &Path) -> Result<SingleInstance, String> {
 
 fn main() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
         .enable_all()
         .build()
     {

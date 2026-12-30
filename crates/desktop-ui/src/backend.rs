@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex as AsyncMutex;
 use zhouzhou_application::{ActionResponse, CoreRuntime, LibraryResponse, SessionExport};
-use zhouzhou_domain::Status;
+use zhouzhou_domain::{SongLibrary, Status};
 
 use crate::config::{ConsoleConfig, ExternalUrlOpener, SystemUrlOpener};
 use crate::error::ConsoleError;
@@ -18,8 +18,8 @@ use crate::hotkeys::{
     HotkeyRegistry,
 };
 use crate::model::{
-    build_snapshot, parse_danmaku_events, parse_sessions, parse_statistics, parse_workflow,
-    ConsoleSnapshot,
+    build_library_items, build_snapshot_with_library_items, parse_danmaku_events,
+    snapshot_sessions, snapshot_statistics, ConsoleSnapshot, LibraryItemData,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +158,13 @@ impl SettingsInput {
 type ArtworkPicker = fn() -> Result<Option<std::path::PathBuf>, String>;
 
 #[derive(Clone)]
+struct CachedLibrary {
+    revision: u64,
+    library: Arc<SongLibrary>,
+    items: Arc<[LibraryItemData]>,
+}
+
+#[derive(Clone)]
 pub struct ConsoleBackend {
     frame_dir: Option<std::path::PathBuf>,
     export_dir: Option<PathBuf>,
@@ -170,6 +177,7 @@ pub struct ConsoleBackend {
     hotkeys: Arc<Mutex<HotkeyRegistry>>,
     url_opener: Arc<dyn ExternalUrlOpener>,
     host_warning: Option<tokio::sync::watch::Receiver<String>>,
+    library_cache: Arc<RwLock<Option<CachedLibrary>>>,
 }
 
 impl ConsoleBackend {
@@ -186,6 +194,7 @@ impl ConsoleBackend {
             data_dir: None,
             reconnect_handler: None,
             picker: None,
+            library_cache: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -308,32 +317,91 @@ impl ConsoleBackend {
     }
 
     pub fn snapshot_at(&self, now_ms: i64) -> Result<ConsoleSnapshot, ConsoleError> {
-        let (view, library, stats, last_danmaku, danmaku_status, statistics, sessions, workflow) =
-            self.read_runtime(|runtime| {
-                let statistics = runtime
-                    .statistics(now_ms)
-                    .ok()
-                    .and_then(|statistics| serde_json::to_value(statistics).ok())
-                    .unwrap_or(Value::Null);
-                let sessions = runtime
-                    .managed_sessions(now_ms)
-                    .unwrap_or_else(|_| vec![runtime.current_session(now_ms)]);
-                (
-                    runtime.view(now_ms),
-                    runtime.library().clone(),
-                    runtime.danmaku_stats(),
-                    runtime.last_danmaku_at().clone(),
-                    runtime.danmaku_status().clone(),
-                    statistics,
-                    serde_json::to_value(sessions).unwrap_or_else(|_| json!([])),
-                    serde_json::to_value(runtime.workflow_status(now_ms))
-                        .unwrap_or_else(|_| json!({})),
-                )
-            });
-        let mut snapshot = build_snapshot(&view, &library);
-        snapshot.workflow = parse_workflow(&workflow);
-        snapshot.statistics = parse_statistics(&statistics);
-        snapshot.sessions = parse_sessions(&sessions);
+        let cached_library = self
+            .library_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.clone());
+        let (
+            view,
+            library,
+            stats,
+            last_danmaku,
+            danmaku_status,
+            statistics,
+            sessions,
+            library_revision,
+        ) = self.read_runtime(|runtime| {
+            let view = runtime.view(now_ms);
+            let library_revision = runtime.library_revision();
+            let library = if cached_library
+                .as_ref()
+                .is_some_and(|cache| cache.revision == library_revision)
+            {
+                None
+            } else {
+                Some(Arc::new(runtime.library().clone()))
+            };
+            let statistics = runtime.statistics(now_ms).ok();
+            let sessions = runtime
+                .managed_sessions(now_ms)
+                .unwrap_or_else(|_| vec![runtime.current_session(now_ms)]);
+            (
+                view,
+                library,
+                runtime.danmaku_stats(),
+                runtime.last_danmaku_at().clone(),
+                runtime.danmaku_status().clone(),
+                statistics,
+                sessions,
+                library_revision,
+            )
+        });
+        let cached_library = match (library, cached_library) {
+            (Some(library), _) => {
+                let entry = CachedLibrary {
+                    revision: library_revision,
+                    items: Arc::from(build_library_items(library.as_ref())),
+                    library,
+                };
+                if let Ok(mut cache) = self.library_cache.write() {
+                    if cache
+                        .as_ref()
+                        .is_none_or(|current| current.revision <= library_revision)
+                    {
+                        *cache = Some(entry.clone());
+                    }
+                }
+                entry
+            }
+            (None, Some(cached)) => cached,
+            (None, None) => {
+                let library = Arc::new(self.read_runtime(|runtime| runtime.library().clone()));
+                let entry = CachedLibrary {
+                    revision: library_revision,
+                    items: Arc::from(build_library_items(library.as_ref())),
+                    library,
+                };
+                if let Ok(mut cache) = self.library_cache.write() {
+                    if cache
+                        .as_ref()
+                        .is_none_or(|current| current.revision <= library_revision)
+                    {
+                        *cache = Some(entry.clone());
+                    }
+                }
+                entry
+            }
+        };
+        let mut snapshot = build_snapshot_with_library_items(
+            &view,
+            cached_library.library.as_ref(),
+            Arc::clone(&cached_library.items),
+        );
+        if let Some(statistics) = statistics {
+            snapshot.statistics = snapshot_statistics(&statistics);
+        }
+        snapshot.sessions = snapshot_sessions(&sessions);
         snapshot.danmaku_accepted = stats
             .get("accepted")
             .and_then(Value::as_i64)
@@ -1248,6 +1316,66 @@ mod tests {
         assert!(backend
             .rename_queue_item("missing", "新名字", now + 400)
             .is_err());
+    }
+
+    #[test]
+    fn snapshot_reuses_cached_library_and_tracks_runtime_revisions() {
+        let (runtime, backend) = test_backend();
+        let now = 1_800_000_000_000i64;
+        backend
+            .add_library_song(
+                &LibrarySongInput {
+                    title: "晴天".into(),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let first = backend.snapshot_at(now + 100).unwrap();
+        let (revision, library_revision) = runtime.block_on(async {
+            let runtime_arc = backend.runtime_arc();
+            let guard = runtime_arc.lock().await;
+            (guard.revision(), guard.library_revision())
+        });
+        assert_eq!(first.revision, revision);
+        assert_eq!(first.library_revision, library_revision);
+        assert!(first.revision > 0);
+        assert!(first.library_revision > 0);
+        assert_eq!(first.library.len(), 1);
+
+        backend.add_song("队列歌曲", now + 200).unwrap();
+        let second = backend.snapshot_at(now + 300).unwrap();
+        assert!(second.revision > first.revision);
+        assert_eq!(second.library_revision, first.library_revision);
+        assert!(Arc::ptr_eq(&first.library, &second.library));
+
+        backend
+            .add_library_song(
+                &LibrarySongInput {
+                    title: "夜曲".into(),
+                    ..Default::default()
+                },
+                now + 400,
+            )
+            .unwrap();
+        let third = backend.snapshot_at(now + 500).unwrap();
+        assert!(third.library_revision > second.library_revision);
+        assert!(!Arc::ptr_eq(&second.library, &third.library));
+        assert_eq!(third.library.len(), 2);
+        drop(runtime);
+    }
+
+    #[test]
+    fn snapshot_reuses_empty_library_cache_before_first_mutation() {
+        let (runtime, backend) = test_backend();
+        let now = 1_800_000_000_000i64;
+        let first = backend.snapshot_at(now).unwrap();
+        let second = backend.snapshot_at(now + 100).unwrap();
+        assert_eq!(first.library_revision, 0);
+        assert_eq!(second.library_revision, 0);
+        assert!(first.library.is_empty());
+        assert!(Arc::ptr_eq(&first.library, &second.library));
+        drop(runtime);
     }
 
     #[test]

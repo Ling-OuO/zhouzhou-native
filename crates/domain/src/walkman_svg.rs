@@ -3,7 +3,7 @@
 //! typography, shadows and controls in one implementation instead of trying
 //! to keep a Slint layout and a CSS layout visually synchronized.
 
-use std::{fmt::Write, sync::OnceLock};
+use std::{borrow::Cow, fmt::Write, sync::OnceLock};
 
 use serde_json::Value;
 
@@ -68,6 +68,16 @@ pub fn encode_cover(decoded: &image::DynamicImage) -> Option<String> {
     Some(format!("data:image/png;base64,{}", base64(bytes.get_ref())))
 }
 
+fn deco_bytes(name: &str) -> Option<&'static [u8]> {
+    match name {
+        "heart.png" => Some(HEART_PNG),
+        "star.png" => Some(STAR_PNG),
+        "crown.png" => Some(CROWN_PNG),
+        "note.png" => Some(NOTE_PNG),
+        _ => None,
+    }
+}
+
 fn deco_data_uri(name: &str) -> Option<&'static str> {
     static HEART: OnceLock<String> = OnceLock::new();
     static STAR: OnceLock<String> = OnceLock::new();
@@ -80,24 +90,26 @@ fn deco_data_uri(name: &str) -> Option<&'static str> {
         "note.png" => &NOTE,
         _ => return None,
     };
-    Some(slot.get_or_init(|| {
-        let bytes = match name {
-            "heart.png" => HEART_PNG,
-            "star.png" => STAR_PNG,
-            "crown.png" => CROWN_PNG,
-            "note.png" => NOTE_PNG,
-            _ => &[],
-        };
-        format!("data:image/png;base64,{}", base64(bytes))
-    }))
+    let bytes = deco_bytes(name)?;
+    Some(slot.get_or_init(|| format!("data:image/png;base64,{}", base64(bytes))))
 }
 
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+fn escape(text: &str) -> Cow<'_, str> {
+    if !text.contains(['&', '<', '>', '"', '\'']) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn number(object: &Value, key: &str, fallback: f32) -> f32 {
@@ -1015,6 +1027,47 @@ pub fn render_with_cover(
     timers: &Value,
     cover: Option<&str>,
 ) -> String {
+    render_with_cover_sized(layout, state, timers, cover, 1080, 1920)
+}
+
+pub fn render_with_cover_sized(
+    layout: &Value,
+    state: &Value,
+    timers: &Value,
+    cover: Option<&str>,
+    width: u32,
+    height: u32,
+) -> String {
+    render_svg(layout, state, timers, cover, width, height, None)
+}
+
+pub fn render_with_cover_external_assets(
+    layout: &Value,
+    state: &Value,
+    timers: &Value,
+    cover: Option<&str>,
+    deco_base_url: &str,
+) -> String {
+    render_svg(
+        layout,
+        state,
+        timers,
+        cover,
+        1080,
+        1920,
+        Some(deco_base_url),
+    )
+}
+
+fn render_svg(
+    layout: &Value,
+    state: &Value,
+    timers: &Value,
+    cover: Option<&str>,
+    width: u32,
+    height: u32,
+    deco_base_url: Option<&str>,
+) -> String {
     let panel = &layout["panel"];
     let scene = build_walkman_scene(layout, state);
     let painter = Painter {
@@ -1031,7 +1084,7 @@ pub fn render_with_cover(
     let mut svg = String::with_capacity(32768);
     let _ = write!(
         svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1080" height="1920" viewBox="0 0 1080 1920"><g id="walkman" fill="{}" data-song-font="{}" data-timer-font="{}">"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{width}" height="{height}" viewBox="0 0 1080 1920"><g id="walkman" fill="{}" data-song-font="{}" data-timer-font="{}">"#,
         painter.palette.ink,
         escape(painter.song),
         escape(painter.timer)
@@ -1066,26 +1119,9 @@ pub fn render_with_cover(
     svg.push_str("</g>");
     painter.rows(&mut svg);
     svg.push_str("</g>");
-    svg.push_str(&render_decos(layout));
+    svg.push_str(&render_decos(layout, deco_base_url));
     reveal::paint(&mut svg, layout, &painter, time);
     svg.push_str("</svg>");
-    svg
-}
-
-pub fn render_with_cover_external_assets(
-    layout: &Value,
-    state: &Value,
-    timers: &Value,
-    cover: Option<&str>,
-    deco_base_url: &str,
-) -> String {
-    let mut svg = render_with_cover(layout, state, timers, cover);
-    for name in ["heart.png", "star.png", "crown.png", "note.png"] {
-        if let Some(uri) = deco_data_uri(name) {
-            let external = format!("{}/{}", deco_base_url.trim_end_matches('/'), name);
-            svg = svg.replace(uri, &external);
-        }
-    }
     svg
 }
 
@@ -1101,7 +1137,7 @@ fn render_panel_decos(
     let Some(decos) = panel.get("decos") else {
         return String::new();
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(512);
     if decos
         .get("ribbon")
         .and_then(Value::as_bool)
@@ -1198,7 +1234,7 @@ fn render_ambient(layout: &Value, now: i64) -> String {
     };
     let count = number(ambient, "density", 40.0).clamp(0.0, 200.0) as usize;
     let seconds = now.max(0) as f64 / 1000.0 * f64::from(number(ambient, "speed", 1.0));
-    let mut out = String::new();
+    let mut out = String::with_capacity(count * 128);
     for index in 0..count {
         let base_x = ((index * 71 + 13) % 97) as f64 / 100.0 * f64::from(STAGE_W);
         let base_y = ((index * 43 + 17) % 97) as f64 / 100.0 * f64::from(STAGE_H);
@@ -1215,22 +1251,24 @@ fn render_ambient(layout: &Value, now: i64) -> String {
     out
 }
 
-fn render_decos(layout: &Value) -> String {
+fn render_decos(layout: &Value, deco_base_url: Option<&str>) -> String {
     let mut out = String::new();
     let Some(decos) = layout["deco"].as_array() else {
         return out;
     };
+    out.reserve(decos.len() * 256);
+    let base = deco_base_url.map(|base| base.trim_end_matches('/'));
     for deco in decos {
         let kind = field(deco, "img", "");
-        let Some(uri) = deco_data_uri(kind) else {
+        let Some(bytes) = deco_bytes(kind) else {
             continue;
         };
-        let bytes = match kind {
-            "heart.png" => HEART_PNG,
-            "star.png" => STAR_PNG,
-            "crown.png" => CROWN_PNG,
-            "note.png" => NOTE_PNG,
-            _ => continue,
+        let uri = match base {
+            Some(base) => Cow::Owned(format!("{base}/{kind}")),
+            None => match deco_data_uri(kind) {
+                Some(uri) => Cow::Borrowed(uri),
+                None => continue,
+            },
         };
         let intrinsic_width = u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as f32;
         let intrinsic_height = u32::from_be_bytes(bytes[20..24].try_into().unwrap()) as f32;
@@ -1287,5 +1325,58 @@ mod tests {
         assert!(svg.contains("站酷快乐体"));
         assert!(!svg.contains("接下来"));
         assert!(!svg.contains("舟粥电台"));
+    }
+
+    #[test]
+    fn sized_render_emits_requested_dimensions_and_preserves_viewbox() {
+        let layout = json!({"panel":{"form":"walkman","x":12.9,"y":16.8,"w":68,"scale":1.3,"showArt":false}});
+        let state =
+            json!({"startedAt":null,"endedAt":null,"status":"idle","queue":[],"current":null});
+        let timers = json!({"wallMs":0,"songMs":0});
+        let full = render_with_cover(&layout, &state, &timers, None);
+        let preview = render_with_cover_sized(&layout, &state, &timers, None, 540, 960);
+        assert!(full.contains(r#"width="1080" height="1920" viewBox="0 0 1080 1920""#));
+        assert!(preview.contains(r#"width="540" height="960" viewBox="0 0 1080 1920""#));
+        assert_eq!(
+            preview.replace(
+                r#"width="540" height="960""#,
+                r#"width="1080" height="1920""#
+            ),
+            full
+        );
+    }
+
+    #[test]
+    fn external_assets_match_legacy_replace_behavior() {
+        let layout = json!({
+            "ambient": {"on": false},
+            "deco": [
+                {"img": "heart.png", "x": 50, "y": 20, "size": 8},
+                {"img": "star.png", "x": 10, "y": 80, "size": 4},
+                {"img": "crown.png", "x": 30, "y": 40, "size": 6},
+                {"img": "note.png", "x": 70, "y": 60, "size": 5}
+            ],
+            "panel": {"form": "walkman", "showArt": false, "showList": false}
+        });
+        let state = json!({
+            "startedAt": null, "endedAt": null, "status": "idle", "queue": [],
+            "current": null, "sung": []
+        });
+        let timers = json!({"wallMs": 0, "songMs": 0});
+        let embedded = render_with_cover(&layout, &state, &timers, None);
+        let mut legacy = embedded.clone();
+        for name in ["heart.png", "star.png", "crown.png", "note.png"] {
+            let uri = deco_data_uri(name).expect("embedded deco uri");
+            legacy = legacy.replace(uri, &format!("/deco/{name}"));
+        }
+        let external = render_with_cover_external_assets(&layout, &state, &timers, None, "/deco");
+        assert_eq!(external, legacy);
+        assert_eq!(
+            render_with_cover_external_assets(&layout, &state, &timers, None, "/deco/"),
+            legacy
+        );
+        assert!(!external.contains("data:image/png;base64"));
+        assert!(external.contains(r#"xlink:href="/deco/heart.png""#));
+        assert!(embedded.contains("data:image/png;base64"));
     }
 }

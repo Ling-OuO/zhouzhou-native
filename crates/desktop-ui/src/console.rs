@@ -169,12 +169,18 @@ impl ConsoleApp {
                 queued.store(false, Ordering::Release);
             }
         }));
+        let has_observer = observer.is_some();
         let time_base = Rc::new(Cell::new((Instant::now(), [0; 4])));
         let capture = Rc::clone(&time_base);
         ui.on_anchor_clock(move |wall, song, total, rest| {
             capture.set((Instant::now(), [wall, song, total, rest]))
         });
-        install_callbacks(&ui, Arc::clone(&bridge), Arc::clone(&quit_handler));
+        install_callbacks(
+            &ui,
+            Arc::clone(&bridge),
+            Arc::clone(&quit_handler),
+            has_observer,
+        );
         refresh_window(&ui, bridge.as_ref(), true);
 
         let timer = Rc::new(slint::Timer::default());
@@ -183,7 +189,8 @@ impl ConsoleApp {
         let timer_bridge = Arc::clone(&bridge);
         let preview_shown = Rc::new(Cell::new(false));
         let timer_preview_shown = Rc::clone(&preview_shown);
-        let poll = observer.is_none();
+        let poll = !has_observer;
+        let last_poll = Rc::new(Cell::new(None::<Instant>));
         timer.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(100),
@@ -203,7 +210,13 @@ impl ConsoleApp {
                         return;
                     }
                     if poll {
-                        refresh_window(&ui, timer_bridge.as_ref(), false);
+                        let due = last_poll.get().is_none_or(|last: Instant| {
+                            last.elapsed() >= Duration::from_millis(250)
+                        });
+                        if due {
+                            last_poll.set(Some(Instant::now()));
+                            refresh_window(&ui, timer_bridge.as_ref(), false);
+                        }
                     }
                     let (anchor, base) = time_base.get();
                     let elapsed = anchor.elapsed().as_millis().min(i32::MAX as u128) as i32;
@@ -285,7 +298,9 @@ fn install_callbacks(
     ui: &ConsoleWindow,
     bridge: Arc<dyn ConsoleBridge>,
     quit_handler: Arc<Mutex<Option<QuitHandler>>>,
+    has_observer: bool,
 ) {
+    let refresh_after_dispatch = !has_observer;
     let weak = ui.as_weak();
     ui.on_filter_library(|rows, query, tag| {
         let q = query.trim().to_lowercase();
@@ -331,15 +346,34 @@ fn install_callbacks(
     });
     let weak = ui.as_weak();
     let handler = Arc::clone(&bridge);
-    ui.on_reconnect_requested(move || execute(&weak, handler.as_ref(), ConsoleCommand::Reconnect));
-    let weak = ui.as_weak();
-    let handler = Arc::clone(&bridge);
-    ui.on_open_data_requested(move || {
-        execute(&weak, handler.as_ref(), ConsoleCommand::OpenDataDir)
+    ui.on_reconnect_requested(move || {
+        execute(
+            &weak,
+            handler.as_ref(),
+            ConsoleCommand::Reconnect,
+            refresh_after_dispatch,
+        )
     });
     let weak = ui.as_weak();
     let handler = Arc::clone(&bridge);
-    ui.on_clear_requested(move || execute(&weak, handler.as_ref(), ConsoleCommand::ClearQueue));
+    ui.on_open_data_requested(move || {
+        execute(
+            &weak,
+            handler.as_ref(),
+            ConsoleCommand::OpenDataDir,
+            refresh_after_dispatch,
+        )
+    });
+    let weak = ui.as_weak();
+    let handler = Arc::clone(&bridge);
+    ui.on_clear_requested(move || {
+        execute(
+            &weak,
+            handler.as_ref(),
+            ConsoleCommand::ClearQueue,
+            refresh_after_dispatch,
+        )
+    });
     let weak = ui.as_weak();
     let handler = Arc::clone(&bridge);
     ui.on_restore_session_requested(move |id| {
@@ -347,6 +381,7 @@ fn install_callbacks(
             &weak,
             handler.as_ref(),
             ConsoleCommand::RestoreSession(id.to_string()),
+            refresh_after_dispatch,
         )
     });
     let weak = ui.as_weak();
@@ -359,6 +394,7 @@ fn install_callbacks(
                 accept_requests,
                 review_enabled,
             }),
+            refresh_after_dispatch,
         )
     });
     let weak = ui.as_weak();
@@ -368,6 +404,7 @@ fn install_callbacks(
             &weak,
             bridge_for_hotkey.as_ref(),
             ConsoleCommand::Hotkey(key.to_string()),
+            refresh_after_dispatch,
         );
     });
 
@@ -378,13 +415,19 @@ fn install_callbacks(
             &weak,
             bridge_for_start.as_ref(),
             ConsoleCommand::StartStream,
+            refresh_after_dispatch,
         );
     });
 
     let weak = ui.as_weak();
     let bridge_for_end = Arc::clone(&bridge);
     ui.on_end_requested(move || {
-        execute(&weak, bridge_for_end.as_ref(), ConsoleCommand::EndStream);
+        execute(
+            &weak,
+            bridge_for_end.as_ref(),
+            ConsoleCommand::EndStream,
+            refresh_after_dispatch,
+        );
     });
 
     let weak = ui.as_weak();
@@ -394,6 +437,7 @@ fn install_callbacks(
             &weak,
             bridge_for_song.as_ref(),
             ConsoleCommand::AddSong(value.to_string()),
+            refresh_after_dispatch,
         );
     });
 
@@ -404,6 +448,7 @@ fn install_callbacks(
             &weak,
             bridge_for_blindbox.as_ref(),
             ConsoleCommand::AddBlindbox(value.to_string()),
+            refresh_after_dispatch,
         );
     });
 
@@ -414,6 +459,7 @@ fn install_callbacks(
             &weak,
             bridge_for_approve.as_ref(),
             ConsoleCommand::ApproveRequest(request_id.to_string()),
+            refresh_after_dispatch,
         );
     });
 
@@ -424,6 +470,7 @@ fn install_callbacks(
             &weak,
             bridge_for_reject.as_ref(),
             ConsoleCommand::RejectRequest(request_id.to_string()),
+            refresh_after_dispatch,
         );
     });
 
@@ -437,6 +484,7 @@ fn install_callbacks(
                 item_id: item_id.to_string(),
                 to_index,
             },
+            refresh_after_dispatch,
         );
     });
 
@@ -447,6 +495,7 @@ fn install_callbacks(
             &weak,
             bridge_for_remove.as_ref(),
             ConsoleCommand::RemoveQueueItem(item_id.to_string()),
+            refresh_after_dispatch,
         );
     });
 
@@ -467,6 +516,7 @@ fn install_callbacks(
                 item_id: item_id.to_string(),
                 title,
             },
+            refresh_after_dispatch,
         );
     });
 
@@ -477,6 +527,7 @@ fn install_callbacks(
             &weak,
             bridge_for_restore.as_ref(),
             ConsoleCommand::RestoreLastSession,
+            refresh_after_dispatch,
         );
     });
 
@@ -487,6 +538,7 @@ fn install_callbacks(
             &weak,
             bridge_for_new_session.as_ref(),
             ConsoleCommand::NewSession,
+            refresh_after_dispatch,
         );
     });
 
@@ -497,6 +549,7 @@ fn install_callbacks(
             &weak,
             bridge_for_export_session.as_ref(),
             ConsoleCommand::ExportSession(session_id.to_string()),
+            refresh_after_dispatch,
         );
     });
 
@@ -507,6 +560,7 @@ fn install_callbacks(
             &weak,
             bridge_for_copy_session.as_ref(),
             ConsoleCommand::CopySession(session_id.to_string()),
+            refresh_after_dispatch,
         );
     });
 
@@ -517,6 +571,7 @@ fn install_callbacks(
             &weak,
             bridge_for_delete_session.as_ref(),
             ConsoleCommand::DeleteSession(session_id.to_string()),
+            refresh_after_dispatch,
         );
     });
 
@@ -527,6 +582,7 @@ fn install_callbacks(
             &weak,
             bridge_for_dismiss.as_ref(),
             ConsoleCommand::DismissRestore,
+            refresh_after_dispatch,
         );
     });
 
@@ -537,6 +593,7 @@ fn install_callbacks(
             &weak,
             bridge_for_overlay.as_ref(),
             ConsoleCommand::ToggleOverlayHidden,
+            refresh_after_dispatch,
         );
     });
 
@@ -547,6 +604,7 @@ fn install_callbacks(
             &weak,
             bridge_for_preview.as_ref(),
             ConsoleCommand::OpenPreview,
+            refresh_after_dispatch,
         );
     });
 
@@ -557,6 +615,7 @@ fn install_callbacks(
             &weak,
             bridge_for_editor.as_ref(),
             ConsoleCommand::OpenOverlayEditor,
+            refresh_after_dispatch,
         );
     });
 
@@ -588,6 +647,7 @@ fn install_callbacks(
             &weak,
             bridge_for_save.as_ref(),
             ConsoleCommand::SaveLibrarySong(input),
+            refresh_after_dispatch,
         );
     });
 
@@ -609,6 +669,7 @@ fn install_callbacks(
             &weak,
             bridge_for_delete.as_ref(),
             ConsoleCommand::DeleteLibrarySong(song_id.to_string()),
+            refresh_after_dispatch,
         );
     });
 
@@ -619,6 +680,7 @@ fn install_callbacks(
             &weak,
             bridge_for_bulk.as_ref(),
             ConsoleCommand::BulkImportLibrary(text.to_string()),
+            refresh_after_dispatch,
         );
     });
 
@@ -666,11 +728,12 @@ fn install_callbacks(
                 &weak,
                 bridge_for_settings.as_ref(),
                 ConsoleCommand::UpdateSettings(input),
+                refresh_after_dispatch,
             );
         }
     });
 
-    editor::install(ui, Arc::clone(&bridge));
+    editor::install(ui, Arc::clone(&bridge), refresh_after_dispatch);
     let weak = ui.as_weak();
     let revert_bridge = Arc::clone(&bridge);
     ui.on_revert_settings_requested(move || {
@@ -715,7 +778,12 @@ fn clear_page_dirty(ui: &ConsoleWindow) {
     }
 }
 
-fn execute(weak: &Weak<ConsoleWindow>, bridge: &dyn ConsoleBridge, command: ConsoleCommand) {
+fn execute(
+    weak: &Weak<ConsoleWindow>,
+    bridge: &dyn ConsoleBridge,
+    command: ConsoleCommand,
+    refresh_after_dispatch: bool,
+) {
     let now = unix_time_ms();
     let settings = match &command {
         ConsoleCommand::UpdateSettings(input) => Some(match input {
@@ -745,7 +813,9 @@ fn execute(weak: &Weak<ConsoleWindow>, bridge: &dyn ConsoleBridge, command: Cons
                     ui.set_bulk_import_text("".into());
                 }
                 set_notice(&ui, &receipt.message, false);
-                refresh_window(&ui, bridge, false);
+                if refresh_after_dispatch {
+                    refresh_window(&ui, bridge, false);
+                }
             }
         }
         Err(error) => {
@@ -762,11 +832,11 @@ fn set_notice(ui: &ConsoleWindow, message: &str, is_error: bool) {
     ui.invoke_restart_toast();
 }
 
-fn refresh_window(ui: &ConsoleWindow, bridge: &dyn ConsoleBridge, force_forms: bool) {
+fn refresh_window(ui: &ConsoleWindow, bridge: &dyn ConsoleBridge, _force_forms: bool) {
     match bridge.snapshot(unix_time_ms()) {
         Ok(snapshot) => {
             let warning = bridge.hotkey_warning().unwrap_or_default();
-            apply_snapshot(ui, &snapshot, force_forms, &warning);
+            apply_snapshot(ui, &snapshot, &warning);
         }
         Err(error) => {
             set_notice(ui, &ConsoleError::diagnostic_text(&error), true);
@@ -774,12 +844,7 @@ fn refresh_window(ui: &ConsoleWindow, bridge: &dyn ConsoleBridge, force_forms: b
     }
 }
 
-fn apply_snapshot(
-    ui: &ConsoleWindow,
-    snapshot: &ConsoleSnapshot,
-    force_forms: bool,
-    hotkey_warning: &str,
-) {
+fn apply_snapshot(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot, hotkey_warning: &str) {
     ui.set_status_key(snapshot.status_key.clone().into());
     ui.set_status_label(snapshot.status_label.clone().into());
     ui.set_status_detail(snapshot.status_detail.clone().into());
@@ -926,12 +991,34 @@ fn apply_snapshot(
         selected_id.clear();
     }
 
-    let signature = model_signature(snapshot);
-    if force_forms || ui.get_model_signature() != signature {
+    let ModelSignatures {
+        queue,
+        pending,
+        workflow,
+        sung,
+        library,
+        library_tags,
+        danmaku,
+        stats,
+        sessions,
+    } = model_signatures(snapshot, &selected_id);
+    if ui.get_queue_signature() != queue {
         ui.set_queue_model(queue_rows(snapshot));
+        ui.set_queue_signature(queue.into());
+    }
+    if ui.get_pending_signature() != pending {
         ui.set_pending_model(pending_rows(snapshot));
+        ui.set_pending_signature(pending.into());
+    }
+    if ui.get_workflow_signature() != workflow {
         ui.set_all_workflow(workflow_rows(snapshot));
+        ui.set_workflow_signature(workflow.into());
+    }
+    if ui.get_sung_signature() != sung {
         ui.set_sung_model(sung_rows(snapshot));
+        ui.set_sung_signature(sung.into());
+    }
+    if ui.get_library_tags_signature() != library_tags {
         let tags = snapshot
             .library
             .iter()
@@ -942,13 +1029,25 @@ fn apply_snapshot(
                 .map(slint::SharedString::from)
                 .collect::<Vec<_>>(),
         )));
+        ui.set_library_tags_signature(library_tags.into());
+    }
+    if ui.get_library_signature() != library {
         ui.set_all_library(library_rows(snapshot, &selected_id));
+        ui.set_library_signature(library.into());
+    }
+    if ui.get_danmaku_signature() != danmaku {
         ui.set_all_danmaku_event(danmaku_event_rows(snapshot));
+        ui.set_danmaku_signature(danmaku.into());
+    }
+    if ui.get_stats_signature() != stats {
         ui.set_stats_weekly_hottest_model(weekly_hottest_rows(snapshot));
         ui.set_stats_songs_model(song_stat_rows(snapshot));
         ui.set_stats_fans_model(fan_stat_rows(snapshot));
+        ui.set_stats_signature(stats.into());
+    }
+    if ui.get_sessions_signature() != sessions {
         ui.set_session_model(session_rows(snapshot));
-        ui.set_model_signature(signature.into());
+        ui.set_sessions_signature(sessions.into());
     }
 
     if !ui.get_rules_dirty() {
@@ -1345,157 +1444,211 @@ fn format_event_time(at: i64) -> String {
         .unwrap_or_default()
 }
 
-fn model_signature(snapshot: &ConsoleSnapshot) -> String {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ModelSignatures {
+    queue: String,
+    pending: String,
+    workflow: String,
+    sung: String,
+    library: String,
+    library_tags: String,
+    danmaku: String,
+    stats: String,
+    sessions: String,
+}
+
+fn model_signatures(snapshot: &ConsoleSnapshot, selected_id: &str) -> ModelSignatures {
+    ModelSignatures {
+        queue: queue_signature(snapshot),
+        pending: pending_signature(snapshot),
+        workflow: workflow_signature(snapshot),
+        sung: sung_signature(snapshot),
+        library: library_signature(snapshot, selected_id),
+        library_tags: library_tags_signature(snapshot),
+        danmaku: danmaku_signature(snapshot),
+        stats: stats_signature(snapshot),
+        sessions: sessions_signature(snapshot),
+    }
+}
+
+fn content_signature(prefix: &str, write: impl FnOnce(&mut DefaultHasher)) -> String {
     let mut hasher = DefaultHasher::new();
-    snapshot.status_key.hash(&mut hasher);
-    snapshot.session_id.hash(&mut hasher);
-    snapshot.has_started.hash(&mut hasher);
-    snapshot.is_live.hash(&mut hasher);
-    snapshot.is_ended.hash(&mut hasher);
-    snapshot.is_singing.hash(&mut hasher);
-    snapshot.is_break.hash(&mut hasher);
-    snapshot.overlay_hidden.hash(&mut hasher);
-    snapshot.locked.hash(&mut hasher);
-    if let Some(current) = &snapshot.current {
-        current.id.hash(&mut hasher);
-        current.kind_key.hash(&mut hasher);
-        current.kind_label.hash(&mut hasher);
-        current.title.hash(&mut hasher);
-        current.meta.hash(&mut hasher);
-        current.credit.hash(&mut hasher);
-        current.cue.hash(&mut hasher);
-        current.is_blindbox.hash(&mut hasher);
-        current.is_drawn.hash(&mut hasher);
+    prefix.hash(&mut hasher);
+    write(&mut hasher);
+    format!("{prefix}:{:016x}", hasher.finish())
+}
+
+fn revision_signature(prefix: &str, revision: u64) -> String {
+    format!("{prefix}:r{revision}")
+}
+
+fn queue_signature(snapshot: &ConsoleSnapshot) -> String {
+    if snapshot.revision != 0 {
+        return revision_signature("q", snapshot.revision);
     }
-    for item in &snapshot.queue {
-        item.id.hash(&mut hasher);
-        item.kind_key.hash(&mut hasher);
-        item.editable.hash(&mut hasher);
-        item.index_label.hash(&mut hasher);
-        item.title.hash(&mut hasher);
-        item.meta.hash(&mut hasher);
-        item.detail.hash(&mut hasher);
-        item.position.hash(&mut hasher);
-        item.is_current.hash(&mut hasher);
-        item.can_move_up.hash(&mut hasher);
-        item.can_move_down.hash(&mut hasher);
+    content_signature("q", |hasher| {
+        snapshot.queue.len().hash(hasher);
+        for item in &snapshot.queue {
+            item.hash(hasher);
+        }
+    })
+}
+
+fn pending_signature(snapshot: &ConsoleSnapshot) -> String {
+    if snapshot.revision != 0 {
+        return revision_signature("p", snapshot.revision);
     }
-    for item in &snapshot.pending {
-        item.request_id.hash(&mut hasher);
-        item.kind_label.hash(&mut hasher);
-        item.title.hash(&mut hasher);
-        item.nick.hash(&mut hasher);
-        item.badge.hash(&mut hasher);
-        item.meta.hash(&mut hasher);
-        item.flags.hash(&mut hasher);
-        item.is_first.hash(&mut hasher);
-    }
-    for item in &snapshot.sung {
-        item.index_label.hash(&mut hasher);
-        item.title.hash(&mut hasher);
-        item.meta.hash(&mut hasher);
-        item.duration_text.hash(&mut hasher);
-    }
-    snapshot.workflow.pending_count.hash(&mut hasher);
-    snapshot.workflow.accepted_count.hash(&mut hasher);
-    snapshot.workflow.playing_count.hash(&mut hasher);
-    snapshot.workflow.completed_count.hash(&mut hasher);
-    snapshot.workflow.failed_count.hash(&mut hasher);
-    snapshot.workflow.skipped_count.hash(&mut hasher);
-    for item in &snapshot.workflow.items {
-        item.item_id.hash(&mut hasher);
-        item.request_id.hash(&mut hasher);
-        item.requested_at.hash(&mut hasher);
-        item.status_label.hash(&mut hasher);
-        item.value.hash(&mut hasher);
-        item.nick.hash(&mut hasher);
-        item.source.hash(&mut hasher);
-        item.title.hash(&mut hasher);
-        item.status_key.hash(&mut hasher);
-        item.reason.hash(&mut hasher);
-        item.updated_at.hash(&mut hasher);
-    }
-    for item in &snapshot.library {
-        item.id.hash(&mut hasher);
-        item.duration.hash(&mut hasher);
-        item.aliases.hash(&mut hasher);
-        item.artist.hash(&mut hasher);
-        item.allow_blindbox.hash(&mut hasher);
-        item.title.hash(&mut hasher);
-        item.tags.hash(&mut hasher);
-        item.credit.hash(&mut hasher);
-        item.cue.hash(&mut hasher);
-    }
-    snapshot
-        .restore
+    content_signature("p", |hasher| {
+        snapshot.pending.len().hash(hasher);
+        for item in &snapshot.pending {
+            item.hash(hasher);
+        }
+    })
+}
+
+fn workflow_signature(snapshot: &ConsoleSnapshot) -> String {
+    let current_id = snapshot
+        .current
         .as_ref()
-        .map(|restore| restore.summary.as_str())
-        .hash(&mut hasher);
-    for event in &snapshot.danmaku_events {
-        event.at.hash(&mut hasher);
-        event.kind.hash(&mut hasher);
-        event.label.hash(&mut hasher);
-        event.text.hash(&mut hasher);
-        event.decision.hash(&mut hasher);
-        event.event_id.hash(&mut hasher);
-        event.source.hash(&mut hasher);
-        event.room_id.hash(&mut hasher);
-        event.nick.hash(&mut hasher);
-        event.request_id.hash(&mut hasher);
-        event.item_id.hash(&mut hasher);
-        event.raw_text.hash(&mut hasher);
-        event.recognition.hash(&mut hasher);
-        event.rule_hit.hash(&mut hasher);
-        event.final_action.hash(&mut hasher);
-        event.failure_reason.hash(&mut hasher);
+        .map(|item| item.id.as_str())
+        .unwrap_or("");
+    if snapshot.revision != 0 {
+        let mut hasher = DefaultHasher::new();
+        current_id.hash(&mut hasher);
+        return format!("w:r{}:{:016x}", snapshot.revision, hasher.finish());
     }
+    content_signature("w", |hasher| {
+        snapshot.workflow.total_count.hash(hasher);
+        snapshot.workflow.pending_count.hash(hasher);
+        snapshot.workflow.accepted_count.hash(hasher);
+        snapshot.workflow.playing_count.hash(hasher);
+        snapshot.workflow.completed_count.hash(hasher);
+        snapshot.workflow.failed_count.hash(hasher);
+        snapshot.workflow.skipped_count.hash(hasher);
+        snapshot.workflow.items.len().hash(hasher);
+        for item in &snapshot.workflow.items {
+            item.hash(hasher);
+        }
+        current_id.hash(hasher);
+    })
+}
+
+fn sung_signature(snapshot: &ConsoleSnapshot) -> String {
+    if snapshot.revision != 0 {
+        return revision_signature("s", snapshot.revision);
+    }
+    content_signature("s", |hasher| {
+        snapshot.sung.len().hash(hasher);
+        for item in &snapshot.sung {
+            item.hash(hasher);
+        }
+    })
+}
+
+fn library_sung_hash(snapshot: &ConsoleSnapshot) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    snapshot.statistics.songs.len().hash(&mut hasher);
+    for entry in &snapshot.statistics.songs {
+        entry.title.trim().hash(&mut hasher);
+        entry.sung.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn library_signature(snapshot: &ConsoleSnapshot, selected_id: &str) -> String {
+    let mut selected = DefaultHasher::new();
+    selected_id.hash(&mut selected);
+    let selected_hash = selected.finish();
+    let sung_hash = library_sung_hash(snapshot);
+    if snapshot.library_revision != 0 {
+        return format!(
+            "l:r{}:{selected_hash:016x}:{sung_hash:016x}",
+            snapshot.library_revision
+        );
+    }
+    content_signature("l", |hasher| {
+        snapshot.library.len().hash(hasher);
+        for item in snapshot.library.iter() {
+            item.hash(hasher);
+        }
+        selected_hash.hash(hasher);
+        sung_hash.hash(hasher);
+    })
+}
+
+fn library_tags_signature(snapshot: &ConsoleSnapshot) -> String {
+    if snapshot.library_revision != 0 {
+        return revision_signature("lt", snapshot.library_revision);
+    }
+    content_signature("lt", |hasher| {
+        snapshot.library.len().hash(hasher);
+        for item in snapshot.library.iter() {
+            item.tags.hash(hasher);
+        }
+    })
+}
+
+fn danmaku_signature(snapshot: &ConsoleSnapshot) -> String {
+    if snapshot.revision != 0 {
+        return revision_signature("d", snapshot.revision);
+    }
+    content_signature("d", |hasher| {
+        snapshot.danmaku_events.len().hash(hasher);
+        for event in &snapshot.danmaku_events {
+            event.hash(hasher);
+        }
+        snapshot.workflow.items.len().hash(hasher);
+        for item in &snapshot.workflow.items {
+            item.hash(hasher);
+        }
+    })
+}
+
+fn stats_signature(snapshot: &ConsoleSnapshot) -> String {
     let statistics = &snapshot.statistics;
-    statistics.week_start_ms.hash(&mut hasher);
-    statistics.week_end_ms.hash(&mut hasher);
-    statistics.week_label.hash(&mut hasher);
-    statistics.session_count.hash(&mut hasher);
-    statistics.total_requests.hash(&mut hasher);
-    statistics.total_sung.hash(&mut hasher);
-    statistics.weekly_requests.hash(&mut hasher);
-    statistics.weekly_sung.hash(&mut hasher);
-    statistics.weekly_hottest.len().hash(&mut hasher);
-    statistics.songs.len().hash(&mut hasher);
-    for entry in &statistics.weekly_hottest {
-        entry.title.hash(&mut hasher);
-        entry.requests.hash(&mut hasher);
-        entry.sung.hash(&mut hasher);
-        entry.weekly_requests.hash(&mut hasher);
-        entry.weekly_sung.hash(&mut hasher);
+    if snapshot.revision != 0 {
+        return format!(
+            "st:r{}:{}:{}:{}",
+            snapshot.revision,
+            statistics.week_start_ms,
+            statistics.week_end_ms,
+            statistics.week_label
+        );
     }
-    for entry in &statistics.songs {
-        entry.title.hash(&mut hasher);
-        entry.requests.hash(&mut hasher);
-        entry.sung.hash(&mut hasher);
-        entry.weekly_requests.hash(&mut hasher);
-        entry.weekly_sung.hash(&mut hasher);
+    content_signature("st", |hasher| {
+        statistics.week_start_ms.hash(hasher);
+        statistics.week_end_ms.hash(hasher);
+        statistics.week_label.hash(hasher);
+        statistics.session_count.hash(hasher);
+        statistics.total_requests.hash(hasher);
+        statistics.total_sung.hash(hasher);
+        statistics.weekly_requests.hash(hasher);
+        statistics.weekly_sung.hash(hasher);
+        statistics.weekly_hottest.len().hash(hasher);
+        for entry in &statistics.weekly_hottest {
+            entry.hash(hasher);
+        }
+        statistics.songs.len().hash(hasher);
+        for entry in &statistics.songs {
+            entry.hash(hasher);
+        }
+        statistics.fans.len().hash(hasher);
+        for entry in &statistics.fans {
+            entry.hash(hasher);
+        }
+    })
+}
+
+fn sessions_signature(snapshot: &ConsoleSnapshot) -> String {
+    if snapshot.revision != 0 {
+        return revision_signature("ss", snapshot.revision);
     }
-    for entry in &statistics.fans {
-        entry.nick.hash(&mut hasher);
-        entry.requests.hash(&mut hasher);
-        entry.sung.hash(&mut hasher);
-        entry.weekly_requests.hash(&mut hasher);
-        entry.weekly_sung.hash(&mut hasher);
-    }
-    for session in &snapshot.sessions {
-        session.session_id.hash(&mut hasher);
-        session.created_at.hash(&mut hasher);
-        session.ended_at.hash(&mut hasher);
-        session.status.hash(&mut hasher);
-        session.restored_from.hash(&mut hasher);
-        session.current.hash(&mut hasher);
-        session.can_restore.hash(&mut hasher);
-        session.can_delete.hash(&mut hasher);
-        session.event_count.hash(&mut hasher);
-        session.sung_count.hash(&mut hasher);
-        session.total_ms.hash(&mut hasher);
-        session.wall_ms.hash(&mut hasher);
-    }
-    format!("{:016x}", hasher.finish())
+    content_signature("ss", |hasher| {
+        snapshot.sessions.len().hash(hasher);
+        for session in &snapshot.sessions {
+            session.hash(hasher);
+        }
+    })
 }
 
 fn fill_library_form(weak: &Weak<ConsoleWindow>, bridge: &dyn ConsoleBridge, song_id: &str) {
@@ -1506,12 +1659,7 @@ fn fill_library_form(weak: &Weak<ConsoleWindow>, bridge: &dyn ConsoleBridge, son
         Ok(snapshot) => {
             let Some(song) = snapshot.library.iter().find(|song| song.id == song_id) else {
                 set_notice(&ui, "曲目已不存在，列表将刷新", true);
-                apply_snapshot(
-                    &ui,
-                    &snapshot,
-                    false,
-                    &bridge.hotkey_warning().unwrap_or_default(),
-                );
+                apply_snapshot(&ui, &snapshot, &bridge.hotkey_warning().unwrap_or_default());
                 return;
             };
             ui.set_library_song_id(song.id.clone().into());
@@ -1526,6 +1674,7 @@ fn fill_library_form(weak: &Weak<ConsoleWindow>, bridge: &dyn ConsoleBridge, son
             ui.set_library_cue(song.raw_cue.clone().into());
             set_notice(&ui, "已载入曲目，可直接编辑", false);
             ui.set_all_library(library_rows(&snapshot, song_id));
+            ui.set_library_signature(library_signature(&snapshot, song_id).into());
         }
         Err(error) => set_notice(&ui, &error.diagnostic_text(), true),
     }
@@ -1608,11 +1757,21 @@ mod tests {
         view["timers"]["songMs"] = json!(1_700);
         view["serverTime"] = json!(3_000);
         let ticked = build_snapshot(&view, &SongLibrary::default());
-        assert_eq!(model_signature(&first), model_signature(&ticked));
+        let first_signatures = model_signatures(&first, "");
+        let ticked_signatures = model_signatures(&ticked, "");
+        assert_eq!(first_signatures, ticked_signatures);
 
         view["state"]["queue"][0]["title"] = json!("青花瓷");
         let changed = build_snapshot(&view, &SongLibrary::default());
-        assert_ne!(model_signature(&ticked), model_signature(&changed));
+        let changed_signatures = model_signatures(&changed, "");
+        assert_ne!(ticked_signatures.queue, changed_signatures.queue);
+        assert_eq!(ticked_signatures.pending, changed_signatures.pending);
+        assert_eq!(ticked_signatures.workflow, changed_signatures.workflow);
+        assert_eq!(ticked_signatures.sung, changed_signatures.sung);
+        assert_eq!(ticked_signatures.library, changed_signatures.library);
+        assert_eq!(ticked_signatures.danmaku, changed_signatures.danmaku);
+        assert_eq!(ticked_signatures.stats, changed_signatures.stats);
+        assert_eq!(ticked_signatures.sessions, changed_signatures.sessions);
     }
 
     #[test]
@@ -1627,7 +1786,7 @@ mod tests {
         assert_eq!(weekly_hottest_rows(&snapshot).row_count(), 0);
         assert_eq!(song_stat_rows(&snapshot).row_count(), 0);
         assert_eq!(fan_stat_rows(&snapshot).row_count(), 0);
-        let empty_signature = model_signature(&snapshot);
+        let empty_signature = stats_signature(&snapshot);
 
         snapshot.statistics = parse_statistics(&json!({
             "generatedAt": 1_800_000_000_000i64,
@@ -1677,15 +1836,15 @@ mod tests {
         assert_eq!(fan.value, "总点歌 5 次 · 已唱 3 次");
         assert_eq!(fan.meta, "本周 4 次");
 
-        assert_ne!(empty_signature, model_signature(&snapshot));
+        assert_ne!(empty_signature, stats_signature(&snapshot));
         assert_eq!(week_range_text(&snapshot.statistics), "");
 
-        let filled_signature = model_signature(&snapshot);
+        let filled_signature = stats_signature(&snapshot);
         snapshot.statistics.generated_at += 5_000;
-        assert_eq!(filled_signature, model_signature(&snapshot));
+        assert_eq!(filled_signature, stats_signature(&snapshot));
 
         snapshot.statistics.fans[0].weekly_requests += 1;
-        assert_ne!(filled_signature, model_signature(&snapshot));
+        assert_ne!(filled_signature, stats_signature(&snapshot));
     }
 
     #[test]
@@ -1731,5 +1890,219 @@ mod tests {
         assert!(old.summary.contains("已唱 3 首"));
         assert!(old.detail.contains("恢复自 older"));
         assert!(old.can_restore && old.can_delete);
+    }
+
+    #[test]
+    fn revision_fast_path_rebuilds_only_affected_domains() {
+        let view = json!({
+            "revision": 7,
+            "libraryRevision": 3,
+            "state": {
+                "queue": [{"itemId": "q1", "kind": "song", "value": "晴天", "title": "晴天"}],
+                "pending": [],
+                "sung": [],
+                "settings": {}
+            },
+            "timers": {"wallMs": 0, "songMs": 0, "totalMs": 0, "breakMs": 0},
+            "last": null,
+            "serverTime": 1
+        });
+        let snapshot = build_snapshot(&view, &SongLibrary::default());
+        let base = model_signatures(&snapshot, "");
+        assert_eq!(base.queue, "q:r7");
+        assert_eq!(base.library_tags, "lt:r3");
+
+        let mut same_revision_view = view.clone();
+        same_revision_view["state"]["queue"][0]["title"] = json!("另一首");
+        let same_revision = model_signatures(
+            &build_snapshot(&same_revision_view, &SongLibrary::default()),
+            "",
+        );
+        assert_eq!(base, same_revision);
+
+        let mut next_revision_view = view.clone();
+        next_revision_view["revision"] = json!(8);
+        let next_revision = model_signatures(
+            &build_snapshot(&next_revision_view, &SongLibrary::default()),
+            "",
+        );
+        assert_ne!(base.queue, next_revision.queue);
+        assert_ne!(base.pending, next_revision.pending);
+        assert_ne!(base.workflow, next_revision.workflow);
+        assert_ne!(base.sung, next_revision.sung);
+        assert_ne!(base.danmaku, next_revision.danmaku);
+        assert_ne!(base.stats, next_revision.stats);
+        assert_ne!(base.sessions, next_revision.sessions);
+        assert_eq!(base.library, next_revision.library);
+        assert_eq!(base.library_tags, next_revision.library_tags);
+
+        let mut next_library_view = view.clone();
+        next_library_view["libraryRevision"] = json!(4);
+        let next_library = model_signatures(
+            &build_snapshot(&next_library_view, &SongLibrary::default()),
+            "",
+        );
+        assert_ne!(base.library, next_library.library);
+        assert_ne!(base.library_tags, next_library.library_tags);
+        assert_eq!(base.queue, next_library.queue);
+        assert_eq!(base.pending, next_library.pending);
+        assert_eq!(base.workflow, next_library.workflow);
+        assert_eq!(base.sung, next_library.sung);
+        assert_eq!(base.danmaku, next_library.danmaku);
+        assert_eq!(base.stats, next_library.stats);
+        assert_eq!(base.sessions, next_library.sessions);
+
+        let selected = model_signatures(&snapshot, "song-1");
+        assert_ne!(base.library, selected.library);
+        assert_eq!(base.library_tags, selected.library_tags);
+    }
+
+    #[test]
+    fn content_fallback_isolates_each_model_domain() {
+        let view = json!({
+            "state": {
+                "queue": [{"itemId": "q1", "kind": "song", "value": "晴天", "title": "晴天"}],
+                "pending": [{"requestId": "r1", "kind": "song", "value": "夜曲", "nick": "小舟"}],
+                "sung": [{"itemId": "q0", "title": "稻香", "ms": 1_000}],
+                "settings": {}
+            },
+            "timers": {"wallMs": 0, "songMs": 0, "totalMs": 0, "breakMs": 0},
+            "workflow": {
+                "items": [{
+                    "itemId": "q1",
+                    "requestId": "r1",
+                    "title": "晴天",
+                    "status": "accepted"
+                }]
+            },
+            "danmaku": {
+                "recentEvents": [{
+                    "at": 1,
+                    "kind": "song",
+                    "text": "点歌",
+                    "requestId": "r1"
+                }]
+            },
+            "last": null,
+            "serverTime": 1
+        });
+        let mut base = build_snapshot(&view, &SongLibrary::default());
+        base.statistics = parse_statistics(&json!({
+            "fans": [{"nick": "小舟", "requests": 1, "sung": 0, "weeklyRequests": 1, "weeklySung": 0}]
+        }));
+        base.sessions = parse_sessions(&json!([{
+            "sessionId": "current",
+            "createdAt": 1,
+            "status": "active",
+            "current": true,
+            "eventCount": 1,
+            "summary": {"sung": 0, "totalMs": 0, "wallMs": 0}
+        }]));
+        let signatures = model_signatures(&base, "");
+
+        let mut queue_changed = base.clone();
+        queue_changed.queue[0].editable = !queue_changed.queue[0].editable;
+        let queue_signatures = model_signatures(&queue_changed, "");
+        assert_ne!(signatures.queue, queue_signatures.queue);
+        assert_eq!(signatures.pending, queue_signatures.pending);
+        assert_eq!(signatures.workflow, queue_signatures.workflow);
+        assert_eq!(signatures.library, queue_signatures.library);
+
+        let mut pending_changed = base.clone();
+        pending_changed.pending[0].title = "夜曲（现场）".into();
+        let pending_signatures = model_signatures(&pending_changed, "");
+        assert_ne!(signatures.pending, pending_signatures.pending);
+        assert_eq!(signatures.queue, pending_signatures.queue);
+
+        let mut sung_changed = base.clone();
+        sung_changed.sung[0].title = "稻香（现场）".into();
+        let sung_signatures = model_signatures(&sung_changed, "");
+        assert_ne!(signatures.sung, sung_signatures.sung);
+        assert_eq!(signatures.queue, sung_signatures.queue);
+
+        let mut workflow_changed = base.clone();
+        workflow_changed.workflow.items[0].status_key = "completed".into();
+        let workflow_signatures = model_signatures(&workflow_changed, "");
+        assert_ne!(signatures.workflow, workflow_signatures.workflow);
+        assert_ne!(signatures.danmaku, workflow_signatures.danmaku);
+        assert_eq!(signatures.queue, workflow_signatures.queue);
+
+        let mut danmaku_changed = base.clone();
+        danmaku_changed.danmaku_events[0].text = "点歌：晴天".into();
+        let danmaku_signatures = model_signatures(&danmaku_changed, "");
+        assert_ne!(signatures.danmaku, danmaku_signatures.danmaku);
+        assert_eq!(signatures.workflow, danmaku_signatures.workflow);
+
+        let mut stats_changed = base.clone();
+        stats_changed.statistics.fans[0].weekly_requests += 1;
+        let stats_signatures = model_signatures(&stats_changed, "");
+        assert_ne!(signatures.stats, stats_signatures.stats);
+        assert_eq!(signatures.library, stats_signatures.library);
+
+        let mut songs_changed = base.clone();
+        songs_changed.statistics = parse_statistics(&json!({
+            "songs": [{"title": "晴天", "requests": 1, "sung": 1, "weeklyRequests": 1, "weeklySung": 1}]
+        }));
+        let songs_signatures = model_signatures(&songs_changed, "");
+        assert_ne!(signatures.stats, songs_signatures.stats);
+        assert_ne!(signatures.library, songs_signatures.library);
+
+        let mut sessions_changed = base.clone();
+        sessions_changed.sessions[0].event_count += 1;
+        let sessions_signatures = model_signatures(&sessions_changed, "");
+        assert_ne!(signatures.sessions, sessions_signatures.sessions);
+        assert_eq!(signatures.stats, sessions_signatures.stats);
+
+        let library: SongLibrary = serde_json::from_value(json!({
+            "songs": [{
+                "id": "song-1",
+                "title": "晴天",
+                "tags": ["流行"],
+                "artist": "周杰伦"
+            }]
+        }))
+        .unwrap();
+        let plain = build_snapshot(&view, &SongLibrary::default());
+        let with_library = build_snapshot(&view, &library);
+        let plain_signatures = model_signatures(&plain, "");
+        let library_signatures = model_signatures(&with_library, "");
+        assert_ne!(plain_signatures.library, library_signatures.library);
+        assert_ne!(
+            plain_signatures.library_tags,
+            library_signatures.library_tags
+        );
+        assert_eq!(plain_signatures.queue, library_signatures.queue);
+        assert_eq!(plain_signatures.pending, library_signatures.pending);
+        assert_eq!(plain_signatures.workflow, library_signatures.workflow);
+        assert_eq!(plain_signatures.sung, library_signatures.sung);
+        assert_eq!(plain_signatures.danmaku, library_signatures.danmaku);
+        assert_eq!(plain_signatures.stats, library_signatures.stats);
+        assert_eq!(plain_signatures.sessions, library_signatures.sessions);
+
+        let selected = model_signatures(&with_library, "song-1");
+        assert_ne!(library_signatures.library, selected.library);
+        assert_eq!(library_signatures.library_tags, selected.library_tags);
+    }
+
+    #[test]
+    fn initial_signatures_rebuild_every_domain() {
+        let view = json!({
+            "state": {"queue": [], "pending": [], "sung": [], "settings": {}},
+            "timers": {"wallMs": 0, "songMs": 0, "totalMs": 0, "breakMs": 0},
+            "last": null,
+            "serverTime": 1
+        });
+        let snapshot = build_snapshot(&view, &SongLibrary::default());
+        let signatures = model_signatures(&snapshot, "");
+        let initial = ModelSignatures::default();
+        assert_ne!(signatures.queue, initial.queue);
+        assert_ne!(signatures.pending, initial.pending);
+        assert_ne!(signatures.workflow, initial.workflow);
+        assert_ne!(signatures.sung, initial.sung);
+        assert_ne!(signatures.library, initial.library);
+        assert_ne!(signatures.library_tags, initial.library_tags);
+        assert_ne!(signatures.danmaku, initial.danmaku);
+        assert_ne!(signatures.stats, initial.stats);
+        assert_ne!(signatures.sessions, initial.sessions);
     }
 }

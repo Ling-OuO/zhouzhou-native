@@ -125,7 +125,15 @@
         in-out property <bool> is-break: false;
         in-out property <bool> overlay-hidden: false;
         in-out property <bool> locked: false;
-        in-out property <string> model-signature: "";
+        in-out property <string> queue-signature: "";
+        in-out property <string> pending-signature: "";
+        in-out property <string> workflow-signature: "";
+        in-out property <string> sung-signature: "";
+        in-out property <string> library-signature: "";
+        in-out property <string> library-tags-signature: "";
+        in-out property <string> danmaku-signature: "";
+        in-out property <string> stats-signature: "";
+        in-out property <string> sessions-signature: "";
         in-out property <int> pending-count: 0;
         in-out property <int> queue-count: 0;
         in-out property <int> sung-count: 0;

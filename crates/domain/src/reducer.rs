@@ -469,28 +469,23 @@ pub fn apply_event(state: &mut State, event: &StoredEvent) {
 }
 
 pub fn fold(events: &[StoredEvent], settings: Value, _library: Option<&SongLibrary>) -> State {
-    let undone_set: HashSet<i64> = events
-        .iter()
-        .filter(|event| event.kind == "undo")
-        .filter_map(|event| field(&event.p, "targetSeq").and_then(Value::as_i64))
-        .collect();
     let mut undone = Vec::new();
+    let mut undone_set = HashSet::new();
     for event in events {
         if event.kind == "undo" {
             if let Some(target) = field(&event.p, "targetSeq").and_then(Value::as_i64) {
-                if !undone.contains(&target) {
+                if undone_set.insert(target) {
                     undone.push(target);
                 }
             }
         }
     }
-    let _ = undone_set;
     let mut state = State::initial(settings);
     for event in events {
         if event.seq > state.last_seq {
             state.last_seq = event.seq;
         }
-        if undone.contains(&event.seq) {
+        if undone_set.contains(&event.seq) {
             if event.kind == "request_auto" {
                 let mut converted = event.clone();
                 converted.kind = "request_in".to_string();

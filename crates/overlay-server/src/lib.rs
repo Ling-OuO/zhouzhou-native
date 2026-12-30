@@ -2,6 +2,7 @@ pub mod assets;
 mod diagnostics;
 pub mod import;
 pub mod ingress;
+mod lyrics;
 
 use std::{
     convert::Infallible,
@@ -36,6 +37,7 @@ use zhouzhou_domain::{
     js,
     walkman_svg::{cover_uri, render_with_cover_external_assets},
 };
+use zhouzhou_lyrics_provider::{LyricsProvider, ResolvedLyricsProvider, UnavailableLyricsProvider};
 
 use crate::{
     assets::{embedded_response, filesystem_response, AssetSet},
@@ -90,6 +92,7 @@ pub struct ServerContext {
     pub last_bounds: Arc<Mutex<Option<Value>>>,
     pub parser: Arc<dyn DanmakuParser>,
     pub host: Arc<dyn HostActions>,
+    pub lyrics: Arc<dyn LyricsProvider>,
     pub shutdown: Option<watch::Sender<()>>,
     system_fonts: Arc<OnceLock<Vec<String>>>,
     cover: Arc<Mutex<Option<CachedCover>>>,
@@ -107,6 +110,10 @@ const COVER_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 impl ServerContext {
     pub fn new(runtime: Arc<Mutex<CoreRuntime>>, assets_dir: PathBuf, data_dir: PathBuf) -> Self {
+        let lyrics: Arc<dyn LyricsProvider> = match ResolvedLyricsProvider::from_default_config() {
+            Ok(provider) => Arc::new(provider),
+            Err(error) => Arc::new(UnavailableLyricsProvider::new(format!("{error:?}"))),
+        };
         Self {
             runtime,
             assets_dir,
@@ -115,6 +122,7 @@ impl ServerContext {
             last_bounds: Arc::new(Mutex::new(None)),
             parser: Arc::new(CompatibleDanmakuParser),
             host: Arc::new(UnavailableHost),
+            lyrics,
             shutdown: None,
             system_fonts: Arc::new(OnceLock::new()),
             cover: Arc::new(Mutex::new(None)),
@@ -128,6 +136,11 @@ impl ServerContext {
 
     pub fn with_host(mut self, host: Arc<dyn HostActions>) -> Self {
         self.host = host;
+        self
+    }
+
+    pub fn with_lyrics_provider(mut self, lyrics: Arc<dyn LyricsProvider>) -> Self {
+        self.lyrics = lyrics;
         self
     }
 
@@ -230,9 +243,11 @@ pub fn build_router(context: ServerContext) -> Router {
         .route("/", get(root_entry))
         .route("/dock", any(dock_entry))
         .route("/overlay", any(overlay_entry))
+        .route("/lyrics-overlay", any(lyrics_overlay_entry))
         .route("/bg", any(bg_entry))
         .route("/dock/{*path}", any(dock_asset))
         .route("/overlay/{*path}", any(overlay_asset))
+        .route("/lyrics-overlay/{*path}", any(lyrics_overlay_asset))
         .route("/shared/{*path}", any(shared_asset))
         .route("/deco/{*path}", any(deco_asset))
         .route("/bg/{*path}", any(bg_asset))
@@ -246,6 +261,8 @@ pub fn build_router(context: ServerContext) -> Router {
         .route("/backup", get(backup_get).post(backup_post))
         .route("/health", get(health))
         .route("/diagnostics", get(diagnostics_get))
+        .route("/lyrics", get(lyrics::lyrics_lookup))
+        .route("/lyrics/current", get(lyrics::lyrics_current))
         .route("/state", get(state_get))
         .route("/render/walkman.svg", get(walkman_svg))
         .route("/events", get(events_get))
@@ -426,6 +443,10 @@ async fn overlay_entry(uri: Uri) -> Response {
     entry_redirect("overlay", &uri)
 }
 
+async fn lyrics_overlay_entry(uri: Uri) -> Response {
+    entry_redirect("lyrics-overlay", &uri)
+}
+
 async fn bg_entry(uri: Uri) -> Response {
     entry_redirect("bg", &uri)
 }
@@ -444,6 +465,14 @@ async fn overlay_asset(
     headers: HeaderMap,
 ) -> Response {
     embedded_response(AssetSet::Overlay, &path, &headers)
+}
+
+async fn lyrics_overlay_asset(
+    State(_): State<ServerContext>,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    embedded_response(AssetSet::LyricsOverlay, &path, &headers)
 }
 
 async fn shared_asset(

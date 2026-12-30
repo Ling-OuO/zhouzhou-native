@@ -12,6 +12,10 @@ use rust_embed::RustEmbed;
 struct OverlayAssets;
 
 #[derive(RustEmbed)]
+#[folder = "../../assets/lyrics-overlay/"]
+struct LyricsOverlayAssets;
+
+#[derive(RustEmbed)]
 #[folder = "../../assets/dock/"]
 struct DockAssets;
 
@@ -30,6 +34,7 @@ struct BgAssets;
 #[derive(Clone, Copy)]
 pub enum AssetSet {
     Overlay,
+    LyricsOverlay,
     Dock,
     Shared,
     Deco,
@@ -40,6 +45,7 @@ impl AssetSet {
     pub fn get(self, path: &str) -> Option<Cow<'static, [u8]>> {
         match self {
             Self::Overlay => OverlayAssets::get(path).map(|file| file.data),
+            Self::LyricsOverlay => LyricsOverlayAssets::get(path).map(|file| file.data),
             Self::Dock => DockAssets::get(path).map(|file| file.data),
             Self::Shared => SharedAssets::get(path).map(|file| file.data),
             Self::Deco => DecoAssets::get(path).map(|file| file.data),

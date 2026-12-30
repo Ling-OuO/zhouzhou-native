@@ -62,7 +62,7 @@ impl From<slint::PlatformError> for DesktopError {
 
 pub struct ConsoleApp {
     observer: Option<tokio::task::JoinHandle<()>>,
-    timer: slint::Timer,
+    timer: Rc<slint::Timer>,
     bridge: Arc<dyn ConsoleBridge>,
     quit_handler: Arc<Mutex<Option<QuitHandler>>>,
     ui: ConsoleWindow,
@@ -75,6 +75,31 @@ impl Drop for ConsoleApp {
         }
         self.timer.stop();
     }
+}
+
+fn window_active(ui: &ConsoleWindow) -> bool {
+    if !ui.window().is_visible() {
+        return false;
+    }
+    // Windows can minimize from the taskbar without a Slint property update.
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use zhouzhou_platform_windows::WindowHandle;
+        let owner = ui.window().window_handle();
+        if let Ok(handle) = owner.window_handle() {
+            if let RawWindowHandle::Win32(win) = handle.as_raw() {
+                if let Some(hwnd) = WindowHandle::from_raw(win.hwnd.get()) {
+                    return !hwnd.is_minimized();
+                }
+            }
+        }
+    }
+    !ui.window().is_minimized()
+}
+
+fn preview_selected(ui: &ConsoleWindow) -> bool {
+    ui.get_tab() == 7 || (ui.get_tab() == 0 && ui.get_dock_tab() == 2)
 }
 
 fn update_progress(ui: &ConsoleWindow, ms: i64) {
@@ -146,15 +171,28 @@ impl ConsoleApp {
         install_callbacks(&ui, Arc::clone(&bridge), Arc::clone(&quit_handler));
         refresh_window(&ui, bridge.as_ref(), true);
 
-        let timer = slint::Timer::default();
+        let timer = Rc::new(slint::Timer::default());
+        let weak_timer = Rc::downgrade(&timer);
         let timer_ui = ui.as_weak();
         let timer_bridge = Arc::clone(&bridge);
         let poll = observer.is_none();
         timer.start(
             slint::TimerMode::Repeated,
-            Duration::from_millis(16),
+            Duration::from_millis(100),
             move || {
                 if let Some(ui) = timer_ui.upgrade() {
+                    let active = window_active(&ui);
+                    let preview = active && preview_selected(&ui);
+                    let interval = Duration::from_millis(if preview { 16 } else { 100 });
+                    if let Some(timer) = weak_timer.upgrade() {
+                        if timer.interval() != interval {
+                            timer.set_interval(interval);
+                        }
+                    }
+                    // Time is anchored to Instant, so restoring needs no catch-up frames.
+                    if !active {
+                        return;
+                    }
                     if poll {
                         refresh_window(&ui, timer_bridge.as_ref(), false);
                     }
@@ -165,10 +203,7 @@ impl ConsoleApp {
                     {
                         paint_clock(&ui, base, i64::from(elapsed));
                     }
-                    if !poll
-                        && (ui.get_tab() == 7 || (ui.get_tab() == 0 && ui.get_dock_tab() == 2))
-                        && ui.window().is_visible()
-                    {
+                    if !poll && preview {
                         ui.global::<generated::OverlayDraft>()
                             .invoke_tick_preview(elapsed);
                     }

@@ -38,6 +38,11 @@ impl WindowHandle {
         unsafe { IsWindow(Some(self.0)).as_bool() }
     }
 
+    /// Minimized windows can still have the WS_VISIBLE style.
+    pub fn is_minimized(self) -> bool {
+        unsafe { IsIconic(self.0).as_bool() }
+    }
+
     pub(crate) fn from_hwnd(hwnd: HWND) -> Self {
         Self(hwnd)
     }

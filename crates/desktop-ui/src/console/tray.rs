@@ -130,7 +130,7 @@ pub(super) fn install(ui: &ConsoleWindow) -> slint::Timer {
                 match event {
                     TrayEvent::LeftClick | TrayEvent::DoubleClick => show(&ui),
                     TrayEvent::RightClick => {
-                        let visible = ui.window().is_visible() && !ui.window().is_minimized();
+                        let visible = super::window_active(&ui);
                         if visible {
                             if let Some(pin) = handle(&ui).and_then(|w| is_always_on_top(w).ok()) {
                                 ui.set_tray_pinned(pin);

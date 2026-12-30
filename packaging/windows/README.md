@@ -3,6 +3,25 @@
 本目录脚本只供开发、构建与排障使用。它们是工程工具，不是主程序运行依赖；
 不得让 `zhouzhou-radio.exe` 启动 PowerShell/AHK/Node 才能工作。
 
+## 预览性能回归 / Preview CPU regression
+
+在仓库根目录使用 PowerShell 7。先关闭其他独立预览窗口，正式控制台可以继续运行。
+
+Run from the repository root in PowerShell 7. Close other editor previews first. The main console can stay open.
+
+```powershell
+cargo build --locked --release -p zhouzhou-native
+./packaging/windows/measure-preview.ps1 -Seconds 5
+```
+
+脚本在 target 下创建独立数据目录，启动随身听预览，开启 40 个环境粒子和 60 fps 目标帧率。
+依次测量显示、最小化和恢复三个阶段。最小化期间会另取两帧 SVG 验证 OBS 输出仍在变化。
+CPU 按单逻辑核计算，100% 表示占满一个逻辑核。不要在测试中手动切换窗口状态。
+
+The script uses isolated data under target and a 60 fps Walkman preview with 40 particles.
+It measures visible, minimized and restored CPU usage relative to one logical core, then checks
+the working set in MiB. Two SVG samples must differ while minimized. Leave the window alone during measurement.
+
 ## 构建
 
 ```powershell

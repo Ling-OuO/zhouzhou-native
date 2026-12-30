@@ -371,7 +371,11 @@ pub(super) fn sync(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot) {
         render_preview(&draft, &overlay, state_key, now, elapsed);
     });
     // The initial snapshot arrives before the console window is shown.
-    if matches!(ui.get_tab(), 0 | 7) && (ui.window().is_visible() || d.get_scene_key().is_empty()) {
+    if (super::window_active(ui) && super::preview_selected(ui))
+        || (d.get_scene_key().is_empty()
+            && !ui.window().is_minimized()
+            && !ui.window().is_visible())
+    {
         d.invoke_tick_preview(0);
     }
 }
@@ -720,6 +724,32 @@ mod tests {
     fn preview_window() -> ConsoleWindow {
         slint::platform::set_platform(Box::new(PreviewPlatform)).ok();
         ConsoleWindow::new().unwrap()
+    }
+
+    #[test]
+    fn minimized_preview_defers_pushed_frames_until_restore() {
+        let ui = preview_window();
+        ui.set_tab(7);
+        ui.show().unwrap();
+        let draft = ui.global::<OverlayDraft>();
+        let mut view = json!({
+            "state": {"status":"idle", "settings":{"layout":{"panel":{"form":"walkman"}}}},
+            "timers":{}, "serverTime":10000
+        });
+        sync(&ui, &build_snapshot(&view, &SongLibrary::default()));
+        let initial = draft.get_scene_key();
+        assert!(!initial.is_empty());
+        ui.window().set_minimized(true);
+        assert!(!super::super::window_active(&ui));
+        view["state"]["sung"] = json!([{"title":"test"}]);
+        sync(&ui, &build_snapshot(&view, &SongLibrary::default()));
+        assert_eq!(draft.get_scene_key(), initial);
+        ui.window().set_minimized(false);
+        assert!(super::super::window_active(&ui));
+        draft.invoke_tick_preview(1000);
+        assert_ne!(draft.get_scene_key(), initial);
+        ui.hide().unwrap();
+        assert!(!super::super::window_active(&ui));
     }
 
     #[test]

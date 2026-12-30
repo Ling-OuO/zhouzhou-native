@@ -4653,6 +4653,7 @@ dependencies = [
  "i-slint-renderer-software",
  "once_cell",
  "pin-weak",
+ "raw-window-handle",
  "slint-macros",
  "vtable",
 ]
@@ -6774,6 +6775,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "image",
+ "raw-window-handle",
  "serde_json",
  "slint",
  "tokio",

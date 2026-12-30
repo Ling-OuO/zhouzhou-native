@@ -162,7 +162,14 @@ fn detects_raw_data_from_project_root_and_migrates_safely() {
     assert!(report.warnings.is_empty());
     assert_eq!(report.marker.version, 1);
     assert_eq!(report.marker.created_at_utc, "2026-12-29T10:30:30.400Z");
-    assert_eq!(report.backup_dir, target.join("backups/migration-test-1"));
+    // The Windows runner can return an 8.3 alias for the temp directory.
+    assert_eq!(
+        report.backup_dir.canonicalize().unwrap(),
+        target
+            .join("backups/migration-test-1")
+            .canonicalize()
+            .unwrap()
+    );
 
     assert_eq!(
         snapshot_tree(&target.join("backups/migration-test-1/raw")),
@@ -429,7 +436,10 @@ fn configuration_store_round_trips_unknown_fields_and_migration_status() {
     let report = store
         .migrate_from_raw_with_options(&raw, &fixed_options("store-migration", 500))
         .unwrap();
-    assert_eq!(report.target_root, target);
+    assert_eq!(
+        report.target_root.canonicalize().unwrap(),
+        target.canonicalize().unwrap()
+    );
     assert!(matches!(
         store.migration_status().unwrap(),
         MigrationStatus::Migrated(_)

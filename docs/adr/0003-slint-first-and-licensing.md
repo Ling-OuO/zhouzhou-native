@@ -20,7 +20,7 @@ Windows x64 的中文、高 DPI、IME 与资源占用。业务状态通过
 
 - 若项目以 GPLv3 兼容方式发布，可按 Slint 的 **GPL-3.0-only** 路线分发，并按
   GPL 要求提供完整对应源码；这会约束包含 Slint 的整体二进制分发。
-- 当前工程保留 MIT 源码许可并面向桌面原生应用，默认采用 Slint
+- 当前工程自有代码使用 MITNC-1.0并面向桌面原生应用，默认采用 Slint
   **Royalty-free Desktop, Mobile, and Web Applications License 2.0**。
   该路线允许与桌面应用结合，但必须在顶层可进入的 About 界面显示 `AboutSlint`
   组件；若没有 About 界面，则须在启动画面显示，或采用许可允许的公开页面

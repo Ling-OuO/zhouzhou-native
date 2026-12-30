@@ -1117,7 +1117,7 @@ dependencies = [
 [[package]]
 name = "douyin-live-proto"
 version = "0.1.0"
-source = "git+https://github.com/Ling-OuO/douyin-live-sdk?rev=177060e14905bc919387d9fd551bb4b0d5fe0a12#177060e14905bc919387d9fd551bb4b0d5fe0a12"
+source = "git+https://github.com/Ling-OuO/douyin-live-sdk?rev=2f43877cdae9df60dbef4c5b1d719c45b88b68d1#2f43877cdae9df60dbef4c5b1d719c45b88b68d1"
 dependencies = [
  "flate2",
  "prost",
@@ -1129,7 +1129,7 @@ dependencies = [
 [[package]]
 name = "douyin-live-sdk"
 version = "0.1.0"
-source = "git+https://github.com/Ling-OuO/douyin-live-sdk?rev=177060e14905bc919387d9fd551bb4b0d5fe0a12#177060e14905bc919387d9fd551bb4b0d5fe0a12"
+source = "git+https://github.com/Ling-OuO/douyin-live-sdk?rev=2f43877cdae9df60dbef4c5b1d719c45b88b68d1#2f43877cdae9df60dbef4c5b1d719c45b88b68d1"
 dependencies = [
  "async-trait",
  "axum 0.7.9",

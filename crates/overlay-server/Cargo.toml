@@ -2,7 +2,7 @@
 name = "zhouzhou-overlay-server"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 async-stream = "0.3"

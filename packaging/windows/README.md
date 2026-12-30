@@ -101,3 +101,17 @@ the working set in MiB. Two SVG samples must differ while minimized. Leave the w
 - 解决 Dock 图标、站酷字体、装饰与 Slint 署名的阻断项；
 - 原生桌面/OBS/DyHub/迁移实测及性能、长稳报告；
 - 发行包白名单扫描，确认不含用户数据、密钥或开发标记。
+
+## 便携发行包 / Portable release
+
+在干净的 Windows x64 GNU 工作区使用 PowerShell 7 执行以下命令。脚本生成 dist 下的 ZIP 与 SHA-256 校验文件，保留打包后的独立目录用于启动检查。发布前请从解压目录测试启动、OBS 输出和退出。
+
+Run from a clean Windows x64 GNU checkout in PowerShell 7. Test startup, OBS output and shutdown from the extracted ZIP before publishing.
+
+    ./packaging/windows/package-portable.ps1
+
+Cargo 包中缺少的许可文件来自对应版本的上游源码 / Supplemental upstream licenses
+
+- https://github.com/DoumanAsh/clipboard-win/blob/f5c82a7986ab40b61fc11969cdc10a243e73c175/LICENSE
+- https://github.com/nical/lyon/blob/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT
+- https://github.com/DioxusLabs/taffy/blob/0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a/LICENSE

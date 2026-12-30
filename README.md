@@ -1,5 +1,11 @@
 # 舟粥电台 · Windows 原生直播控制台
 
+[下载 Windows x64 便携版 / Download for Windows](https://github.com/Ling-OuO/zhouzhou-native/releases/latest)
+
+完整解压 ZIP，运行 zhouzhou-radio.exe。请保留同目录的 assets 和 legal。首版未签名。
+
+Extract the full ZIP and run zhouzhou-radio.exe. Keep assets and legal next to the executable. This build is unsigned.
+
 ## 项目简介 | Overview
 
 舟粥电台是一个 Rust + Slint 的 Windows 原生直播点歌控制台，围绕主播的实际工作流组织界面和状态。核心链路是直播连接、接收弹幕、识别点歌、规则核查、进入队列、播放与叠层展示、统计与场次归档。
@@ -76,6 +82,14 @@ The repository excludes runtime databases, logs, caches, generated directories, 
 
 ## 文档与许可证 | Documentation and license
 
-更多内容见 docs、packaging/windows 和 THIRD_PARTY_NOTICES.md。自有代码采用 MIT License，第三方资源按各自许可证分发。
+更多内容见 docs、packaging/windows 和 THIRD_PARTY_NOTICES.md。自有代码采用 [MITNC-1.0](LICENSE)，第三方资源按各自许可证分发。
 
-See docs, packaging/windows, and THIRD_PARTY_NOTICES.md for more information. Original code is released under the MIT License, while third-party resources retain their own licenses.
+See docs, packaging/windows, and THIRD_PARTY_NOTICES.md for more information. Original code is released under the [MITNC-1.0](LICENSE), while third-party resources retain their own licenses.
+
+原版代码及兼容资产保留 [1225Sakura 的 MIT 许可](assets/licenses/UPSTREAM-LICENSE)。
+
+Legacy code and compatibility assets retain [1225Sakura’s MIT license](assets/licenses/UPSTREAM-LICENSE).
+
+[MITNC-1.0](https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE)（MIT + NO CLAUDE）适用于本版本的自有部分。再分发须保留版权、许可及第 2 节的排除条款。此前按 MIT 发布的版本仍适用当时的许可。
+
+MIT + NO CLAUDE applies to original work in this revision. Redistributions must preserve the copyright, permission notice and Section 2 exclusion. Earlier MIT releases retain their original terms. Third-party licenses remain unchanged.

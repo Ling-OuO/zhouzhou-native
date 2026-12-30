@@ -2041,7 +2041,7 @@
                                     SectionTitle { text: "关于与许可"; }
                                     Label { text: "舟粥电台 · Windows 原生版"; }
                                     Hint {
-                                        text: "本应用使用 Rust、Tokio、Axum、SQLite、Slint 和 windows-rs。Slint 提供 GPLv3 和 Slint Royalty-free 许可。字体、图标、叠层素材及第三方依赖的许可与归属详见安装包中的 THIRD_PARTY_NOTICES 和 licenses 目录。";
+                                        text: "自有代码采用 MITNC-1.0（MIT + NO CLAUDE），旧版代码保留 MIT 许可。界面使用 Slint Royalty-free 2.0。完整声明见发行包 legal 和 assets/licenses 目录。";
                                         wrap: word-wrap;
                                     }
                                     AboutSlint { height: 112px; }

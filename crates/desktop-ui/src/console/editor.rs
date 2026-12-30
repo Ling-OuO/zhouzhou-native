@@ -47,9 +47,9 @@ fn color(text: &str) -> Option<Color> {
 fn sticker(value: &Value) -> Sticker {
     let file = value["img"].as_str().unwrap_or_default();
     let title = match file {
-        "heart.png" => "波点爱心",
-        "star.png" => "绿色星星",
-        "crown.png" => "银色皇冠",
+        "heart.png" => "爱心",
+        "star.png" => "星星",
+        "crown.png" => "皇冠",
         "note.png" => "音符",
         other => other,
     };

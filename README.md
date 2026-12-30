@@ -1,6 +1,6 @@
 # 舟粥电台 · Windows 原生直播控制台
 
-[下载 Windows x64 便携版 / Download for Windows](https://github.com/Ling-OuO/zhouzhou-native/releases/latest)
+[快速上手](快速上手.md) · [详细指南](docs/USER_GUIDE.md) · [下载 Windows x64 便携版 / Download for Windows](https://github.com/Ling-OuO/zhouzhou-native/releases/latest)
 
 完整解压 ZIP，运行 zhouzhou-radio.exe。请保留同目录的 assets 和 legal。首版未签名。
 

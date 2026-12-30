@@ -42,8 +42,9 @@ jobs:
         run: cargo test --locked --workspace --all-targets
 
       - name: Build release
-        run: cargo build --locked --workspace --release
-
+        run: |
+          $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=/user", "--remap-path-prefix=$PWD=/src") -join [char]31
+          cargo build --locked --workspace --release
       - name: Upload development binaries
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
@@ -56,5 +57,6 @@ jobs:
             assets/fonts/
             assets/licenses/
             crates/desktop-ui/src/icons/LICENSE
+            LICENSE
             THIRD_PARTY_NOTICES.md
           retention-days: 7

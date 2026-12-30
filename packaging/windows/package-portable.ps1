@@ -20,8 +20,11 @@ try {
     $legal = Join-Path $root 'legal'
     New-Item -ItemType Directory -Path $legal,"$root/assets/fonts" -Force | Out-Null
     Copy-Item target/release/zhouzhou-radio.exe $root
-    Copy-Item LICENSE,THIRD_PARTY_NOTICES.md,docs/KNOWN_ISSUES.md $legal
-    Copy-Item docs/USER_GUIDE.md,README.md $root
+    Copy-Item LICENSE,THIRD_PARTY_NOTICES.md $legal
+    Copy-Item README.md,快速上手.md $root
+    New-Item -ItemType Directory "$root/docs" | Out-Null
+    Copy-Item docs/USER_GUIDE.md,docs/KNOWN_ISSUES.md "$root/docs"
+    Copy-Item LICENSE,THIRD_PARTY_NOTICES.md $root
     Copy-Item crates/desktop-ui/src/icons/LICENSE "$legal/Lucide-LICENSE.txt"
     Copy-Item assets/licenses "$root/assets/" -Recurse
     Copy-Item assets/fonts/manifest.json "$root/assets/fonts/"

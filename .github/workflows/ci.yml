@@ -21,6 +21,26 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Validate packaging scripts
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($file in @(Get-ChildItem -LiteralPath packaging/windows -Filter *.ps1 | Sort-Object Name)) {
+            $tokens = $null
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              $file.FullName, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors.Count -gt 0) {
+              $failed = $true
+              foreach ($parseError in $parseErrors) {
+                Write-Host "$($file.Name):$($parseError.Extent.StartLineNumber): $($parseError.Message)"
+              }
+            }
+          }
+          if ($failed) {
+            throw 'PowerShell syntax validation failed.'
+          }
+
       - name: Install stable Rust (MSVC)
         uses: dtolnay/rust-toolchain@stable
         with:

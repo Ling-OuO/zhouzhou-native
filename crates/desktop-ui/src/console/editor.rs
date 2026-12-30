@@ -727,6 +727,24 @@ mod tests {
     }
 
     #[test]
+    fn preview_animates_only_on_overlay_editor_page() {
+        let ui = preview_window();
+        ui.set_tab(0);
+        ui.set_dock_tab(0);
+        assert!(!super::super::preview_selected(&ui));
+        assert!(!super::super::preview_animating(&ui));
+        ui.set_dock_tab(2);
+        assert!(super::super::preview_selected(&ui));
+        assert!(!super::super::preview_animating(&ui));
+        ui.set_tab(7);
+        assert!(super::super::preview_selected(&ui));
+        assert!(super::super::preview_animating(&ui));
+        ui.set_tab(2);
+        assert!(!super::super::preview_selected(&ui));
+        assert!(!super::super::preview_animating(&ui));
+    }
+
+    #[test]
     fn minimized_preview_defers_pushed_frames_until_restore() {
         let ui = preview_window();
         ui.set_tab(7);

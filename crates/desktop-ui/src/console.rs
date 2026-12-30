@@ -102,6 +102,12 @@ fn preview_selected(ui: &ConsoleWindow) -> bool {
     ui.get_tab() == 7 || (ui.get_tab() == 0 && ui.get_dock_tab() == 2)
 }
 
+/// Only the overlay editor page animates the preview at 16 ms.
+/// The dock's small preview renders when opened and on state changes, not continuously.
+fn preview_animating(ui: &ConsoleWindow) -> bool {
+    ui.get_tab() == 7
+}
+
 fn update_progress(ui: &ConsoleWindow, ms: i64) {
     let duration = ui.get_duration_ms();
     ui.set_song_progress(if duration > 0. {
@@ -175,6 +181,8 @@ impl ConsoleApp {
         let weak_timer = Rc::downgrade(&timer);
         let timer_ui = ui.as_weak();
         let timer_bridge = Arc::clone(&bridge);
+        let preview_shown = Rc::new(Cell::new(false));
+        let timer_preview_shown = Rc::clone(&preview_shown);
         let poll = observer.is_none();
         timer.start(
             slint::TimerMode::Repeated,
@@ -182,8 +190,8 @@ impl ConsoleApp {
             move || {
                 if let Some(ui) = timer_ui.upgrade() {
                     let active = window_active(&ui);
-                    let preview = active && preview_selected(&ui);
-                    let interval = Duration::from_millis(if preview { 16 } else { 100 });
+                    let animating = active && preview_animating(&ui);
+                    let interval = Duration::from_millis(if animating { 16 } else { 100 });
                     if let Some(timer) = weak_timer.upgrade() {
                         if timer.interval() != interval {
                             timer.set_interval(interval);
@@ -191,6 +199,7 @@ impl ConsoleApp {
                     }
                     // Time is anchored to Instant, so restoring needs no catch-up frames.
                     if !active {
+                        timer_preview_shown.set(false);
                         return;
                     }
                     if poll {
@@ -203,10 +212,12 @@ impl ConsoleApp {
                     {
                         paint_clock(&ui, base, i64::from(elapsed));
                     }
-                    if !poll && preview {
+                    let preview = preview_selected(&ui);
+                    if !poll && (animating || (preview && !timer_preview_shown.get())) {
                         ui.global::<generated::OverlayDraft>()
                             .invoke_tick_preview(elapsed);
                     }
+                    timer_preview_shown.set(preview);
                     let warning = timer_bridge.hotkey_warning().unwrap_or_default();
                     if ui.get_hotkey_warning() != warning {
                         ui.set_hotkey_warning(warning.into());

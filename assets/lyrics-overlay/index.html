@@ -8,52 +8,54 @@
   <title>舟粥电台 · 歌词叠层</title>
   <link rel="stylesheet" href="./lyrics.css">
 </head>
-<body>
+<body data-preset="amll_like">
   <div id="app" class="lyrics-overlay">
-    <div class="backdrop" aria-hidden="true"></div>
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true">♪</span>
-        <span>舟粥电台</span>
-        <span class="brand-sub">LYRICS OVERLAY</span>
-      </div>
-      <div id="status-pill" class="status-pill" data-status="idle">等待点歌</div>
-    </header>
+    <div class="backdrop" aria-hidden="true">
+      <div class="backdrop-cover" id="backdrop-cover"></div>
+    </div>
 
-    <main class="layout">
-      <section class="song-card" aria-label="当前歌曲">
-        <div class="eyebrow" id="song-eyebrow">NOW SINGING</div>
-        <h1 id="song-title">等待点歌</h1>
-        <p id="song-artist" class="artist">—</p>
-        <div class="meta-row">
-          <span id="duration-badge" class="meta-pill">时长未知</span>
-          <span id="duration-source" class="meta-pill subtle">来源：未知</span>
+    <header class="now-playing" id="now-playing" data-amll-role="now-playing">
+      <div class="cover" id="song-cover" data-amll-role="cover" aria-hidden="true">
+        <span class="cover-note">♪</span>
+      </div>
+      <div class="now-meta">
+        <div class="now-topline">
+          <span id="song-eyebrow" class="eyebrow" data-amll-role="eyebrow">UP NEXT</span>
+          <span id="status-pill" class="status-pill" data-status="idle" data-amll-role="status">等待点歌</span>
         </div>
-        <div class="progress-wrap" id="progress-wrap">
+        <h1 id="song-title" data-amll-role="song-title">等待点歌</h1>
+        <p id="song-artist" class="artist" data-amll-role="artist">—</p>
+        <div class="progress-wrap" id="progress-wrap" data-amll-role="progress">
           <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
           <div class="time-row">
-            <span id="time-current">0:00</span>
+            <span id="time-current">00:00</span>
             <span id="time-total">时长未知</span>
           </div>
         </div>
+      </div>
+      <div class="now-extra">
+        <div class="meta-row">
+          <span id="duration-badge" class="meta-pill" data-amll-role="duration">时长未知</span>
+          <span id="duration-source" class="meta-pill subtle" data-amll-role="duration-source">来源：未知</span>
+        </div>
         <div class="source-row">
-          <span id="lyrics-source" class="source-badge" hidden></span>
+          <span id="lyrics-source" class="source-badge" data-amll-role="lyrics-source" hidden></span>
           <span id="queue-info" class="queue-info"></span>
         </div>
         <div id="play-state-note" class="play-state-note" hidden></div>
-      </section>
+      </div>
+    </header>
 
-      <section class="lyrics-panel" aria-label="歌词">
-        <div id="empty-state" class="empty-state">
-          <div class="empty-icon" aria-hidden="true">♪</div>
-          <div id="empty-title" class="empty-title">正在准备歌词…</div>
-          <div id="empty-detail" class="empty-detail"></div>
-          <button id="retry-button" class="retry-button" type="button" hidden>重新查找歌词</button>
-        </div>
-        <div id="lyrics-viewport" class="lyrics-viewport" hidden>
-          <div id="lyrics-track" class="lyrics-track"></div>
-        </div>
-      </section>
+    <main class="lyrics-panel" id="lyrics-panel" data-amll-role="lyrics-panel" aria-label="歌词">
+      <div id="empty-state" class="empty-state" data-amll-role="empty-state">
+        <div class="empty-icon" aria-hidden="true">♪</div>
+        <div id="empty-title" class="empty-title">正在准备歌词…</div>
+        <div id="empty-detail" class="empty-detail"></div>
+        <button id="retry-button" class="retry-button" type="button" hidden>重新查找歌词</button>
+      </div>
+      <div id="lyrics-viewport" class="lyrics-viewport" data-amll-role="lyrics-viewport" hidden>
+        <div id="lyrics-track" class="lyrics-track" data-amll-role="lyrics-track"></div>
+      </div>
     </main>
   </div>
   <script type="module" src="./lyrics.js"></script>

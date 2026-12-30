@@ -41,6 +41,9 @@ jobs:
             throw 'PowerShell syntax validation failed.'
           }
 
+      - name: Test lyrics overlay presets
+        run: node tests/lyrics-overlay/presets.test.mjs
+
       - name: Install stable Rust (MSVC)
         uses: dtolnay/rust-toolchain@stable
         with:

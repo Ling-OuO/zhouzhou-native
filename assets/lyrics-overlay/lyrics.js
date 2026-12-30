@@ -1,12 +1,31 @@
+import {
+  DEFAULT_PRESET,
+  applyPreset,
+  derivePlayback,
+  displayStatus,
+  estimateTextUnits,
+  fitLineScale,
+  formatMs,
+  lineProgress,
+  parseOverlayOptions,
+  resolveDuration,
+  resolvePresetConfig,
+  songTitle,
+  wordProgress,
+} from './overlay-presets.js';
+
 const $ = (id) => document.getElementById(id);
-const params = new URLSearchParams(location.search);
-if (params.get('preview') === '1') document.body.classList.add('preview');
+const options = parseOverlayOptions(location.search);
+if (options.preview) document.body.classList.add('preview');
+document.body.dataset.preset = options.preset || DEFAULT_PRESET;
 
 const els = {
   status: $('status-pill'),
   eyebrow: $('song-eyebrow'),
   title: $('song-title'),
   artist: $('song-artist'),
+  cover: $('song-cover'),
+  backdropCover: $('backdrop-cover'),
   durationBadge: $('duration-badge'),
   durationSource: $('duration-source'),
   progressWrap: $('progress-wrap'),
@@ -36,16 +55,7 @@ let scrolledLine = -2;
 let rafId = 0;
 let lastPaintAt = 0;
 let requestKey = '';
-
-const STATUS_LABELS = {
-  idle: '等待点歌',
-  singing: '演唱中',
-  paused: '已暂停',
-  queued: '已入队 · 等待开唱',
-  break: '休息中',
-  ended: '已结束',
-  prestream: '未开播',
-};
+let lastCoverUrl = null;
 
 const SOURCE_LABELS = {
   netease: '网易云音乐',
@@ -57,17 +67,6 @@ const SOURCE_LABELS = {
 
 function setText(element, text) {
   if (element && element.textContent !== text) element.textContent = text;
-}
-
-function formatMs(ms) {
-  const totalSeconds = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  if (hours > 0) {
-    return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
-  }
-  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
 function nowMs() {
@@ -89,51 +88,8 @@ function currentSongKey(state) {
   return `${current.itemId || ''}|${current.songId || ''}|${current.title || ''}|${current.value || ''}`;
 }
 
-function derivePlayback(state, now) {
-  if (!state) return { songMs: 0, singing: false, paused: false, started: false };
-  let effectiveNow = now;
-  if (state.endedAt && effectiveNow > state.endedAt) effectiveNow = state.endedAt;
-  const song = state.song || {};
-  let songMs = 0;
-  if (song.startedAt != null) {
-    const end = song.pauseStart ?? effectiveNow;
-    songMs = Math.max(0, end - song.startedAt - Number(song.pausedAcc || 0));
-  }
-  const singing = state.status === 'singing' && !state.endedAt;
-  const paused = state.status === 'break' && state.break?.resumeTo === 'singing' && !state.endedAt;
-  const started = singing || paused;
-  return { songMs: started ? songMs : 0, singing, paused, started };
-}
-
-function displayStatus(state) {
-  if (!state) return { key: 'idle', label: STATUS_LABELS.idle };
-  if (!state.startedAt) return { key: 'prestream', label: STATUS_LABELS.prestream };
-  if (state.endedAt) return { key: 'ended', label: STATUS_LABELS.ended };
-  if (state.status === 'singing') return { key: 'singing', label: STATUS_LABELS.singing };
-  if (state.status === 'break') {
-    if (state.break?.resumeTo === 'singing') return { key: 'paused', label: STATUS_LABELS.paused };
-    return { key: 'break', label: STATUS_LABELS.break };
-  }
-  if (state.current) return { key: 'queued', label: STATUS_LABELS.queued };
-  return { key: 'idle', label: STATUS_LABELS.idle };
-}
-
-function songTitle(item) {
-  if (!item) return '等待点歌';
-  if (item.kind === 'blindbox' && !item.songId) return `盲盒 · ${item.value || '待揭晓'}`;
-  return item.title || item.value || '等待点歌';
-}
-
 function resolvedDuration() {
-  const duration = lookup?.duration;
-  if (duration && Number.isFinite(Number(duration.durationMs)) && Number(duration.durationMs) > 0) {
-    return { ms: Number(duration.durationMs), source: duration.source || 'unknown', status: duration.status || 'known' };
-  }
-  const current = currentItem();
-  if (current && Number.isFinite(Number(current.durationMs)) && Number(current.durationMs) > 0) {
-    return { ms: Number(current.durationMs), source: current.durationSource || 'library', status: 'known' };
-  }
-  return { ms: null, source: duration?.source || 'unknown', status: duration?.status || 'unknown', note: duration?.note || '' };
+  return resolveDuration(lookup, currentItem());
 }
 
 function artistText(item) {
@@ -144,6 +100,36 @@ function artistText(item) {
   return '—';
 }
 
+function safeCoverUrl(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!/^(https?:\/\/|\/|data:image\/)/.test(trimmed)) return '';
+  return trimmed.replace(/["\\\r\n]/g, '');
+}
+
+function renderCover(current) {
+  if (!els.cover) return;
+  const url = safeCoverUrl(current?.cover);
+  if (url === lastCoverUrl) return;
+  lastCoverUrl = url;
+  if (url) {
+    const cssUrl = `url("${url}")`;
+    els.cover.style.backgroundImage = cssUrl;
+    els.cover.classList.add('has-image');
+    if (els.backdropCover) {
+      els.backdropCover.style.setProperty('--ly-cover-image', cssUrl);
+      els.backdropCover.classList.add('has-image');
+    }
+  } else {
+    els.cover.style.backgroundImage = '';
+    els.cover.classList.remove('has-image');
+    if (els.backdropCover) {
+      els.backdropCover.style.removeProperty('--ly-cover-image');
+      els.backdropCover.classList.remove('has-image');
+    }
+  }
+}
+
 function renderSongCard(state) {
   const current = state?.current || null;
   const status = displayStatus(state);
@@ -152,23 +138,24 @@ function renderSongCard(state) {
   setText(els.eyebrow, status.key === 'singing' || status.key === 'paused' ? 'NOW SINGING' : 'UP NEXT');
   setText(els.title, songTitle(current));
   setText(els.artist, artistText(current));
+  renderCover(current);
 
   const duration = resolvedDuration();
   if (duration.ms) {
-    els.durationBadge.textContent = `时长 ${formatMs(duration.ms)}`;
-    els.timeTotal.textContent = formatMs(duration.ms);
+    setText(els.durationBadge, `时长 ${formatMs(duration.ms)}`);
+    setText(els.timeTotal, formatMs(duration.ms));
     els.progressWrap.classList.remove('unknown');
   } else {
-    els.durationBadge.textContent = '时长未知';
-    els.timeTotal.textContent = '时长未知';
+    setText(els.durationBadge, '时长未知');
+    setText(els.timeTotal, '时长未知');
     els.progressWrap.classList.add('unknown');
   }
-  els.durationSource.textContent = `来源：${sourceLabel(duration.source)}`;
+  setText(els.durationSource, `来源：${sourceLabel(duration.source)}`);
 
   const queue = Array.isArray(state?.queue) ? state.queue : [];
   const currentIndex = current ? queue.findIndex((item) => item.itemId === current.itemId) : -1;
   const upcoming = currentIndex >= 0 ? Math.max(0, queue.length - currentIndex - 1) : queue.length;
-  els.queueInfo.textContent = current ? `队列还有 ${upcoming} 首` : '';
+  setText(els.queueInfo, current ? `队列还有 ${upcoming} 首` : '');
 
   let note = '';
   if (current && !status.key.match(/singing|paused/)) {
@@ -188,7 +175,10 @@ function renderSongCard(state) {
     const format = (lyrics.format || '').toUpperCase();
     els.lyricsSource.hidden = false;
     els.lyricsSource.dataset.source = provider;
-    els.lyricsSource.textContent = `${lyrics.provider === 'netease' ? '网易云歌词' : 'AMLL TTML DB'} · ${format || type}${lookup?.cached ? ' · 缓存' : ''}`;
+    setText(
+      els.lyricsSource,
+      `${lyrics.provider === 'netease' ? '网易云歌词' : 'AMLL TTML DB'} · ${format || type}${lookup?.cached ? ' · 缓存' : ''}`,
+    );
   } else {
     els.lyricsSource.hidden = true;
   }
@@ -235,8 +225,10 @@ function buildLineElement(line, index) {
   const element = document.createElement('div');
   element.className = 'lyric-line';
   element.dataset.index = String(index);
+  element.dataset.amllRole = 'lyric-line';
   const main = document.createElement('div');
   main.className = 'line-main';
+  main.dataset.amllRole = 'lyric-main';
   if (Array.isArray(line.words) && line.words.length) {
     for (const word of line.words) {
       const span = document.createElement('span');
@@ -244,6 +236,7 @@ function buildLineElement(line, index) {
       span.textContent = word.text || '';
       span.dataset.start = String(Number(word.startMs) || 0);
       span.dataset.end = String(Number(word.endMs) || 0);
+      span.dataset.amllRole = 'lyric-word';
       main.appendChild(span);
     }
   } else {
@@ -254,15 +247,30 @@ function buildLineElement(line, index) {
     const translation = document.createElement('div');
     translation.className = 'line-translation';
     translation.textContent = line.translation;
+    translation.dataset.amllRole = 'translation';
     element.appendChild(translation);
   }
   if (line.roman) {
     const roman = document.createElement('div');
     roman.className = 'line-roman';
     roman.textContent = line.roman;
+    roman.dataset.amllRole = 'roman';
     element.appendChild(roman);
   }
   return element;
+}
+
+function fitLines() {
+  if (!lineElements.length) return;
+  const width = els.viewport.clientWidth || window.innerWidth || 1080;
+  for (let index = 0; index < lineElements.length; index += 1) {
+    const element = lineElements[index];
+    const text = lines[index]?.text || element.querySelector('.line-main')?.textContent || '';
+    const fit = fitLineScale(estimateTextUnits(text), width);
+    element.dataset.fit = fit.level;
+    element.style.setProperty('--ly-line-scale', String(fit.scale));
+  }
+  scrolledLine = -2;
 }
 
 function renderLyrics() {
@@ -298,6 +306,7 @@ function renderLyrics() {
   lineElements = Array.from(els.track.children);
   activeLine = -1;
   scrolledLine = -2;
+  fitLines();
   paint(true);
 }
 
@@ -320,7 +329,9 @@ function scrollToLine(index) {
   const element = lineElements[index];
   const viewportHeight = els.viewport.clientHeight;
   const maxScroll = Math.max(0, els.track.scrollHeight - viewportHeight);
-  const raw = element.offsetTop - viewportHeight * 0.4 + element.offsetHeight * 0.5;
+  const styles = getComputedStyle(els.viewport);
+  const focus = Number.parseFloat(styles.getPropertyValue('--ly-focus-ratio')) || 0.46;
+  const raw = element.offsetTop - viewportHeight * focus + element.offsetHeight * 0.5;
   const target = Math.max(0, Math.min(maxScroll, raw));
   els.track.style.transform = `translate3d(0, ${-target}px, 0)`;
 }
@@ -340,6 +351,8 @@ function updateWordClasses(lineIndex, songMs) {
       word.classList.remove('past', 'active', 'upcoming');
       word.classList.add(state);
     }
+    const progress = state === 'past' ? 100 : state === 'active' ? wordProgress({ startMs: start, endMs: end }, songMs) : 0;
+    word.style.setProperty('--ly-word-progress', `${progress.toFixed(1)}%`);
   }
 }
 
@@ -359,13 +372,21 @@ function paint(force = false) {
     activeLine = nextActive;
     for (let index = 0; index < lineElements.length; index += 1) {
       const element = lineElements[index];
-      element.classList.toggle('active', index === activeLine);
+      const isActive = index === activeLine;
+      element.classList.toggle('active', isActive);
       element.classList.toggle('past', activeLine >= 0 && index < activeLine);
       element.classList.toggle('near', Math.abs(index - activeLine) === 1 || (activeLine < 0 && index < 3));
+      if (!isActive) element.style.setProperty('--ly-line-progress', '0%');
     }
     scrollToLine(activeLine >= 0 ? activeLine : 0);
   }
-  if (activeLine >= 0) updateWordClasses(activeLine, playback.songMs);
+  if (activeLine >= 0) {
+    updateWordClasses(activeLine, playback.songMs);
+    const activeElement = lineElements[activeLine];
+    if (activeElement) {
+      activeElement.style.setProperty('--ly-line-progress', `${lineProgress(lines[activeLine], playback.songMs).toFixed(1)}%`);
+    }
+  }
 }
 
 function scheduleFrame() {
@@ -445,6 +466,29 @@ function updateView(nextView) {
   }
 }
 
+async function loadPresetConfig() {
+  for (const url of ['/lyrics/config', './presets.json']) {
+    try {
+      const response = await fetch(url, { cache: 'no-store' });
+      if (!response.ok) continue;
+      const config = await response.json();
+      if (config && Array.isArray(config.presets)) return config;
+    } catch {
+      // Fall through to the static config or the CSS preset defaults.
+    }
+  }
+  return null;
+}
+
+async function setupPreset() {
+  const config = await loadPresetConfig();
+  const resolved = resolvePresetConfig(config, options.preset);
+  applyPreset(document.body, resolved.preset, { accent: options.accent });
+  document.body.dataset.preset = resolved.preset.id;
+  scrolledLine = -2;
+  scrollToLine(activeLine >= 0 ? activeLine : 0);
+}
+
 async function fallbackState() {
   if (view) return;
   try {
@@ -484,10 +528,11 @@ document.addEventListener('visibilitychange', () => {
 });
 
 window.addEventListener('resize', () => {
-  scrolledLine = -2;
+  fitLines();
   scrollToLine(activeLine >= 0 ? activeLine : 0);
 });
 
+setupPreset();
 fallbackState();
 connect();
 renderSongCard(null);

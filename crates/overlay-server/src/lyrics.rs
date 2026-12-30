@@ -10,6 +10,19 @@ use zhouzhou_lyrics_provider::{LyricsLookup, SongMetadata, SongQuery};
 
 use crate::{now_ms, ServerContext};
 
+const PRESETS_CONFIG: &str = include_str!("../../../assets/lyrics-overlay/presets.json");
+
+pub(crate) async fn lyrics_config() -> Response {
+    match serde_json::from_str::<Value>(PRESETS_CONFIG) {
+        Ok(config) => Json(config).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": "invalid lyrics presets config"})),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LyricsQuery {

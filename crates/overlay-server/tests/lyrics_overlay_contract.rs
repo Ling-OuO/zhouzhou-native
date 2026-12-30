@@ -307,3 +307,181 @@ async fn lyrics_lookup_and_new_overlay_routes_preserve_legacy_overlay() {
     assert_eq!(status, StatusCode::OK);
     assert!(old_html.contains("walkman-svg"));
 }
+
+#[tokio::test]
+async fn lyrics_overlay_presets_config_and_assets_contract() {
+    let app = test_app();
+    let presets = ["amll_like", "clean_transparent", "ktv_glow", "soft_neon"];
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(Method::GET, "/lyrics/config", Body::empty()))
+        .await
+        .unwrap();
+    let (status, config) = response_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(config["defaultPreset"], "amll_like");
+    let configured = config["presets"].as_array().unwrap();
+    let ids: Vec<&str> = configured
+        .iter()
+        .map(|preset| preset["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, presets);
+    for preset in configured {
+        let id = preset["id"].as_str().unwrap();
+        assert!(preset["label"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()));
+        assert!(preset["description"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()));
+        let variables = preset["variables"].as_object().unwrap();
+        for key in [
+            "--ly-font-size",
+            "--ly-align",
+            "--ly-active-scale",
+            "--ly-accent",
+            "--ly-accent-2",
+            "--ly-glow-color",
+            "--ly-stroke-width",
+            "--ly-panel-bg",
+            "--ly-card-bg",
+            "--ly-fade-top",
+            "--ly-fade-bottom",
+            "--ly-safe-x",
+            "--ly-progress-color",
+            "--ly-focus-ratio",
+            "--ly-ktv-base",
+            "--ly-ktv-fill",
+        ] {
+            assert!(
+                variables
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty()),
+                "preset {id} is missing variable {key}"
+            );
+        }
+    }
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/lyrics-overlay/presets.json",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    let (status, static_config) = response_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(static_config["defaultPreset"], "amll_like");
+    assert_eq!(static_config["presets"].as_array().unwrap().len(), 4);
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/lyrics-overlay/lyrics.css",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    let (status, css) = response_text(response).await;
+    assert_eq!(status, StatusCode::OK);
+    for id in presets {
+        assert!(
+            css.contains(&format!("body[data-preset=\"{id}\"]")),
+            "css missing preset block {id}"
+        );
+    }
+    assert!(css.contains("data-amll-role"));
+    assert!(css.contains("calc(var(--ly-font-size) * var(--ly-line-scale, 1))"));
+    assert!(css.contains("overflow-wrap: anywhere"));
+    assert!(css.contains("white-space: pre-wrap"));
+    assert!(css.contains("--ly-line-progress"));
+    assert!(css.contains("--ly-word-progress"));
+    assert!(css.contains("-webkit-text-stroke"));
+    assert!(css.contains("@media (max-aspect-ratio: 1/1)"));
+    assert!(css.contains("prefers-reduced-motion"));
+    assert!(!css.contains("color-mix("));
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/lyrics-overlay/index.html",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    let (status, html) = response_text(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("data-preset=\"amll_like\""));
+    for role in [
+        "now-playing",
+        "cover",
+        "song-title",
+        "artist",
+        "progress",
+        "lyrics-panel",
+        "lyrics-track",
+        "empty-state",
+    ] {
+        assert!(
+            html.contains(&format!("data-amll-role=\"{role}\"")),
+            "html missing data-amll-role={role}"
+        );
+    }
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/lyrics-overlay/lyrics.js",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    let (status, js) = response_text(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(js.contains("overlay-presets.js"));
+    assert!(js.contains("/lyrics/config"));
+    assert!(js.contains("dataset.amllRole"));
+    assert!(js.contains("fitLines"));
+    assert!(js.contains("lineProgress"));
+    assert!(js.contains("时长未知"));
+    assert!(!js.contains("240000"));
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            "/lyrics-overlay/overlay-presets.js",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    let (status, module) = response_text(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(module.contains("export function parseOverlayOptions"));
+    assert!(module.contains("export function fitLineScale"));
+    assert!(module.contains("export function derivePlayback"));
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(Method::GET, "/overlay/index.html", Body::empty()))
+        .await
+        .unwrap();
+    let (status, old_html) = response_text(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(old_html.contains("walkman-svg"));
+    assert!(!old_html.contains("lyrics-overlay"));
+}

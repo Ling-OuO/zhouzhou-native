@@ -128,6 +128,25 @@ OBS 不是本项目组件，需单独安装。当前工程不会安装、启动�
   打开歌词叠层时会在匹配成功后写回真实 metadata。
 - 拿不到歌词时叠层会显示明确空态与“重试”按钮，同时仍显示当前歌曲。
 
+#### 3.1.1 预设模板（默认 `amll_like`）
+
+新叠层支持 4 套可切换预设，通过 URL 参数 `?preset=` 选择，旧版 `/overlay`
+不受影响：
+
+| 预设 | 地址示例 | 适用场景 |
+| --- | --- | --- |
+| `amll_like`（默认） | `/lyrics-overlay` | 当前行居中聚焦、逐词扫过高亮、翻译/音译与封面渐变背景 |
+| `clean_transparent` | `/lyrics-overlay?preset=clean_transparent` | 顶部透明、底部轻微黑色渐变、安全边距，直接叠在直播画面上 |
+| `ktv_glow` | `/lyrics-overlay?preset=ktv_glow` | 当前行按真实进度扫光、描边与柔光，可加 `&accent=%23ff4fa3` 换主色 |
+| `soft_neon` | `/lyrics-overlay?preset=soft_neon` | 圆角玻璃卡片与柔和双色光晕，信息克制 |
+
+普通浏览器预览可在任意地址后加 `&preview=1`（或 `?preview=1`）。预设由
+`assets/lyrics-overlay/presets.json` 配置（服务端 `GET /lyrics/config` 返回同一份
+配置），所有颜色、字号、透明度、描边/柔光、面板、安全边距与进度条均由
+`--ly-*` CSS 变量驱动；元素带 `data-amll-role` 稳定钩子，方便自定义 CSS。
+长句会自动缩小（`--ly-line-scale`）并在仍超长时换行，不会溢出画面。
+详细变量与测试命令见 `assets/lyrics-overlay/README.md`。
+
 ## 4. 弹幕输入
 
 ### 4.1 DyHub（可选外部组件）

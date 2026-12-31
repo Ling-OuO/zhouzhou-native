@@ -59,6 +59,9 @@ impl Default for NetEaseEndpoints {
 pub struct ProviderConfig {
     pub request_timeout: Duration,
     pub lookup_budget: Duration,
+    pub retry_max_attempts: usize,
+    pub retry_base_delay: Duration,
+    pub retry_max_delay: Duration,
     pub cache_ttl: Duration,
     pub miss_cache_ttl: Duration,
     pub cache_capacity: usize,
@@ -77,6 +80,9 @@ impl Default for ProviderConfig {
         Self {
             request_timeout: Duration::from_secs(4),
             lookup_budget: Duration::from_secs(9),
+            retry_max_attempts: 3,
+            retry_base_delay: Duration::from_millis(200),
+            retry_max_delay: Duration::from_secs(2),
             cache_ttl: Duration::from_secs(6 * 60 * 60),
             miss_cache_ttl: Duration::from_secs(30 * 60),
             cache_capacity: 256,
@@ -119,6 +125,7 @@ pub enum ProviderError {
     Timeout,
     RateLimited,
     NotFound,
+    Http(u16),
     Unavailable(String),
     Invalid(String),
 }
@@ -129,6 +136,9 @@ impl ProviderError {
             Self::Timeout => LyricsStatus::Timeout,
             Self::RateLimited => LyricsStatus::RateLimited,
             Self::NotFound => LyricsStatus::NotFound,
+            Self::Http(408) => LyricsStatus::Timeout,
+            Self::Http(429) => LyricsStatus::RateLimited,
+            Self::Http(_) => LyricsStatus::Unavailable,
             Self::Unavailable(_) => LyricsStatus::Unavailable,
             Self::Invalid(_) => LyricsStatus::Invalid,
         }
@@ -139,7 +149,16 @@ impl ProviderError {
             Self::Timeout => "请求超时".to_string(),
             Self::RateLimited => "请求被限流".to_string(),
             Self::NotFound => "未收录".to_string(),
+            Self::Http(code) => format!("HTTP {code}"),
             Self::Unavailable(message) | Self::Invalid(message) => message.clone(),
+        }
+    }
+
+    fn is_retryable(&self) -> bool {
+        match self {
+            Self::Timeout | Self::RateLimited | Self::Unavailable(_) => true,
+            Self::Http(code) => *code == 408 || *code == 429 || (500..=599).contains(code),
+            Self::NotFound | Self::Invalid(_) => false,
         }
     }
 }
@@ -250,6 +269,16 @@ struct AmllHit {
     raw_lyric_file: Option<String>,
 }
 
+struct FetchOptions<'a> {
+    url: &'a str,
+    limiter: &'a RateLimiter,
+    accept_json: bool,
+    referer: Option<&'a str>,
+    deadline: Instant,
+    stage: &'a str,
+    provider: &'a str,
+}
+
 pub struct ResolvedLyricsProvider {
     config: ProviderConfig,
     client: reqwest::Client,
@@ -314,7 +343,10 @@ impl ResolvedLyricsProvider {
         let mut raw_lyric_file: Option<String> = None;
 
         if let Some(id) = track_id.clone() {
-            match self.fetch_netease_detail(&id, deadline).await {
+            match self
+                .fetch_netease_detail(&id, deadline, &mut attempts)
+                .await
+            {
                 Ok(found) => {
                     attempts.push(attempt(
                         "metadata",
@@ -336,7 +368,7 @@ impl ResolvedLyricsProvider {
                 }
             }
         } else {
-            let search = self.search_netease(query, deadline).await;
+            let search = self.search_netease(query, deadline, &mut attempts).await;
             match search {
                 Ok(Some(found)) => {
                     track_id = Some(found.track_id.clone());
@@ -371,7 +403,7 @@ impl ResolvedLyricsProvider {
         }
 
         if metadata.is_none() && track_id.is_none() && self.config.amll_search.is_some() {
-            match self.search_amll(query, deadline).await {
+            match self.search_amll(query, deadline, &mut attempts).await {
                 Ok(Some(hit)) => {
                     attempts.push(attempt(
                         "metadata",
@@ -426,7 +458,7 @@ impl ResolvedLyricsProvider {
 
         if lyrics.is_none() {
             if let Some(id) = track_id.as_deref() {
-                match self.fetch_netease_lyric(id, deadline).await {
+                match self.fetch_netease_lyric(id, deadline, &mut attempts).await {
                     Ok(document) if !document.lines.is_empty() => {
                         attempts.push(attempt(
                             "lyrics",
@@ -476,6 +508,7 @@ impl ResolvedLyricsProvider {
         &self,
         query: &SongQuery,
         deadline: Instant,
+        attempts: &mut Vec<ProviderAttempt>,
     ) -> Result<Option<SongMetadata>, ProviderError> {
         let title = query.title.trim();
         if title.is_empty() {
@@ -501,11 +534,16 @@ impl ResolvedLyricsProvider {
             );
             match self
                 .get_bytes(
-                    &url,
-                    &self.netease_limiter,
-                    true,
-                    Some("https://music.163.com/"),
-                    deadline,
+                    FetchOptions {
+                        url: &url,
+                        limiter: &self.netease_limiter,
+                        accept_json: true,
+                        referer: Some("https://music.163.com/"),
+                        deadline,
+                        stage: "metadata",
+                        provider: "netease-search",
+                    },
+                    attempts,
                 )
                 .await
             {
@@ -547,6 +585,7 @@ impl ResolvedLyricsProvider {
         &self,
         id: &str,
         deadline: Instant,
+        attempts: &mut Vec<ProviderAttempt>,
     ) -> Result<SongMetadata, ProviderError> {
         let url = format!(
             "{}?id={}&ids=%5B{}%5D",
@@ -556,11 +595,16 @@ impl ResolvedLyricsProvider {
         );
         let bytes = self
             .get_bytes(
-                &url,
-                &self.netease_limiter,
-                true,
-                Some("https://music.163.com/"),
-                deadline,
+                FetchOptions {
+                    url: &url,
+                    limiter: &self.netease_limiter,
+                    accept_json: true,
+                    referer: Some("https://music.163.com/"),
+                    deadline,
+                    stage: "metadata",
+                    provider: "netease-detail",
+                },
+                attempts,
             )
             .await?;
         let value: Value = serde_json::from_slice(&bytes)
@@ -577,6 +621,7 @@ impl ResolvedLyricsProvider {
         &self,
         id: &str,
         deadline: Instant,
+        attempts: &mut Vec<ProviderAttempt>,
     ) -> Result<LyricsDocument, ProviderError> {
         let url = format!(
             "{}?id={}&lv=1&kv=1&tv=-1",
@@ -585,11 +630,16 @@ impl ResolvedLyricsProvider {
         );
         let bytes = self
             .get_bytes(
-                &url,
-                &self.netease_limiter,
-                true,
-                Some("https://music.163.com/"),
-                deadline,
+                FetchOptions {
+                    url: &url,
+                    limiter: &self.netease_limiter,
+                    accept_json: true,
+                    referer: Some("https://music.163.com/"),
+                    deadline,
+                    stage: "lyrics",
+                    provider: "netease-lrc",
+                },
+                attempts,
             )
             .await?;
         let value: Value = serde_json::from_slice(&bytes)
@@ -618,6 +668,7 @@ impl ResolvedLyricsProvider {
         &self,
         query: &SongQuery,
         deadline: Instant,
+        attempts: &mut Vec<ProviderAttempt>,
     ) -> Result<Option<AmllHit>, ProviderError> {
         let Some(base) = self.config.amll_search.as_deref() else {
             return Ok(None);
@@ -632,7 +683,18 @@ impl ResolvedLyricsProvider {
         };
         let url = format!("{}?q={}&field=all&limit=20", base, url_encode(&term));
         let bytes = self
-            .get_bytes(&url, &self.amll_limiter, true, None, deadline)
+            .get_bytes(
+                FetchOptions {
+                    url: &url,
+                    limiter: &self.amll_limiter,
+                    accept_json: true,
+                    referer: None,
+                    deadline,
+                    stage: "metadata",
+                    provider: "amll-hub-search",
+                },
+                attempts,
+            )
             .await?;
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|error| ProviderError::Invalid(error.to_string()))?;
@@ -653,7 +715,18 @@ impl ResolvedLyricsProvider {
         let url = template.replace("{file}", &url_encode(file));
         let started = Instant::now();
         match self
-            .get_bytes(&url, &self.amll_limiter, false, None, deadline)
+            .get_bytes(
+                FetchOptions {
+                    url: &url,
+                    limiter: &self.amll_limiter,
+                    accept_json: false,
+                    referer: None,
+                    deadline,
+                    stage: "lyrics",
+                    provider: "amll-ttml-db/raw",
+                },
+                attempts,
+            )
             .await
         {
             Ok(bytes) => {
@@ -713,7 +786,18 @@ impl ResolvedLyricsProvider {
             let provider = format!("amll-ttml-db/{}", source.name);
             let started = Instant::now();
             match self
-                .get_bytes(&url, &self.amll_limiter, false, None, deadline)
+                .get_bytes(
+                    FetchOptions {
+                        url: &url,
+                        limiter: &self.amll_limiter,
+                        accept_json: false,
+                        referer: None,
+                        deadline,
+                        stage: "lyrics",
+                        provider: &provider,
+                    },
+                    attempts,
+                )
                 .await
             {
                 Ok(bytes) => {
@@ -754,23 +838,75 @@ impl ResolvedLyricsProvider {
 
     async fn get_bytes(
         &self,
+        options: FetchOptions<'_>,
+        attempts: &mut Vec<ProviderAttempt>,
+    ) -> Result<Vec<u8>, ProviderError> {
+        let FetchOptions {
+            url,
+            limiter,
+            accept_json,
+            referer,
+            deadline,
+            stage,
+            provider,
+        } = options;
+        let max_attempts = self.config.retry_max_attempts.max(1);
+        let mut attempt_number = 1usize;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ProviderError::Timeout);
+            }
+            limiter.wait().await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ProviderError::Timeout);
+            }
+            let timeout = self.config.request_timeout.min(remaining);
+            let started = Instant::now();
+            match self
+                .get_bytes_once(url, accept_json, referer, timeout)
+                .await
+            {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) => {
+                    let delay = retry_delay(
+                        self.config.retry_base_delay,
+                        self.config.retry_max_delay,
+                        attempt_number,
+                    );
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if error.is_retryable() && attempt_number < max_attempts && remaining > delay {
+                        attempts.push(attempt(
+                            stage,
+                            provider,
+                            error.status().as_str(),
+                            Some(format!(
+                                "第 {}/{} 次尝试失败，{}ms 后重试: {}",
+                                attempt_number,
+                                max_attempts,
+                                delay.as_millis(),
+                                error.detail()
+                            )),
+                            elapsed_ms(started),
+                        ));
+                        tokio::time::sleep(delay).await;
+                        attempt_number += 1;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    async fn get_bytes_once(
+        &self,
         url: &str,
-        limiter: &RateLimiter,
         accept_json: bool,
         referer: Option<&str>,
-        deadline: Instant,
+        timeout: Duration,
     ) -> Result<Vec<u8>, ProviderError> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(ProviderError::Timeout);
-        }
-        let timeout = self.config.request_timeout.min(remaining);
-        limiter.wait().await;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(ProviderError::Timeout);
-        }
-        let timeout = timeout.min(remaining);
         let mut request = self.client.get(url).timeout(timeout).header(
             ACCEPT,
             if accept_json {
@@ -790,11 +926,11 @@ impl ResolvedLyricsProvider {
         if status == StatusCode::TOO_MANY_REQUESTS {
             return Err(ProviderError::RateLimited);
         }
+        if status == StatusCode::REQUEST_TIMEOUT {
+            return Err(ProviderError::Timeout);
+        }
         if !status.is_success() {
-            return Err(ProviderError::Unavailable(format!(
-                "HTTP {}",
-                status.as_u16()
-            )));
+            return Err(ProviderError::Http(status.as_u16()));
         }
         if response
             .content_length()
@@ -1131,9 +1267,23 @@ fn attempt(
     }
 }
 
+fn retry_delay(base: Duration, max: Duration, failed_attempt: usize) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let exponent = failed_attempt.saturating_sub(1).min(30) as u32;
+    let multiplier = 1u64 << exponent;
+    let base_ms = base.as_millis().min(u64::MAX as u128) as u64;
+    let max_ms = max.as_millis().min(u64::MAX as u128) as u64;
+    let cap_ms = max_ms.max(base_ms);
+    Duration::from_millis(base_ms.saturating_mul(multiplier).min(cap_ms))
+}
+
 fn map_reqwest_error(error: reqwest::Error) -> ProviderError {
     if error.is_timeout() {
         ProviderError::Timeout
+    } else if error.is_redirect() {
+        ProviderError::Invalid("重定向次数过多".to_string())
     } else {
         ProviderError::Unavailable(error.to_string())
     }
@@ -1161,4 +1311,32 @@ fn url_encode(value: &str) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_delay_grows_exponentially_and_caps() {
+        let base = Duration::from_millis(100);
+        let max = Duration::from_millis(250);
+        assert_eq!(retry_delay(base, max, 1), Duration::from_millis(100));
+        assert_eq!(retry_delay(base, max, 2), Duration::from_millis(200));
+        assert_eq!(retry_delay(base, max, 3), Duration::from_millis(250));
+        assert_eq!(retry_delay(base, max, 10), Duration::from_millis(250));
+        assert_eq!(retry_delay(Duration::ZERO, max, 1), Duration::ZERO);
+    }
+
+    #[test]
+    fn retryable_errors_are_limited_to_transient_failures() {
+        assert!(ProviderError::Timeout.is_retryable());
+        assert!(ProviderError::RateLimited.is_retryable());
+        assert!(ProviderError::Unavailable("network".to_string()).is_retryable());
+        assert!(ProviderError::Http(503).is_retryable());
+        assert!(ProviderError::Http(429).is_retryable());
+        assert!(!ProviderError::NotFound.is_retryable());
+        assert!(!ProviderError::Invalid("bad payload".to_string()).is_retryable());
+        assert!(!ProviderError::Http(400).is_retryable());
+    }
 }

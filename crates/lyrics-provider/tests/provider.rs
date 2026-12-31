@@ -91,6 +91,9 @@ fn test_config(base: &str) -> ProviderConfig {
     ProviderConfig {
         request_timeout: Duration::from_millis(500),
         lookup_budget: Duration::from_secs(2),
+        retry_max_attempts: 3,
+        retry_base_delay: Duration::from_millis(5),
+        retry_max_delay: Duration::from_millis(20),
         cache_ttl: Duration::from_secs(3600),
         miss_cache_ttl: Duration::from_secs(60),
         cache_capacity: 16,
@@ -292,4 +295,147 @@ async fn rejects_wrong_artist_candidates_instead_of_fabricating_a_match() {
     assert!(lookup.lyrics.is_none());
     assert_eq!(lookup.lyrics_status, LyricsStatus::NotFound);
     assert_eq!(lookup.duration.status, DurationStatus::Unknown);
+}
+
+#[tokio::test]
+async fn retries_transient_5xx_with_exponential_backoff_and_attempt_log() {
+    let search_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&search_calls);
+    let (base, _) = spawn_mock(move |path| {
+        if path.starts_with("/search") {
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            if call < 2 {
+                MockResponse::status(503)
+            } else {
+                MockResponse::json(
+                    r#"{"result":{"songs":[{"id":186016,"name":"晴天","duration":270738,"artists":[{"name":"周杰伦"}],"album":{"name":"叶惠美"}}]}}"#,
+                )
+            }
+        } else if path.starts_with("/amll/186016.ttml") {
+            MockResponse::xml(TTML)
+        } else {
+            MockResponse::status(404)
+        }
+    })
+    .await;
+    let provider = ResolvedLyricsProvider::new(test_config(&base)).unwrap();
+    let lookup = provider
+        .lookup(&SongQuery::new("晴天", Some("周杰伦".to_string())))
+        .await;
+    assert_eq!(search_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(lookup.lyrics_status, LyricsStatus::Found);
+    let retries: Vec<_> = lookup
+        .attempts
+        .iter()
+        .filter(|attempt| {
+            attempt.provider == "netease-search"
+                && attempt
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("重试"))
+        })
+        .collect();
+    assert_eq!(retries.len(), 2);
+    assert!(retries[0].detail.as_deref().unwrap().contains("5ms"));
+    assert!(retries[1].detail.as_deref().unwrap().contains("10ms"));
+    assert!(lookup
+        .attempts
+        .iter()
+        .any(|attempt| attempt.provider == "netease-search" && attempt.status == "ok"));
+}
+
+#[tokio::test]
+async fn does_not_retry_not_found_responses() {
+    let (base, count) = spawn_mock(|_| MockResponse::status(404)).await;
+    let provider = ResolvedLyricsProvider::new(test_config(&base)).unwrap();
+    let mut query = SongQuery::new("晴天", Some("周杰伦".to_string()));
+    query.ncm_id = Some("186016".to_string());
+    let lookup = provider.lookup(&query).await;
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        3,
+        "detail, one AMLL source, and lyric fallback are each attempted once"
+    );
+    assert_eq!(lookup.lyrics_status, LyricsStatus::NotFound);
+    assert!(lookup.attempts.iter().all(|attempt| !attempt
+        .detail
+        .as_deref()
+        .is_some_and(|detail| detail.contains("重试"))));
+}
+
+#[tokio::test]
+async fn retries_are_bounded_and_keep_final_failure_attempts() {
+    let detail_calls = Arc::new(AtomicUsize::new(0));
+    let lyric_calls = Arc::new(AtomicUsize::new(0));
+    let detail_counter = Arc::clone(&detail_calls);
+    let lyric_counter = Arc::clone(&lyric_calls);
+    let (base, _) = spawn_mock(move |path| {
+        if path.starts_with("/detail") {
+            detail_counter.fetch_add(1, Ordering::SeqCst);
+            MockResponse::status(503)
+        } else if path.starts_with("/lyric") {
+            lyric_counter.fetch_add(1, Ordering::SeqCst);
+            MockResponse::status(503)
+        } else {
+            MockResponse::status(404)
+        }
+    })
+    .await;
+    let mut config = test_config(&base);
+    config.amll_sources.clear();
+    let provider = ResolvedLyricsProvider::new(config).unwrap();
+    let mut query = SongQuery::new("晴天", Some("周杰伦".to_string()));
+    query.ncm_id = Some("186016".to_string());
+    let lookup = provider.lookup(&query).await;
+    assert_eq!(detail_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(lyric_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(lookup.lyrics_status, LyricsStatus::Unavailable);
+    assert_eq!(lookup.attempts.len(), 6);
+    assert!(lookup.attempts.iter().all(|attempt| attempt.status != "ok"));
+    assert_eq!(
+        lookup
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.status == "unavailable")
+            .count(),
+        6
+    );
+}
+
+#[tokio::test]
+async fn successful_retry_does_not_carry_backoff_to_next_lookup() {
+    let search_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&search_calls);
+    let (base, _) = spawn_mock(move |path| {
+        if path.starts_with("/search") {
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            if call < 2 {
+                MockResponse::status(503)
+            } else {
+                MockResponse::json(
+                    r#"{"result":{"songs":[{"id":186016,"name":"晴天","duration":270738,"artists":[{"name":"周杰伦"}],"album":{"name":"叶惠美"}}]}}"#,
+                )
+            }
+        } else if path.starts_with("/amll/186016.ttml") {
+            MockResponse::xml(TTML)
+        } else {
+            MockResponse::status(404)
+        }
+    })
+    .await;
+    let provider = ResolvedLyricsProvider::new(test_config(&base)).unwrap();
+    let first = provider
+        .lookup(&SongQuery::new("晴天", Some("周杰伦".to_string())))
+        .await;
+    assert_eq!(first.lyrics_status, LyricsStatus::Found);
+    assert_eq!(search_calls.load(Ordering::SeqCst), 3);
+
+    let second = provider.lookup(&SongQuery::new("晴天", None)).await;
+    assert_eq!(second.lyrics_status, LyricsStatus::Found);
+    assert!(!second.cached);
+    assert_eq!(search_calls.load(Ordering::SeqCst), 4);
+    assert!(second.attempts.iter().all(|attempt| !attempt
+        .detail
+        .as_deref()
+        .is_some_and(|detail| detail.contains("重试"))));
 }

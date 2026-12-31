@@ -1,15 +1,89 @@
 use serde_json::{json, Map, Value};
+use zhouzhou_domain::Song;
 
 use crate::{normalize_title, CoreRuntime};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MetadataResolution<'a> {
+    pub song_id: Option<&'a str>,
     pub title: &'a str,
+    pub expected_artist: Option<&'a str>,
     pub artist: Option<&'a str>,
     pub duration_ms: Option<u64>,
     pub duration_source: Option<&'a str>,
     pub metadata_provider: Option<&'a str>,
     pub track_id: Option<&'a str>,
+}
+
+fn normalize_artist(value: &str) -> String {
+    const IGNORED: &[char] = &[
+        '·', '・', '•', ',', '，', '.', '。', '!', '！', '?', '？', '\'', '"', '“', '”', '‘', '’',
+        '(', ')', '（', '）', '[', ']', '【', '】', '-', '—', '_', '~', '～', ':', '：', ';', '；',
+        '/', '\\', '|',
+    ];
+    value
+        .chars()
+        .map(|character| {
+            if ('\u{FF01}'..='\u{FF5E}').contains(&character) {
+                char::from_u32(character as u32 - 0xFEE0).unwrap_or(character)
+            } else {
+                character
+            }
+        })
+        .flat_map(char::to_lowercase)
+        .filter(|character| !character.is_whitespace() && !IGNORED.contains(character))
+        .collect()
+}
+
+fn artist_tokens(value: &str) -> Vec<String> {
+    let mut normalized = value.to_string();
+    for (from, to) in [
+        ("feat.", "&"),
+        ("Feat.", "&"),
+        ("FEAT.", "&"),
+        ("featuring", "&"),
+        ("Featuring", "&"),
+        ("ft.", "&"),
+        ("FT.", "&"),
+        ("×", "&"),
+    ] {
+        normalized = normalized.replace(from, to);
+    }
+    normalized
+        .split(['&', ',', '，', '/', '、', ';', '；', '|'])
+        .map(normalize_artist)
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+fn artist_matches(expected: &str, candidate: &str) -> bool {
+    let expected_normalized = normalize_artist(expected);
+    let candidate_normalized = normalize_artist(candidate);
+    if expected_normalized.is_empty() || candidate_normalized.is_empty() {
+        return false;
+    }
+    if expected_normalized == candidate_normalized {
+        return true;
+    }
+    let candidate_tokens = artist_tokens(candidate);
+    artist_tokens(expected)
+        .iter()
+        .any(|token| candidate_tokens.iter().any(|other| token == other))
+}
+
+fn title_matches(song: &Song, normalized: &str) -> bool {
+    normalize_title(&song.title) == normalized
+        || song
+            .aliases()
+            .any(|alias| normalize_title(alias) == normalized)
+}
+
+fn song_artist(song: &Song) -> &str {
+    song.extra
+        .get("artist")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
 }
 
 pub(crate) fn apply_song_metadata_fields(extra: &mut Map<String, Value>, body: &Value) {
@@ -71,31 +145,105 @@ pub(crate) fn apply_song_metadata_fields(extra: &mut Map<String, Value>, body: &
 }
 
 impl CoreRuntime {
+    pub fn library_song_candidates_by_title(&self, title: &str) -> Vec<&Song> {
+        let normalized = normalize_title(title);
+        if normalized.is_empty() {
+            return Vec::new();
+        }
+        self.library
+            .songs
+            .iter()
+            .filter(|song| title_matches(song, &normalized))
+            .collect()
+    }
+
+    pub fn library_song_candidates(
+        &self,
+        song_id: Option<&str>,
+        title: &str,
+        expected_artist: Option<&str>,
+    ) -> Vec<&Song> {
+        if let Some(song_id) = song_id.map(str::trim).filter(|id| !id.is_empty()) {
+            return self
+                .library
+                .songs
+                .iter()
+                .filter(|song| song.id == song_id)
+                .collect();
+        }
+        let normalized = normalize_title(title);
+        if normalized.is_empty() {
+            return Vec::new();
+        }
+        let Some(expected_artist) = expected_artist
+            .map(str::trim)
+            .filter(|artist| !artist.is_empty())
+        else {
+            return Vec::new();
+        };
+        self.library
+            .songs
+            .iter()
+            .filter(|song| {
+                if !title_matches(song, &normalized) {
+                    return false;
+                }
+                let candidate_artist = song_artist(song);
+                candidate_artist.is_empty() || artist_matches(expected_artist, candidate_artist)
+            })
+            .collect()
+    }
+
+    fn metadata_target_index(&self, resolution: &MetadataResolution<'_>) -> Option<usize> {
+        if let Some(song_id) = resolution
+            .song_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let mut matches = self
+                .library
+                .songs
+                .iter()
+                .enumerate()
+                .filter(|(_, song)| song.id == song_id);
+            let first = matches.next()?;
+            return matches.next().is_none().then_some(first.0);
+        }
+        let normalized = normalize_title(resolution.title);
+        if normalized.is_empty() {
+            return None;
+        }
+        let expected_artist = resolution
+            .expected_artist
+            .map(str::trim)
+            .filter(|artist| !artist.is_empty())?;
+        let mut matches = self.library.songs.iter().enumerate().filter(|(_, song)| {
+            if !title_matches(song, &normalized) {
+                return false;
+            }
+            let candidate_artist = song_artist(song);
+            candidate_artist.is_empty() || artist_matches(expected_artist, candidate_artist)
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first.0)
+    }
+
     pub fn apply_metadata_resolution(
         &mut self,
         resolution: MetadataResolution<'_>,
         now: i64,
     ) -> Result<bool, String> {
+        let Some(index) = self.metadata_target_index(&resolution) else {
+            return Ok(false);
+        };
         let MetadataResolution {
-            title,
             artist,
             duration_ms,
             duration_source,
             metadata_provider,
             track_id,
+            ..
         } = resolution;
-        let normalized = normalize_title(title);
-        if normalized.is_empty() {
-            return Ok(false);
-        }
-        let Some(index) = self.library.songs.iter().position(|song| {
-            normalize_title(&song.title) == normalized
-                || song
-                    .aliases()
-                    .any(|alias| normalize_title(alias) == normalized)
-        }) else {
-            return Ok(false);
-        };
         let mut changed = false;
         {
             let song = &mut self.library.songs[index];
@@ -241,7 +389,9 @@ mod tests {
         let changed = runtime
             .apply_metadata_resolution(
                 MetadataResolution {
+                    song_id: None,
                     title: "晴天",
+                    expected_artist: Some("周杰伦"),
                     artist: Some("周杰伦"),
                     duration_ms: Some(269_000),
                     duration_source: Some("netease"),
@@ -260,7 +410,9 @@ mod tests {
         assert!(!runtime
             .apply_metadata_resolution(
                 MetadataResolution {
+                    song_id: None,
                     title: "晴天",
+                    expected_artist: Some("周杰伦"),
                     artist: Some("周杰伦"),
                     duration_ms: Some(123_000),
                     duration_source: Some("netease"),
@@ -271,5 +423,132 @@ mod tests {
             )
             .unwrap());
         assert_eq!(runtime.library().songs[0].duration_ms(), Some(269_000));
+    }
+
+    #[test]
+    fn ambiguous_same_title_requires_unique_artist_match_and_supports_stable_song_id() {
+        let mut runtime = CoreRuntime::fresh(
+            json!({}),
+            SongLibrary {
+                songs: vec![
+                    Song {
+                        id: "s1".to_string(),
+                        title: "晴天".to_string(),
+                        tags: Vec::new(),
+                        extra: json!({"artist": "周杰伦"}).as_object().unwrap().clone(),
+                    },
+                    Song {
+                        id: "s2".to_string(),
+                        title: "晴天".to_string(),
+                        tags: Vec::new(),
+                        extra: json!({"artist": "RyaVocal"}).as_object().unwrap().clone(),
+                    },
+                ],
+                extra: Map::new(),
+            },
+            1_000,
+        );
+
+        assert!(!runtime
+            .apply_metadata_resolution(
+                MetadataResolution {
+                    song_id: None,
+                    title: "晴天",
+                    expected_artist: None,
+                    artist: Some("周杰伦"),
+                    duration_ms: Some(269_000),
+                    duration_source: Some("netease"),
+                    metadata_provider: Some("netease"),
+                    track_id: Some("186016"),
+                },
+                1_000,
+            )
+            .unwrap());
+        assert!(runtime
+            .library()
+            .songs
+            .iter()
+            .all(|song| song.duration_ms().is_none()));
+
+        assert!(runtime
+            .apply_metadata_resolution(
+                MetadataResolution {
+                    song_id: None,
+                    title: "晴天",
+                    expected_artist: Some("周杰伦"),
+                    artist: Some("周杰伦"),
+                    duration_ms: Some(269_000),
+                    duration_source: Some("netease"),
+                    metadata_provider: Some("netease"),
+                    track_id: Some("186016"),
+                },
+                2_000,
+            )
+            .unwrap());
+        assert_eq!(runtime.library().songs[0].duration_ms(), Some(269_000));
+        assert!(runtime.library().songs[1].duration_ms().is_none());
+
+        assert!(runtime
+            .apply_metadata_resolution(
+                MetadataResolution {
+                    song_id: Some("s2"),
+                    title: "晴天",
+                    expected_artist: None,
+                    artist: Some("RyaVocal"),
+                    duration_ms: Some(180_000),
+                    duration_source: Some("netease"),
+                    metadata_provider: Some("netease"),
+                    track_id: Some("999"),
+                },
+                3_000,
+            )
+            .unwrap());
+        assert_eq!(runtime.library().songs[1].duration_ms(), Some(180_000));
+        assert_eq!(runtime.library().songs[0].duration_ms(), Some(269_000));
+    }
+
+    #[test]
+    fn duplicate_same_title_and_artist_is_refused() {
+        let mut runtime = CoreRuntime::fresh(
+            json!({}),
+            SongLibrary {
+                songs: vec![
+                    Song {
+                        id: "s1".to_string(),
+                        title: "晴天".to_string(),
+                        tags: Vec::new(),
+                        extra: json!({"artist": "周杰伦"}).as_object().unwrap().clone(),
+                    },
+                    Song {
+                        id: "s2".to_string(),
+                        title: "晴天".to_string(),
+                        tags: Vec::new(),
+                        extra: json!({"artist": "周杰伦"}).as_object().unwrap().clone(),
+                    },
+                ],
+                extra: Map::new(),
+            },
+            1_000,
+        );
+        assert!(!runtime
+            .apply_metadata_resolution(
+                MetadataResolution {
+                    song_id: None,
+                    title: "晴天",
+                    expected_artist: Some("周杰伦"),
+                    artist: Some("周杰伦"),
+                    duration_ms: Some(269_000),
+                    duration_source: Some("netease"),
+                    metadata_provider: Some("netease"),
+                    track_id: Some("186016"),
+                },
+                1_000,
+            )
+            .unwrap());
+        assert!(runtime
+            .library()
+            .songs
+            .iter()
+            .all(|song| song.duration_ms().is_none()));
     }
 }

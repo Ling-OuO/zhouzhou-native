@@ -263,6 +263,10 @@ pub fn build_router(context: ServerContext) -> Router {
         .route("/diagnostics", get(diagnostics_get))
         .route("/lyrics", get(lyrics::lyrics_lookup))
         .route("/lyrics/current", get(lyrics::lyrics_current))
+        .route(
+            "/lyrics/current/resolve",
+            post(lyrics::lyrics_current_resolve),
+        )
         .route("/lyrics/config", get(lyrics::lyrics_config))
         .route("/state", get(state_get))
         .route("/render/walkman.svg", get(walkman_svg))

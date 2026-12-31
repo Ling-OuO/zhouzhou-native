@@ -1,5 +1,10 @@
 export const PRESET_IDS = ['amll_like', 'clean_transparent', 'ktv_glow', 'soft_neon'];
 export const DEFAULT_PRESET = 'amll_like';
+export const DEFAULT_RETRY_POLICY = Object.freeze({
+  maxAttempts: 3,
+  baseMs: 1000,
+  maxMs: 8000,
+});
 
 const PRESET_ALIASES = {
   amll: 'amll_like',
@@ -28,6 +33,15 @@ const STATUS_LABELS = {
 const CJK_PATTERN = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/;
 const HEX_COLOR_PATTERN = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
 const appliedVariables = new WeakMap();
+const RETRYABLE_LYRICS_STATUSES = new Set([
+  'timeout',
+  'rate_limited',
+  'unavailable',
+  'network',
+  'network_error',
+  'http_5xx',
+  'server_error',
+]);
 
 export function normalizePresetId(value) {
   if (typeof value !== 'string') return null;
@@ -49,6 +63,47 @@ export function normalizeAccent(value) {
     return `#${red}${red}${green}${green}${blue}${blue}`;
   }
   return candidate.toLowerCase();
+}
+
+export function shouldRetryLyrics(status) {
+  if (typeof status !== 'string') return false;
+  return RETRYABLE_LYRICS_STATUSES.has(status.trim().toLowerCase());
+}
+
+function positiveNumber(value, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : fallback;
+}
+
+export function exponentialBackoff(failedAttempt, options = {}) {
+  const attempt = Math.max(1, Math.trunc(Number(failedAttempt) || 1));
+  const baseMs = positiveNumber(options.baseMs, 1000);
+  const maxMs = Math.max(baseMs, positiveNumber(options.maxMs, 8000));
+  const exponent = Math.min(attempt - 1, 30);
+  return Math.min(maxMs, Math.round(baseMs * 2 ** exponent));
+}
+
+export function nextRetryDelay(failedAttempt, options = {}) {
+  const attempt = Math.max(1, Math.trunc(Number(failedAttempt) || 1));
+  const rawMaxAttempts = Number(options.maxAttempts);
+  const maxAttempts = Number.isFinite(rawMaxAttempts)
+    ? Math.max(0, Math.trunc(rawMaxAttempts))
+    : DEFAULT_RETRY_POLICY.maxAttempts;
+  if (maxAttempts <= 1 || attempt >= maxAttempts) return null;
+  return exponentialBackoff(attempt, options);
+}
+
+export function planLyricsRetry(status, failedAttempt, options = {}) {
+  if (!shouldRetryLyrics(status)) return null;
+  return nextRetryDelay(failedAttempt, options);
+}
+
+export function nextReconnectDelay(failedAttempt, options = {}) {
+  return exponentialBackoff(failedAttempt, {
+    baseMs: 1000,
+    maxMs: 10000,
+    ...options,
+  });
 }
 
 export function parseOverlayOptions(search) {

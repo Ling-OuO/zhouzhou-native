@@ -350,6 +350,54 @@ function testFormatting() {
   assert.equal(presets.songTitle({ kind: 'song', title: '晴天', value: '晴天' }), '晴天');
 }
 
+function testRetryPolicy() {
+  assert.equal(presets.shouldRetryLyrics('timeout'), true);
+  assert.equal(presets.shouldRetryLyrics('rate_limited'), true);
+  assert.equal(presets.shouldRetryLyrics('unavailable'), true);
+  assert.equal(presets.shouldRetryLyrics('network_error'), true);
+  assert.equal(presets.shouldRetryLyrics('http_5xx'), true);
+  assert.equal(presets.shouldRetryLyrics('not_found'), false);
+  assert.equal(presets.shouldRetryLyrics('invalid'), false);
+  assert.equal(presets.shouldRetryLyrics('found'), false);
+  assert.equal(presets.shouldRetryLyrics(''), false);
+  assert.equal(presets.shouldRetryLyrics(null), false);
+
+  assert.equal(presets.exponentialBackoff(1, { baseMs: 1000, maxMs: 8000 }), 1000);
+  assert.equal(presets.exponentialBackoff(2, { baseMs: 1000, maxMs: 8000 }), 2000);
+  assert.equal(presets.exponentialBackoff(3, { baseMs: 1000, maxMs: 8000 }), 4000);
+  assert.equal(presets.exponentialBackoff(4, { baseMs: 1000, maxMs: 8000 }), 8000);
+  assert.equal(presets.exponentialBackoff(10, { baseMs: 1000, maxMs: 3000 }), 3000);
+  assert.equal(presets.exponentialBackoff(0, { baseMs: 250, maxMs: 1000 }), 250);
+
+  assert.equal(presets.nextRetryDelay(1), 1000);
+  assert.equal(presets.nextRetryDelay(2), 2000);
+  assert.equal(presets.nextRetryDelay(3), null, 'default policy is limited to three attempts');
+  assert.equal(presets.nextRetryDelay(1, { maxAttempts: 1 }), null);
+  assert.equal(presets.nextRetryDelay(1, { maxAttempts: 0 }), null);
+  assert.equal(
+    presets.nextRetryDelay(3, { maxAttempts: 4, baseMs: 100, maxMs: 1000 }),
+    400,
+  );
+  assert.equal(
+    presets.nextRetryDelay(5, { maxAttempts: 8, baseMs: 100, maxMs: 500 }),
+    500,
+  );
+
+  assert.equal(presets.planLyricsRetry('timeout', 1), 1000);
+  assert.equal(presets.planLyricsRetry('rate_limited', 2), 2000);
+  assert.equal(presets.planLyricsRetry('timeout', 3), null);
+  assert.equal(presets.planLyricsRetry('not_found', 1), null);
+  assert.equal(presets.planLyricsRetry('invalid', 1), null);
+  assert.equal(
+    presets.planLyricsRetry('unavailable', 1, { baseMs: 500, maxMs: 1500, maxAttempts: 3 }),
+    500,
+  );
+
+  assert.equal(presets.nextReconnectDelay(1), 1000);
+  assert.equal(presets.nextReconnectDelay(2), 2000);
+  assert.equal(presets.nextReconnectDelay(10), 10000);
+}
+
 const tests = [
   ['presets.json contract', testConfigContract],
   ['css contract', testCssContract],
@@ -362,6 +410,7 @@ const tests = [
   ['long line fit', testLongLineFit],
   ['progress helpers', testProgressHelpers],
   ['formatting', testFormatting],
+  ['retry policy', testRetryPolicy],
 ];
 
 for (const [name, run] of tests) {

@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 use zhouzhou_application::CoreRuntime;
-use zhouzhou_domain::{Song, SongLibrary};
+use zhouzhou_domain::{Song, SongLibrary, StoredEvent};
 use zhouzhou_lyrics_provider::{
     DurationResolution, LyricLine, LyricWord, LyricsDocument, LyricsLookup, LyricsProvider,
     LyricsStatus, ProviderAttempt, SongMetadata, SongQuery,
@@ -20,6 +20,7 @@ use zhouzhou_overlay_server::{build_router, ServerContext};
 struct TestApp {
     router: axum::Router,
     provider: Arc<MockLyricsProvider>,
+    runtime: Arc<Mutex<CoreRuntime>>,
     _data: TempDir,
 }
 
@@ -97,8 +98,6 @@ impl LyricsProvider for MockLyricsProvider {
 }
 
 fn test_app() -> TestApp {
-    let data = tempfile::tempdir().unwrap();
-    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
     let library = SongLibrary {
         songs: vec![Song {
             id: "s1".to_string(),
@@ -108,17 +107,20 @@ fn test_app() -> TestApp {
         }],
         extra: Default::default(),
     };
-    let runtime = CoreRuntime::fresh(json!({}), library, 1_000);
+    test_app_with_library(library)
+}
+
+fn test_app_with_library(library: SongLibrary) -> TestApp {
+    let data = tempfile::tempdir().unwrap();
+    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let runtime = Arc::new(Mutex::new(CoreRuntime::fresh(json!({}), library, 1_000)));
     let provider = Arc::new(MockLyricsProvider::default());
-    let context = ServerContext::new(
-        Arc::new(Mutex::new(runtime)),
-        assets,
-        data.path().to_path_buf(),
-    )
-    .with_lyrics_provider(provider.clone());
+    let context = ServerContext::new(Arc::clone(&runtime), assets, data.path().to_path_buf())
+        .with_lyrics_provider(provider.clone());
     TestApp {
         router: build_router(context),
         provider,
+        runtime,
         _data: data,
     }
 }
@@ -145,7 +147,7 @@ async fn response_text(response: axum::response::Response) -> (StatusCode, Strin
 }
 
 #[tokio::test]
-async fn lyrics_endpoint_enriches_real_duration_without_claiming_playback() {
+async fn lyrics_current_get_is_pure_and_post_resolves_metadata() {
     let app = test_app();
     let response = app
         .router
@@ -169,6 +171,15 @@ async fn lyrics_endpoint_enriches_real_duration_without_claiming_playback() {
     assert_eq!(state["state"]["status"], "idle");
     assert_eq!(state["state"]["current"]["title"], "晴天");
 
+    let (revision_before, library_revision_before, mut receiver) = {
+        let runtime = app.runtime.lock().await;
+        (
+            runtime.revision(),
+            runtime.library_revision(),
+            runtime.subscribe(),
+        )
+    };
+
     let response = app
         .router
         .clone()
@@ -178,7 +189,9 @@ async fn lyrics_endpoint_enriches_real_duration_without_claiming_playback() {
     let (status, body) = response_json(response).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], true);
-    assert_eq!(body["metadataSaved"], true);
+    assert_eq!(body["metadataSaved"], false);
+    assert_eq!(body["binding"]["status"], "title_artist");
+    assert_eq!(body["binding"]["songId"], "s1");
     assert_eq!(body["lookup"]["duration"]["durationMs"], 269_000);
     assert_eq!(body["lookup"]["duration"]["source"], "netease");
     assert_eq!(body["lookup"]["lyrics"]["provider"], "amll-ttml-db");
@@ -187,6 +200,15 @@ async fn lyrics_endpoint_enriches_real_duration_without_claiming_playback() {
     assert_eq!(
         body["lookup"]["lyrics"]["lines"][0]["translation"],
         "The story"
+    );
+    {
+        let runtime = app.runtime.lock().await;
+        assert_eq!(runtime.revision(), revision_before);
+        assert_eq!(runtime.library_revision(), library_revision_before);
+    }
+    assert!(
+        receiver.try_recv().is_err(),
+        "GET /lyrics/current must not push SSE updates"
     );
 
     let queries = app.provider.queries.lock().await.clone();
@@ -202,10 +224,48 @@ async fn lyrics_endpoint_enriches_real_duration_without_claiming_playback() {
         .await
         .unwrap();
     let (_, library) = response_json(response).await;
+    assert!(library["songs"][0].get("durationMs").is_none());
+    assert!(library["songs"][0].get("durationSec").is_none());
+    assert!(library["songs"][0].get("durationSource").is_none());
+    assert!(library["songs"][0].get("ncmId").is_none());
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/lyrics/current/resolve",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = response_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["metadataSaved"], true);
+    assert_eq!(body["binding"]["status"], "title_artist");
+    assert_eq!(body["lookup"]["duration"]["durationMs"], 269_000);
+    {
+        let runtime = app.runtime.lock().await;
+        assert!(runtime.revision() > revision_before);
+        assert!(runtime.library_revision() > library_revision_before);
+    }
+    assert!(
+        receiver.try_recv().is_ok(),
+        "explicit POST resolve should emit a state update"
+    );
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(Method::GET, "/library", Body::empty()))
+        .await
+        .unwrap();
+    let (_, library) = response_json(response).await;
     assert_eq!(library["songs"][0]["durationMs"], 269_000);
     assert_eq!(library["songs"][0]["durationSec"], 269);
     assert_eq!(library["songs"][0]["durationSource"], "netease");
     assert_eq!(library["songs"][0]["artist"], "周杰伦");
+    assert_eq!(library["songs"][0]["ncmId"], "186016");
 
     let response = app
         .router
@@ -215,9 +275,213 @@ async fn lyrics_endpoint_enriches_real_duration_without_claiming_playback() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let queries = app.provider.queries.lock().await.clone();
-    assert_eq!(queries.len(), 2);
-    assert_eq!(queries[1].duration_ms, Some(269_000));
-    assert_eq!(queries[1].duration_source.as_deref(), Some("netease"));
+    assert_eq!(queries.len(), 3);
+    assert_eq!(queries[1].duration_ms, None);
+    assert_eq!(queries[2].duration_ms, Some(269_000));
+    assert_eq!(queries[2].duration_source.as_deref(), Some("netease"));
+
+    let revision_after_resolve = app.runtime.lock().await.revision();
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(Method::GET, "/lyrics/current", Body::empty()))
+        .await
+        .unwrap();
+    let (status, body) = response_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["metadataSaved"], false);
+    assert_eq!(app.runtime.lock().await.revision(), revision_after_resolve);
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn ambiguous_same_title_refuses_binding_lookup_and_writeback() {
+    let app = test_app_with_library(SongLibrary {
+        songs: vec![
+            Song {
+                id: "s1".to_string(),
+                title: "晴天".to_string(),
+                tags: Vec::new(),
+                extra: json!({"artist": "周杰伦"}).as_object().unwrap().clone(),
+            },
+            Song {
+                id: "s2".to_string(),
+                title: "晴天".to_string(),
+                tags: Vec::new(),
+                extra: json!({"artist": "RyaVocal"}).as_object().unwrap().clone(),
+            },
+        ],
+        extra: Default::default(),
+    });
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/action",
+            json!({"name": "addSong", "args": {"value": "晴天"}}).to_string(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let (revision_before, library_revision_before) = {
+        let runtime = app.runtime.lock().await;
+        (runtime.revision(), runtime.library_revision())
+    };
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(Method::GET, "/lyrics/current", Body::empty()))
+        .await
+        .unwrap();
+    let (status, body) = response_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["metadataSaved"], false);
+    assert_eq!(body["binding"]["status"], "ambiguous");
+    assert_eq!(body["binding"]["songId"], Value::Null);
+    assert_eq!(body["lookup"]["lyricsStatus"], "not_found");
+    assert!(app.provider.queries.lock().await.is_empty());
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/lyrics/current/resolve",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = response_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["metadataSaved"], false);
+    assert_eq!(body["metadataWarning"], "ambiguous-song-binding");
+    assert!(app.provider.queries.lock().await.is_empty());
+    {
+        let runtime = app.runtime.lock().await;
+        assert_eq!(runtime.revision(), revision_before);
+        assert_eq!(runtime.library_revision(), library_revision_before);
+        assert!(runtime
+            .library()
+            .songs
+            .iter()
+            .all(|song| song.duration_ms().is_none()));
+    }
+}
+
+#[tokio::test]
+async fn stable_song_id_binds_exact_song_and_only_resolves_that_song() {
+    let library = SongLibrary {
+        songs: vec![
+            Song {
+                id: "s1".to_string(),
+                title: "晴天".to_string(),
+                tags: Vec::new(),
+                extra: json!({"artist": "周杰伦"}).as_object().unwrap().clone(),
+            },
+            Song {
+                id: "s2".to_string(),
+                title: "晴天".to_string(),
+                tags: Vec::new(),
+                extra: Default::default(),
+            },
+        ],
+        extra: Default::default(),
+    };
+    let data = tempfile::tempdir().unwrap();
+    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let mut runtime = CoreRuntime::fresh(json!({}), library.clone(), 1_000);
+    runtime.replace_loaded_state(
+        json!({}),
+        json!({}),
+        library,
+        vec![
+            StoredEvent {
+                seq: 1,
+                t: 1_000,
+                kind: "queue_add".to_string(),
+                p: json!({"kind": "song", "value": "晴天"}),
+            },
+            StoredEvent {
+                seq: 2,
+                t: 2_000,
+                kind: "blindbox_draw".to_string(),
+                p: json!({"songId": "s2", "title": "晴天"}),
+            },
+        ],
+        "session-1".to_string(),
+        None,
+    );
+    let runtime = Arc::new(Mutex::new(runtime));
+    let provider = Arc::new(MockLyricsProvider::default());
+    let context = ServerContext::new(Arc::clone(&runtime), assets, data.path().to_path_buf())
+        .with_lyrics_provider(provider.clone());
+    let app = TestApp {
+        router: build_router(context),
+        provider,
+        runtime,
+        _data: data,
+    };
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(Method::GET, "/state", Body::empty()))
+        .await
+        .unwrap();
+    let (_, state) = response_json(response).await;
+    assert_eq!(state["state"]["current"]["songId"], "s2");
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(Method::GET, "/lyrics/current", Body::empty()))
+        .await
+        .unwrap();
+    let (status, body) = response_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["metadataSaved"], false);
+    assert_eq!(body["binding"]["status"], "song_id");
+    assert_eq!(body["binding"]["songId"], "s2");
+    let queries = app.provider.queries.lock().await.clone();
+    assert_eq!(queries.len(), 1);
+    assert_eq!(
+        queries[0].artist, None,
+        "stable songId must not borrow the first same-title song's credit artist"
+    );
+    assert_eq!(queries[0].duration_ms, None);
+
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/lyrics/current/resolve",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = response_json(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["metadataSaved"], true);
+    let runtime = app.runtime.lock().await;
+    let first = runtime
+        .library()
+        .songs
+        .iter()
+        .find(|song| song.id == "s1")
+        .unwrap();
+    let second = runtime
+        .library()
+        .songs
+        .iter()
+        .find(|song| song.id == "s2")
+        .unwrap();
+    assert!(first.duration_ms().is_none());
+    assert_eq!(second.duration_ms(), Some(269_000));
+    assert_eq!(second.ncm_id(), Some("186016"));
+    assert_eq!(second.extra["artist"], json!("周杰伦"));
 }
 
 #[tokio::test]
@@ -473,6 +737,10 @@ async fn lyrics_overlay_presets_config_and_assets_contract() {
     assert!(module.contains("export function parseOverlayOptions"));
     assert!(module.contains("export function fitLineScale"));
     assert!(module.contains("export function derivePlayback"));
+    assert!(module.contains("export function shouldRetryLyrics"));
+    assert!(module.contains("export function nextRetryDelay"));
+    assert!(module.contains("export function planLyricsRetry"));
+    assert!(module.contains("export function nextReconnectDelay"));
 
     let response = app
         .router

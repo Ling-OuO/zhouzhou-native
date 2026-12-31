@@ -6,7 +6,7 @@
 //! query `/lyrics/current` with provider fallback are explicit user clicks on
 //! 「刷新歌词状态」/「查询当前歌曲歌词」.
 use super::{
-    generated::{LyricPresetRow, LyricRow, OverlayDraft},
+    generated::{LyricCandidateRow, LyricPresetRow, LyricRow, OverlayDraft},
     set_notice, ConsoleWindow,
 };
 use crate::{
@@ -15,12 +15,22 @@ use crate::{
     error::ConsoleError,
     lyrics::{
         lyrics_preset_url, snapshot_matches_current, LyricLineData, LyricsCatalogData,
-        LyricsImportInput, LyricsPanelData, LyricsPreviewMode, LyricsSnapshot, FIXTURE_IMPORT_TEXT,
+        LyricsImportInput, LyricsImportReceipt, LyricsPanelData, LyricsPreviewMode, LyricsSnapshot,
+        FIXTURE_IMPORT_TEXT,
     },
     model::ConsoleSnapshot,
 };
 use slint::{Color, ComponentHandle, ModelRc, VecModel};
-use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell,
+    path::Path,
+    rc::Rc,
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
+    time::Instant,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CurrentRef {
@@ -51,6 +61,113 @@ impl CurrentRef {
     fn has_song(&self) -> bool {
         !self.item_id.is_empty() || !self.title.is_empty()
     }
+
+    fn token(&self) -> RequestToken {
+        RequestToken {
+            item_id: self.item_id.clone(),
+            song_id: self.song_id.clone(),
+            title: self.title.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RequestToken {
+    item_id: String,
+    song_id: Option<String>,
+    title: String,
+}
+
+impl RequestToken {
+    fn matches(&self, current: &CurrentRef) -> bool {
+        self.item_id == current.item_id
+            && self.song_id == current.song_id
+            && self.title == current.title
+    }
+
+    fn label(&self) -> String {
+        if self.title.trim().is_empty() {
+            self.item_id.clone()
+        } else {
+            self.title.clone()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelAnnounce {
+    None,
+    Refresh,
+    CandidatePreview,
+}
+
+enum JobRequest {
+    Init {
+        generation: u64,
+    },
+    Catalog {
+        generation: u64,
+    },
+    Panel {
+        generation: u64,
+        mode: LyricsPreviewMode,
+        local_only: bool,
+        candidate: Option<String>,
+        token: Option<RequestToken>,
+        announce: PanelAnnounce,
+    },
+    Import {
+        generation: u64,
+        token: RequestToken,
+        candidate: Option<String>,
+        input: LyricsImportInput,
+    },
+    Resolve {
+        generation: u64,
+        token: RequestToken,
+        candidate: String,
+    },
+}
+
+impl JobRequest {
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Init { generation }
+            | Self::Catalog { generation }
+            | Self::Panel { generation, .. }
+            | Self::Import { generation, .. }
+            | Self::Resolve { generation, .. } => *generation,
+        }
+    }
+}
+
+enum JobResult {
+    Init {
+        catalog: Result<LyricsCatalogData, ConsoleError>,
+        fixture: Result<LyricsPanelData, ConsoleError>,
+    },
+    Catalog(Result<LyricsCatalogData, ConsoleError>),
+    Panel {
+        mode: LyricsPreviewMode,
+        candidate: Option<String>,
+        token: Option<RequestToken>,
+        announce: PanelAnnounce,
+        result: Result<LyricsPanelData, ConsoleError>,
+    },
+    Import {
+        token: RequestToken,
+        result: Result<(LyricsImportReceipt, Result<LyricsPanelData, ConsoleError>), ConsoleError>,
+    },
+    Resolve {
+        token: RequestToken,
+        candidate: String,
+        result: Result<LyricsSnapshot, ConsoleError>,
+    },
+}
+
+struct JobMessage {
+    generation: u64,
+    result: JobResult,
 }
 
 #[derive(Default)]
@@ -70,7 +187,22 @@ struct LyricsState {
     service_error: Option<String>,
     preview_error: Option<String>,
     presets_signature: String,
-    lines_signature: String,
+    selected_candidate: Option<String>,
+    candidate_written_back: bool,
+    candidate_writeback_note: String,
+    draft_owner: Option<RequestToken>,
+    draft_frozen: bool,
+    busy: bool,
+    pending_jobs: usize,
+    request_generation: u64,
+    bridge: Option<Arc<dyn ConsoleBridge>>,
+    request_tx: Option<Sender<JobRequest>>,
+    result_rx: Option<Receiver<JobMessage>>,
+    applied_lyrics_revision: u64,
+    lines_version: u64,
+    rendered_lines_version: u64,
+    line_model_builds: u64,
+    candidates_signature: String,
 }
 
 thread_local! {
@@ -139,21 +271,28 @@ fn active_index_for(lines: &[LyricLineData], time_ms: u64, loop_total_ms: Option
         Some(total) if total > 0 => time_ms % total,
         _ => time_ms,
     };
-    for (index, line) in lines.iter().enumerate() {
-        let start = line.start_ms;
-        let end = if line.end_ms > start {
-            line.end_ms
-        } else {
-            lines
-                .get(index + 1)
-                .map(|next| next.start_ms)
-                .unwrap_or(u64::MAX)
-        };
-        if time >= start && time < end {
-            return index as i32;
-        }
+    // Lyric documents are sorted by start time by every parser (LRC, TTML,
+    // local import), so binary search keeps per-tick work O(log n) even for
+    // 4000-line documents.
+    let after = lines.partition_point(|line| line.start_ms <= time);
+    if after == 0 {
+        return -1;
     }
-    -1
+    let index = after - 1;
+    let line = &lines[index];
+    let end = if line.end_ms > line.start_ms {
+        line.end_ms
+    } else {
+        lines
+            .get(index + 1)
+            .map(|next| next.start_ms)
+            .unwrap_or(u64::MAX)
+    };
+    if time >= line.start_ms && time < end {
+        index as i32
+    } else {
+        -1
+    }
 }
 
 fn clipboard_copy(text: &str) -> bool {
@@ -166,7 +305,7 @@ fn clipboard_copy(text: &str) -> bool {
     })
 }
 
-struct DisplayData {
+struct DisplayData<'a> {
     title: String,
     meta: String,
     source: String,
@@ -174,11 +313,23 @@ struct DisplayData {
     duration: String,
     empty: String,
     fixture: bool,
-    lines: Vec<LyricLineData>,
+    lines: &'a [LyricLineData],
     loop_total_ms: Option<u64>,
 }
 
-fn display_data(state: &LyricsState) -> DisplayData {
+fn matching_current_panel(state: &LyricsState) -> Option<&LyricsSnapshot> {
+    state.current_panel.as_ref().filter(|snapshot| {
+        state.current.has_song()
+            && snapshot_matches_current(
+                snapshot,
+                &state.current.item_id,
+                state.current.song_id.as_deref(),
+                &state.current.title,
+            )
+    })
+}
+
+fn display_data(state: &LyricsState) -> DisplayData<'_> {
     match state.preview_mode {
         LyricsPreviewMode::Fixture | LyricsPreviewMode::Empty => match state.panel.as_ref() {
             Some(panel) => {
@@ -214,7 +365,7 @@ fn display_data(state: &LyricsState) -> DisplayData {
                     duration: snapshot.duration_label(),
                     empty,
                     fixture: snapshot.fixture,
-                    lines: snapshot.lines.clone(),
+                    lines: snapshot.lines.as_slice(),
                     loop_total_ms,
                 }
             }
@@ -229,7 +380,7 @@ fn display_data(state: &LyricsState) -> DisplayData {
                 duration: "时长未知（未使用 4:00 默认值）".to_string(),
                 empty: "无法加载歌词预览；请检查本地歌词服务是否可用。".to_string(),
                 fixture: true,
-                lines: Vec::new(),
+                lines: &[],
                 loop_total_ms: None,
             },
         },
@@ -240,7 +391,7 @@ fn display_data(state: &LyricsState) -> DisplayData {
                 state.current.title.clone()
             };
             let current_meta = state.current.artist.clone().unwrap_or_default();
-            if let Some(snapshot) = state.current_panel.as_ref() {
+            if let Some(snapshot) = matching_current_panel(state) {
                 let status = if snapshot.status == "found"
                     && !snapshot.has_timed_lines
                     && !snapshot.lines.is_empty()
@@ -270,7 +421,7 @@ fn display_data(state: &LyricsState) -> DisplayData {
                         "当前没有歌曲".to_string()
                     },
                     fixture: false,
-                    lines: snapshot.lines.clone(),
+                    lines: snapshot.lines.as_slice(),
                     loop_total_ms: None,
                 }
             } else {
@@ -292,7 +443,7 @@ fn display_data(state: &LyricsState) -> DisplayData {
                         "队列为空，暂无当前歌曲".to_string()
                     },
                     fixture: false,
-                    lines: Vec::new(),
+                    lines: &[],
                     loop_total_ms: None,
                 }
             }
@@ -309,11 +460,8 @@ macro_rules! sync_text {
     }};
 }
 
-fn reload_catalog(ui: &ConsoleWindow, bridge: &dyn ConsoleBridge, state: &mut LyricsState) {
-    if state.base_url.is_empty() {
-        state.base_url = bridge.lyrics_url();
-    }
-    match bridge.lyrics_catalog() {
+fn apply_catalog(state: &mut LyricsState, result: Result<LyricsCatalogData, ConsoleError>) {
+    match result {
         Ok(catalog) => {
             if !catalog
                 .presets
@@ -331,71 +479,479 @@ fn reload_catalog(ui: &ConsoleWindow, bridge: &dyn ConsoleBridge, state: &mut Ly
             state.service_error = Some(error.diagnostic_text());
         }
     }
-    let _ = ui;
 }
 
-fn reload_preview(
-    bridge: &dyn ConsoleBridge,
-    state: &mut LyricsState,
-    mode: LyricsPreviewMode,
-    local_only: bool,
-) -> Result<(), ConsoleError> {
-    match bridge.lyrics_panel(mode, local_only, unix_time_ms()) {
-        Ok(panel) => {
-            if state.catalog.is_none() {
-                state.catalog = Some(LyricsCatalogData {
-                    presets: panel.presets.clone(),
-                    sources: panel.sources.clone(),
-                });
-                if !panel
-                    .presets
-                    .presets
-                    .iter()
-                    .any(|preset| preset.id == state.preset)
-                {
-                    state.preset = panel.presets.default_preset.clone();
+fn apply_preview_panel(state: &mut LyricsState, mode: LyricsPreviewMode, panel: LyricsPanelData) {
+    state.panel = Some(panel);
+    state.preview_mode = mode;
+    state.preview_error = None;
+    state.active_index = -1;
+    state.lines_version = state.lines_version.wrapping_add(1);
+    if mode == LyricsPreviewMode::Fixture {
+        state.fixture_started = Some(Instant::now());
+    }
+}
+
+fn ensure_worker(state: &mut LyricsState, bridge: &Arc<dyn ConsoleBridge>) {
+    if state.request_tx.is_some() {
+        return;
+    }
+    let (request_tx, request_rx) = mpsc::channel::<JobRequest>();
+    let (result_tx, result_rx) = mpsc::channel::<JobMessage>();
+    let worker_bridge = Arc::clone(bridge);
+    let spawned = std::thread::Builder::new()
+        .name("zhouzhou-lyrics".to_string())
+        .spawn(move || {
+            while let Ok(request) = request_rx.recv() {
+                let generation = request.generation();
+                let result = execute_job(worker_bridge.as_ref(), request);
+                if result_tx.send(JobMessage { generation, result }).is_err() {
+                    break;
                 }
             }
-            if mode == LyricsPreviewMode::Current {
-                let matches = snapshot_matches_current(
-                    &panel.snapshot,
-                    &state.current.item_id,
-                    state.current.song_id.as_deref(),
-                    &state.current.title,
-                );
-                if !matches {
-                    state.current_panel = None;
-                    state.panel = None;
-                    state.preview_mode = mode;
-                    state.preview_error = Some("当前曲目已切换，旧歌词已丢弃，请刷新".to_string());
-                    return Err(ConsoleError::new(
-                        "stale_current",
-                        "当前曲目已切换，旧歌词已丢弃，请刷新",
-                    ));
-                }
-                state.current_panel = Some(panel.snapshot);
-                state.panel = None;
-            } else {
-                state.panel = Some(panel);
-            }
-            state.preview_mode = mode;
-            state.preview_error = None;
-            if mode == LyricsPreviewMode::Fixture {
-                state.fixture_started = Some(Instant::now());
-            }
-            state.active_index = -1;
-            Ok(())
+        });
+    match spawned {
+        Ok(_) => {
+            state.request_tx = Some(request_tx);
+            state.result_rx = Some(result_rx);
         }
         Err(error) => {
-            if mode == LyricsPreviewMode::Current {
-                state.current_panel = None;
-            } else {
-                state.panel = None;
-            }
-            state.preview_mode = mode;
-            state.preview_error = Some(error.diagnostic_text());
-            Err(error)
+            state.service_error = Some(format!("无法启动歌词后台任务：{error}"));
         }
+    }
+}
+
+fn dispatch(state: &mut LyricsState, bridge: &Arc<dyn ConsoleBridge>, request: JobRequest) {
+    ensure_worker(state, bridge);
+    let sent = state
+        .request_tx
+        .as_ref()
+        .is_some_and(|tx| tx.send(request).is_ok());
+    if sent {
+        state.pending_jobs += 1;
+        state.busy = true;
+    } else {
+        state.request_tx = None;
+        state.result_rx = None;
+        state.pending_jobs = 0;
+        state.busy = false;
+        state.service_error = Some("歌词后台任务通道不可用".to_string());
+    }
+}
+
+fn request_catalog(state: &mut LyricsState, bridge: &Arc<dyn ConsoleBridge>) {
+    state.request_generation = state.request_generation.wrapping_add(1);
+    let generation = state.request_generation;
+    dispatch(state, bridge, JobRequest::Catalog { generation });
+}
+
+fn ensure_preview_panel(state: &mut LyricsState) {
+    if state.catalog.is_none()
+        || state.busy
+        || state.panel.is_some()
+        || state.preview_mode == LyricsPreviewMode::Current
+    {
+        return;
+    }
+    let Some(bridge) = state.bridge.clone() else {
+        return;
+    };
+    let mode = state.preview_mode;
+    state.request_generation = state.request_generation.wrapping_add(1);
+    let generation = state.request_generation;
+    dispatch(
+        state,
+        &bridge,
+        JobRequest::Panel {
+            generation,
+            mode,
+            local_only: false,
+            candidate: None,
+            token: None,
+            announce: PanelAnnounce::None,
+        },
+    );
+}
+
+fn execute_job(bridge: &dyn ConsoleBridge, request: JobRequest) -> JobResult {
+    match request {
+        JobRequest::Init { .. } => {
+            let catalog = bridge.lyrics_catalog();
+            let fixture = bridge.lyrics_panel(LyricsPreviewMode::Fixture, false, unix_time_ms());
+            JobResult::Init { catalog, fixture }
+        }
+        JobRequest::Catalog { .. } => JobResult::Catalog(bridge.lyrics_catalog()),
+        JobRequest::Panel {
+            mode,
+            local_only,
+            candidate,
+            token,
+            announce,
+            ..
+        } => {
+            let result = match candidate.as_deref() {
+                Some(candidate) => bridge.lyrics_panel_for_candidate(
+                    mode,
+                    local_only,
+                    Some(candidate),
+                    unix_time_ms(),
+                ),
+                None => bridge.lyrics_panel(mode, local_only, unix_time_ms()),
+            };
+            JobResult::Panel {
+                mode,
+                candidate,
+                token,
+                announce,
+                result,
+            }
+        }
+        JobRequest::Import {
+            token,
+            candidate,
+            input,
+            ..
+        } => {
+            let result = bridge.import_lyrics(input, unix_time_ms()).map(|receipt| {
+                let panel = match candidate.as_deref() {
+                    Some(candidate) => bridge.lyrics_panel_for_candidate(
+                        LyricsPreviewMode::Current,
+                        true,
+                        Some(candidate),
+                        unix_time_ms(),
+                    ),
+                    None => bridge.lyrics_panel(LyricsPreviewMode::Current, true, unix_time_ms()),
+                };
+                (receipt, panel)
+            });
+            JobResult::Import { token, result }
+        }
+        JobRequest::Resolve {
+            token, candidate, ..
+        } => {
+            let result = bridge.resolve_lyrics_candidate(&candidate, unix_time_ms());
+            JobResult::Resolve {
+                token,
+                candidate,
+                result,
+            }
+        }
+    }
+}
+
+fn apply_job_result(ui: &ConsoleWindow, state: &mut LyricsState, message: JobMessage) -> bool {
+    let generation_ok = message.generation == state.request_generation;
+    if !matches!(
+        &message.result,
+        JobResult::Init { .. } | JobResult::Catalog(_)
+    ) && !generation_ok
+    {
+        return false;
+    }
+    match message.result {
+        JobResult::Init { catalog, fixture } => {
+            let catalog_ok = catalog.is_ok();
+            apply_catalog(state, catalog);
+            if let Ok(panel) = fixture {
+                if state.panel.is_none() && state.preview_mode == LyricsPreviewMode::Fixture {
+                    apply_preview_panel(state, LyricsPreviewMode::Fixture, panel);
+                }
+            }
+            if catalog_ok {
+                ensure_preview_panel(state);
+            }
+            true
+        }
+        JobResult::Catalog(result) => {
+            let catalog_ok = result.is_ok();
+            apply_catalog(state, result);
+            if catalog_ok {
+                ensure_preview_panel(state);
+            }
+            true
+        }
+        JobResult::Panel {
+            mode,
+            candidate,
+            token,
+            announce,
+            result,
+        } => {
+            if let Some(candidate) = candidate.as_deref() {
+                if state.selected_candidate.as_deref() != Some(candidate) {
+                    return false;
+                }
+            }
+            if mode == LyricsPreviewMode::Current {
+                if let Some(token) = token.as_ref() {
+                    if !token.matches(&state.current) {
+                        return false;
+                    }
+                }
+                if !state.current.has_song() {
+                    state.current_panel = None;
+                    state.preview_error = None;
+                    state.lines_version = state.lines_version.wrapping_add(1);
+                    return true;
+                }
+                match result {
+                    Ok(panel) => {
+                        if !snapshot_matches_current(
+                            &panel.snapshot,
+                            &state.current.item_id,
+                            state.current.song_id.as_deref(),
+                            &state.current.title,
+                        ) {
+                            state.current_panel = None;
+                            state.panel = None;
+                            state.preview_mode = LyricsPreviewMode::Current;
+                            state.preview_error =
+                                Some("当前曲目已切换，旧歌词已丢弃，请刷新".to_string());
+                            state.lines_version = state.lines_version.wrapping_add(1);
+                            if announce == PanelAnnounce::Refresh {
+                                state.import_status =
+                                    "刷新歌词状态失败：当前曲目已切换，旧歌词已丢弃".to_string();
+                                set_notice(ui, "当前曲目已切换，旧歌词已丢弃，请刷新", true);
+                            }
+                            return true;
+                        }
+                        let lyrics_revision = panel.snapshot.lyrics_revision;
+                        state.current_panel = Some(panel.snapshot);
+                        state.panel = None;
+                        state.preview_mode = LyricsPreviewMode::Current;
+                        state.preview_error = None;
+                        state.active_index = -1;
+                        state.lines_version = state.lines_version.wrapping_add(1);
+                        state.applied_lyrics_revision = lyrics_revision;
+                        match announce {
+                            PanelAnnounce::Refresh => {
+                                let (status_label, source_label) = {
+                                    let snapshot =
+                                        state.current_panel.as_ref().expect("panel applied");
+                                    (snapshot.status_label.clone(), snapshot.source.label.clone())
+                                };
+                                state.import_status = format!(
+                                    "歌词状态已刷新：{status_label}（来源：{source_label}）"
+                                );
+                                set_notice(ui, &format!("歌词状态已刷新：{status_label}"), false);
+                            }
+                            PanelAnnounce::CandidatePreview => {
+                                let selected = state.selected_candidate.clone().unwrap_or_default();
+                                let label = {
+                                    let snapshot =
+                                        state.current_panel.as_ref().expect("panel applied");
+                                    snapshot
+                                        .candidates
+                                        .iter()
+                                        .find(|candidate| candidate.song_id == selected)
+                                        .map(|candidate| match candidate.artist.as_deref() {
+                                            Some(artist) if !artist.is_empty() => {
+                                                format!("{} · {}", candidate.title, artist)
+                                            }
+                                            _ => candidate.title.clone(),
+                                        })
+                                        .unwrap_or(selected)
+                                };
+                                state.candidate_written_back = false;
+                                state.candidate_writeback_note.clear();
+                                state.import_status = format!(
+                                    "已只读预览候选：{label}（未写回；点击「写回元数据」只写入缺失元数据，不改队列原始 songId）"
+                                );
+                                set_notice(ui, "已只读预览候选（未写回）", false);
+                            }
+                            PanelAnnounce::None => {}
+                        }
+                    }
+                    Err(error) => {
+                        state.preview_error = Some(error.diagnostic_text());
+                        match announce {
+                            PanelAnnounce::Refresh => {
+                                state.import_status =
+                                    format!("刷新歌词状态失败：{}", error.diagnostic_text());
+                                set_notice(ui, &error.diagnostic_text(), true);
+                            }
+                            PanelAnnounce::CandidatePreview => {
+                                state.import_status =
+                                    format!("候选预览失败：{}", error.diagnostic_text());
+                                set_notice(ui, &error.diagnostic_text(), true);
+                            }
+                            PanelAnnounce::None => {}
+                        }
+                    }
+                }
+                true
+            } else {
+                if state.preview_mode != mode {
+                    return false;
+                }
+                match result {
+                    Ok(panel) => apply_preview_panel(state, mode, panel),
+                    Err(error) => {
+                        state.panel = None;
+                        state.preview_error = Some(error.diagnostic_text());
+                        state.lines_version = state.lines_version.wrapping_add(1);
+                    }
+                }
+                true
+            }
+        }
+        JobResult::Import { token, result } => {
+            if !token.matches(&state.current) {
+                return false;
+            }
+            match result {
+                Ok((receipt, panel_result)) => {
+                    state.import_status = receipt.message.clone();
+                    state.draft_frozen = false;
+                    match panel_result {
+                        Ok(panel) => {
+                            if snapshot_matches_current(
+                                &panel.snapshot,
+                                &state.current.item_id,
+                                state.current.song_id.as_deref(),
+                                &state.current.title,
+                            ) {
+                                let lyrics_revision = panel.snapshot.lyrics_revision;
+                                state.current_panel = Some(panel.snapshot);
+                                state.panel = None;
+                                state.preview_mode = LyricsPreviewMode::Current;
+                                state.preview_error = None;
+                                state.active_index = -1;
+                                state.lines_version = state.lines_version.wrapping_add(1);
+                                state.applied_lyrics_revision = lyrics_revision;
+                                set_notice(ui, &receipt.message, false);
+                            } else {
+                                state.import_status =
+                                    format!("{}；但当前曲目已切换，旧歌词已丢弃", receipt.message);
+                                set_notice(ui, "当前曲目已切换，导入结果未显示到新歌曲", true);
+                            }
+                        }
+                        Err(error) => {
+                            state.import_status = format!(
+                                "{}；但读取本地歌词失败：{}",
+                                receipt.message,
+                                error.diagnostic_text()
+                            );
+                            set_notice(ui, &error.diagnostic_text(), true);
+                        }
+                    }
+                }
+                Err(error) => {
+                    state.import_status = format!("导入失败：{}", error.diagnostic_text());
+                    set_notice(ui, &error.diagnostic_text(), true);
+                }
+            }
+            true
+        }
+        JobResult::Resolve {
+            token,
+            candidate,
+            result,
+        } => {
+            if !token.matches(&state.current) {
+                return false;
+            }
+            match result {
+                Ok(snapshot) => {
+                    if !snapshot_matches_current(
+                        &snapshot,
+                        &state.current.item_id,
+                        state.current.song_id.as_deref(),
+                        &state.current.title,
+                    ) {
+                        state.import_status = "当前曲目已切换，旧候选写回结果已丢弃".to_string();
+                        set_notice(ui, "当前曲目已切换，旧候选写回结果已丢弃", true);
+                        return true;
+                    }
+                    let label = snapshot
+                        .candidates
+                        .iter()
+                        .find(|item| item.song_id == candidate)
+                        .map(|item| match item.artist.as_deref() {
+                            Some(artist) if !artist.is_empty() => {
+                                format!("{} · {}", item.title, artist)
+                            }
+                            _ => item.title.clone(),
+                        })
+                        .unwrap_or_else(|| candidate.clone());
+                    let lyrics_revision = snapshot.lyrics_revision;
+                    let writeback_note = if snapshot.metadata_saved {
+                        format!(
+                            "已写回所选曲目元数据：{label}（songId={candidate}）；队列原始 songId 未改写"
+                        )
+                    } else if let Some(warning) = snapshot.metadata_warning.as_deref() {
+                        format!(
+                            "已解析候选 {label}（songId={candidate}），但未写回元数据：{warning}"
+                        )
+                    } else {
+                        format!(
+                            "已解析候选 {label}（songId={candidate}）；没有可写回的缺失元数据，未修改曲库"
+                        )
+                    };
+                    state.selected_candidate = Some(candidate.clone());
+                    state.candidate_written_back = snapshot.metadata_saved;
+                    state.candidate_writeback_note = writeback_note.clone();
+                    state.current_panel = Some(snapshot);
+                    state.panel = None;
+                    state.preview_mode = LyricsPreviewMode::Current;
+                    state.preview_error = None;
+                    state.active_index = -1;
+                    state.lines_version = state.lines_version.wrapping_add(1);
+                    state.applied_lyrics_revision = lyrics_revision;
+                    state.import_status = writeback_note;
+                    set_notice(
+                        ui,
+                        if state.candidate_written_back {
+                            "已写回所选曲目元数据"
+                        } else {
+                            "候选已解析，未写回元数据"
+                        },
+                        false,
+                    );
+                }
+                Err(error) => {
+                    state.import_status = format!("候选写回失败：{}", error.diagnostic_text());
+                    set_notice(ui, &error.diagnostic_text(), true);
+                }
+            }
+            true
+        }
+    }
+}
+
+pub(super) fn pump(ui: &ConsoleWindow) {
+    let state = state_handle();
+    let mut current = state.borrow_mut();
+    let mut messages = Vec::new();
+    if let Some(rx) = current.result_rx.as_ref() {
+        loop {
+            match rx.try_recv() {
+                Ok(message) => messages.push(message),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    current.result_rx = None;
+                    current.request_tx = None;
+                    current.pending_jobs = 0;
+                    current.busy = false;
+                    break;
+                }
+            }
+        }
+    }
+    if messages.is_empty() {
+        return;
+    }
+    let mut changed = false;
+    for message in messages {
+        current.pending_jobs = current.pending_jobs.saturating_sub(1);
+        changed |= apply_job_result(ui, &mut current, message);
+    }
+    if current.pending_jobs == 0 {
+        current.busy = false;
+        changed = true;
+    }
+    if changed {
+        render(ui, &mut current);
     }
 }
 
@@ -442,7 +998,7 @@ fn render(ui: &ConsoleWindow, state: &mut LyricsState) {
                 .join("；");
             (
                 true,
-                "本地歌词服务已连接".to_string(),
+                "本地歌词服务已连接（配置可用，非来源健康探测）".to_string(),
                 catalog.sources.auth_note.clone(),
                 sources_text,
             )
@@ -574,11 +1130,11 @@ fn render(ui: &ConsoleWindow, state: &mut LyricsState) {
             }
             _ => {
                 if state.current.has_song() {
-                    (
-                        "尚未查询".to_string(),
-                        "未查询（不会自动请求第三方来源）".to_string(),
-                        duration_text.clone(),
-                    )
+                    let status = state
+                        .preview_error
+                        .clone()
+                        .unwrap_or_else(|| "未查询（不会自动请求第三方来源）".to_string());
+                    ("尚未查询".to_string(), status, duration_text.clone())
                 } else {
                     (
                         "—".to_string(),
@@ -607,46 +1163,6 @@ fn render(ui: &ConsoleWindow, state: &mut LyricsState) {
         current_duration_label_text
     );
 
-    let display = display_data(state);
-    sync_text!(
-        draft,
-        get_lyrics_display_title,
-        set_lyrics_display_title,
-        display.title
-    );
-    sync_text!(
-        draft,
-        get_lyrics_display_meta,
-        set_lyrics_display_meta,
-        display.meta
-    );
-    sync_text!(
-        draft,
-        get_lyrics_display_source,
-        set_lyrics_display_source,
-        display.source
-    );
-    sync_text!(
-        draft,
-        get_lyrics_display_status,
-        set_lyrics_display_status,
-        display.status
-    );
-    sync_text!(
-        draft,
-        get_lyrics_display_duration,
-        set_lyrics_display_duration,
-        display.duration
-    );
-    sync_text!(
-        draft,
-        get_lyrics_display_empty,
-        set_lyrics_display_empty,
-        display.empty
-    );
-    if draft.get_lyrics_display_fixture() != display.fixture {
-        draft.set_lyrics_display_fixture(display.fixture);
-    }
     sync_text!(
         draft,
         get_lyrics_preview_mode,
@@ -666,48 +1182,234 @@ fn render(ui: &ConsoleWindow, state: &mut LyricsState) {
         state.copy_status.clone()
     );
 
-    let lines_signature = format!(
-        "{}\u{1f}{}",
-        display.lines.len(),
-        display
-            .lines
-            .iter()
-            .map(|line| format!(
-                "{}:{}:{}:{}",
-                line.start_ms, line.end_ms, line.text, line.translation
-            ))
-            .collect::<Vec<_>>()
-            .join("\u{1e}")
+    if draft.get_lyrics_busy() != state.busy {
+        draft.set_lyrics_busy(state.busy);
+    }
+    let draft_owner_text = state
+        .draft_owner
+        .as_ref()
+        .map(RequestToken::label)
+        .unwrap_or_default();
+    sync_text!(
+        draft,
+        get_lyrics_draft_owner,
+        set_lyrics_draft_owner,
+        draft_owner_text
     );
-    if lines_signature != state.lines_signature {
-        let rows = display
-            .lines
-            .iter()
-            .map(|line| LyricRow {
-                text: line.text.clone().into(),
-                translation: line.translation.clone().into(),
-                start_label: format_start_label(line.start_ms).into(),
-                timed: line.end_ms > line.start_ms || line.start_ms > 0,
-            })
-            .collect::<Vec<_>>();
-        draft.set_lyrics_lines(ModelRc::new(VecModel::from(rows)));
-        state.lines_signature = lines_signature;
-        state.active_index = -1;
+    if draft.get_lyrics_draft_frozen() != state.draft_frozen {
+        draft.set_lyrics_draft_frozen(state.draft_frozen);
     }
 
-    let active = match state.preview_mode {
-        LyricsPreviewMode::Empty => -1,
-        LyricsPreviewMode::Fixture => {
-            let time_ms = state
-                .fixture_started
-                .map(|started| started.elapsed().as_millis().min(u64::MAX as u128) as u64)
-                .unwrap_or(0);
-            active_index_for(&display.lines, time_ms, display.loop_total_ms)
+    let (candidate_status, candidate_rows, attempt_summary, attempt_detail) =
+        match matching_current_panel(state) {
+            Some(snapshot) => {
+                let selected = state.selected_candidate.clone().or_else(|| {
+                    snapshot
+                        .candidates
+                        .iter()
+                        .find(|candidate| candidate.selected)
+                        .map(|candidate| candidate.song_id.clone())
+                });
+                let selected_label = selected.as_deref().and_then(|selected_id| {
+                    snapshot
+                        .candidates
+                        .iter()
+                        .find(|candidate| candidate.song_id == selected_id)
+                        .map(|candidate| match candidate.artist.as_deref() {
+                            Some(artist) if !artist.is_empty() => {
+                                format!("{} · {}", candidate.title, artist)
+                            }
+                            _ => candidate.title.clone(),
+                        })
+                });
+                let candidate_status = if snapshot.binding_status == "ambiguous" {
+                    format!(
+                        "同名歌曲待选择（{} 个候选）：可只读预览，不会自动选取；确认后点击「写回元数据」。",
+                        snapshot.candidates.len()
+                    )
+                } else if let Some(label) = selected_label.as_deref() {
+                    if !state.candidate_writeback_note.is_empty() {
+                        state.candidate_writeback_note.clone()
+                    } else if state.candidate_written_back {
+                        format!(
+                            "已写回所选曲目元数据：{label}（songId={}）",
+                            selected.as_deref().unwrap_or_default()
+                        )
+                    } else {
+                        format!(
+                            "只读预览候选：{label}（未写回；点击「写回元数据」只写入缺失元数据，不改队列原始 songId）"
+                        )
+                    }
+                } else {
+                    String::new()
+                };
+                let candidate_rows = snapshot
+                    .candidates
+                    .iter()
+                    .map(|candidate| {
+                        let is_selected = selected.as_deref() == Some(candidate.song_id.as_str())
+                            || (selected.is_none() && candidate.selected);
+                        (candidate.clone(), is_selected)
+                    })
+                    .collect::<Vec<_>>();
+                let attempt_detail = snapshot
+                    .attempts
+                    .iter()
+                    .take(12)
+                    .map(|attempt| {
+                        let detail = attempt
+                            .detail
+                            .as_deref()
+                            .filter(|detail| !detail.is_empty())
+                            .map(|detail| format!("（{detail}）"))
+                            .unwrap_or_default();
+                        format!(
+                            "{} / {}：{}{} · {}ms",
+                            attempt.stage,
+                            attempt.provider,
+                            attempt.status,
+                            detail,
+                            attempt.elapsed_ms
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (
+                    candidate_status,
+                    candidate_rows,
+                    snapshot.attempt_summary.clone(),
+                    attempt_detail,
+                )
+            }
+            None => (String::new(), Vec::new(), String::new(), String::new()),
+        };
+    let candidates_signature = candidate_rows
+        .iter()
+        .map(|(candidate, is_selected)| {
+            format!(
+                "{}|{}|{}|{}|{}",
+                candidate.song_id,
+                candidate.title,
+                candidate.artist.clone().unwrap_or_default(),
+                candidate.duration_ms.unwrap_or(0),
+                is_selected
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if candidates_signature != state.candidates_signature {
+        let rows = candidate_rows
+            .iter()
+            .map(|(candidate, is_selected)| LyricCandidateRow {
+                song_id: candidate.song_id.clone().into(),
+                title: candidate.title.clone().into(),
+                artist: candidate.artist.clone().unwrap_or_default().into(),
+                duration: candidate
+                    .duration_ms
+                    .filter(|duration| *duration > 0)
+                    .map(|duration| crate::model::format_duration(duration as i64))
+                    .unwrap_or_default()
+                    .into(),
+                selected: *is_selected,
+            })
+            .collect::<Vec<_>>();
+        draft.set_lyrics_candidates(ModelRc::new(VecModel::from(rows)));
+        state.candidates_signature = candidates_signature;
+    }
+    sync_text!(
+        draft,
+        get_lyrics_candidate_status,
+        set_lyrics_candidate_status,
+        candidate_status
+    );
+    sync_text!(
+        draft,
+        get_lyrics_attempt_summary,
+        set_lyrics_attempt_summary,
+        attempt_summary
+    );
+    sync_text!(
+        draft,
+        get_lyrics_attempt_detail,
+        set_lyrics_attempt_detail,
+        attempt_detail
+    );
+
+    let lines_changed = state.lines_version != state.rendered_lines_version;
+    let (active, rows_to_set) = {
+        let display = display_data(state);
+        sync_text!(
+            draft,
+            get_lyrics_display_title,
+            set_lyrics_display_title,
+            display.title
+        );
+        sync_text!(
+            draft,
+            get_lyrics_display_meta,
+            set_lyrics_display_meta,
+            display.meta
+        );
+        sync_text!(
+            draft,
+            get_lyrics_display_source,
+            set_lyrics_display_source,
+            display.source
+        );
+        sync_text!(
+            draft,
+            get_lyrics_display_status,
+            set_lyrics_display_status,
+            display.status
+        );
+        sync_text!(
+            draft,
+            get_lyrics_display_duration,
+            set_lyrics_display_duration,
+            display.duration
+        );
+        sync_text!(
+            draft,
+            get_lyrics_display_empty,
+            set_lyrics_display_empty,
+            display.empty
+        );
+        if draft.get_lyrics_display_fixture() != display.fixture {
+            draft.set_lyrics_display_fixture(display.fixture);
         }
-        LyricsPreviewMode::Current => {
-            active_index_for(&display.lines, state.playback_ms.max(0) as u64, None)
-        }
+        let active = match state.preview_mode {
+            LyricsPreviewMode::Empty => -1,
+            LyricsPreviewMode::Fixture => {
+                let time_ms = state
+                    .fixture_started
+                    .map(|started| started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+                    .unwrap_or(0);
+                active_index_for(display.lines, time_ms, display.loop_total_ms)
+            }
+            LyricsPreviewMode::Current => {
+                active_index_for(display.lines, state.playback_ms.max(0) as u64, None)
+            }
+        };
+        let rows = lines_changed.then(|| {
+            display
+                .lines
+                .iter()
+                .map(|line| LyricRow {
+                    text: line.text.clone().into(),
+                    translation: line.translation.clone().into(),
+                    start_label: format_start_label(line.start_ms).into(),
+                    timed: line.end_ms > line.start_ms || line.start_ms > 0,
+                })
+                .collect::<Vec<_>>()
+        });
+        (active, rows)
     };
+    if let Some(rows) = rows_to_set {
+        draft.set_lyrics_lines(ModelRc::new(VecModel::from(rows)));
+        state.rendered_lines_version = state.lines_version;
+        state.line_model_builds = state.line_model_builds.wrapping_add(1);
+        state.active_index = -1;
+    }
     if state.active_index != active || draft.get_lyrics_active_index() != active {
         state.active_index = active;
         draft.set_lyrics_active_index(active);
@@ -724,15 +1426,12 @@ pub(super) fn install(
         let mut current = state.borrow_mut();
         *current = LyricsState {
             base_url: bridge.lyrics_url(),
+            bridge: Some(Arc::clone(&bridge)),
+            request_generation: 1,
             ..LyricsState::default()
         };
-        reload_catalog(ui, bridge.as_ref(), &mut current);
-        let _ = reload_preview(
-            bridge.as_ref(),
-            &mut current,
-            LyricsPreviewMode::Fixture,
-            false,
-        );
+        let generation = current.request_generation;
+        dispatch(&mut current, &bridge, JobRequest::Init { generation });
         render(ui, &mut current);
     }
 
@@ -753,17 +1452,8 @@ pub(super) fn install(
             }
             if next == "lyrics" {
                 let mut current = state.borrow_mut();
-                if current.catalog.is_none() {
-                    reload_catalog(&ui, bridge.as_ref(), &mut current);
-                    if current.preview_mode == LyricsPreviewMode::Fixture && current.panel.is_none()
-                    {
-                        let _ = reload_preview(
-                            bridge.as_ref(),
-                            &mut current,
-                            LyricsPreviewMode::Fixture,
-                            false,
-                        );
-                    }
+                if current.catalog.is_none() && !current.busy {
+                    request_catalog(&mut current, &bridge);
                 }
                 if current.preview_mode == LyricsPreviewMode::Fixture {
                     current.fixture_started = Some(Instant::now());
@@ -780,8 +1470,8 @@ pub(super) fn install(
         draft.on_set_lyrics_preset(move |preset| {
             let Some(ui) = weak.upgrade() else { return };
             let mut current = state.borrow_mut();
-            if current.catalog.is_none() {
-                reload_catalog(&ui, bridge.as_ref(), &mut current);
+            if current.catalog.is_none() && !current.busy {
+                request_catalog(&mut current, &bridge);
             }
             let label = match current.catalog.as_ref().and_then(|catalog| {
                 catalog
@@ -837,16 +1527,30 @@ pub(super) fn install(
             let Some(ui) = weak.upgrade() else { return };
             let target = LyricsPreviewMode::from_key(mode.as_str());
             let mut current = state.borrow_mut();
-            if current.catalog.is_none() {
-                reload_catalog(&ui, bridge.as_ref(), &mut current);
+            if current.catalog.is_none() && !current.busy {
+                request_catalog(&mut current, &bridge);
             }
             // "current" here is local-only: it never calls the external provider.
             let local_only = target == LyricsPreviewMode::Current;
-            if let Err(error) = reload_preview(bridge.as_ref(), &mut current, target, local_only) {
-                if target == LyricsPreviewMode::Current {
-                    set_notice(&ui, &error.diagnostic_text(), true);
-                }
-            }
+            current.preview_mode = target;
+            current.request_generation = current.request_generation.wrapping_add(1);
+            let generation = current.request_generation;
+            let token = (target == LyricsPreviewMode::Current).then(|| current.current.token());
+            let candidate = (target == LyricsPreviewMode::Current)
+                .then(|| current.selected_candidate.clone())
+                .flatten();
+            dispatch(
+                &mut current,
+                &bridge,
+                JobRequest::Panel {
+                    generation,
+                    mode: target,
+                    local_only,
+                    candidate,
+                    token,
+                    announce: PanelAnnounce::None,
+                },
+            );
             render(&ui, &mut current);
         });
     }
@@ -858,32 +1562,32 @@ pub(super) fn install(
         draft.on_refresh_lyrics(move || {
             let Some(ui) = weak.upgrade() else { return };
             let mut current = state.borrow_mut();
-            if current.catalog.is_none() {
-                reload_catalog(&ui, bridge.as_ref(), &mut current);
+            if current.catalog.is_none() && !current.busy {
+                request_catalog(&mut current, &bridge);
             }
-            match reload_preview(
-                bridge.as_ref(),
+            if !current.current.has_song() || current.current.item_id.is_empty() {
+                current.import_status = "当前没有歌曲，无法查询歌词".to_string();
+                render(&ui, &mut current);
+                set_notice(&ui, "当前没有歌曲，无法查询歌词", true);
+                return;
+            }
+            current.request_generation = current.request_generation.wrapping_add(1);
+            let generation = current.request_generation;
+            let token = current.current.token();
+            let candidate = current.selected_candidate.clone();
+            current.import_status = "正在后台查询当前歌曲歌词…".to_string();
+            dispatch(
                 &mut current,
-                LyricsPreviewMode::Current,
-                false,
-            ) {
-                Ok(()) => {
-                    let (status, source) = current
-                        .current_panel
-                        .as_ref()
-                        .map(|snapshot| {
-                            (snapshot.status_label.clone(), snapshot.source.label.clone())
-                        })
-                        .unwrap_or_else(|| ("等待歌词".to_string(), "—".to_string()));
-                    current.import_status = format!("歌词状态已刷新：{status}（来源：{source}）");
-                    set_notice(&ui, &format!("歌词状态已刷新：{status}"), false);
-                }
-                Err(error) => {
-                    current.import_status =
-                        format!("刷新歌词状态失败：{}", error.diagnostic_text());
-                    set_notice(&ui, &error.diagnostic_text(), true);
-                }
-            }
+                &bridge,
+                JobRequest::Panel {
+                    generation,
+                    mode: LyricsPreviewMode::Current,
+                    local_only: false,
+                    candidate,
+                    token: Some(token),
+                    announce: PanelAnnounce::Refresh,
+                },
+            );
             render(&ui, &mut current);
         });
     }
@@ -914,6 +1618,28 @@ pub(super) fn install(
                 set_notice(&ui, "当前没有歌曲，无法绑定歌词", true);
                 return;
             }
+            if current.draft_frozen
+                || current
+                    .draft_owner
+                    .as_ref()
+                    .is_some_and(|owner| !owner.matches(&current.current))
+            {
+                let owner = current
+                    .draft_owner
+                    .as_ref()
+                    .map(RequestToken::label)
+                    .unwrap_or_else(|| "其他歌曲".to_string());
+                current.import_status = format!(
+                    "导入草稿属于「{owner}」，不会写入当前歌曲「{}」；请切回原歌曲或点击「改绑到当前歌曲」",
+                    current.current.title
+                );
+                render(&ui, &mut current);
+                set_notice(&ui, "已保留原歌曲的导入草稿，未写入当前歌曲", true);
+                return;
+            }
+            let token = current.current.token();
+            current.draft_owner = Some(token.clone());
+            current.draft_frozen = false;
             let input = LyricsImportInput {
                 item_id: current.current.item_id.clone(),
                 song_id: current.current.song_id.clone(),
@@ -922,31 +1648,20 @@ pub(super) fn install(
                 text,
                 filename: (!filename.trim().is_empty()).then(|| filename.trim().to_string()),
             };
-            match bridge.import_lyrics(input, unix_time_ms()) {
-                Ok(receipt) => {
-                    current.import_status = receipt.message.clone();
-                    match reload_preview(
-                        bridge.as_ref(),
-                        &mut current,
-                        LyricsPreviewMode::Current,
-                        true,
-                    ) {
-                        Ok(()) => set_notice(&ui, &receipt.message, false),
-                        Err(error) => {
-                            current.import_status = format!(
-                                "{}；但读取本地歌词失败：{}",
-                                receipt.message,
-                                error.diagnostic_text()
-                            );
-                            set_notice(&ui, &error.diagnostic_text(), true);
-                        }
-                    }
-                }
-                Err(error) => {
-                    current.import_status = format!("导入失败：{}", error.diagnostic_text());
-                    set_notice(&ui, &error.diagnostic_text(), true);
-                }
-            }
+            current.request_generation = current.request_generation.wrapping_add(1);
+            let generation = current.request_generation;
+            let candidate = current.selected_candidate.clone();
+            current.import_status = "正在后台保存本地歌词…".to_string();
+            dispatch(
+                &mut current,
+                &bridge,
+                JobRequest::Import {
+                    generation,
+                    token,
+                    candidate,
+                    input,
+                },
+            );
             render(&ui, &mut current);
         });
     }
@@ -964,6 +1679,10 @@ pub(super) fn install(
                         let draft = ui.global::<OverlayDraft>();
                         draft.set_lyrics_import_text(text.clone().into());
                         draft.set_lyrics_import_filename(filename.clone().into());
+                        if current.current.has_song() {
+                            current.draft_owner = Some(current.current.token());
+                            current.draft_frozen = false;
+                        }
                         current.import_status = format!(
                             "已载入 {filename}（{} 字符），点击「导入到当前歌曲」生效",
                             text.chars().count()
@@ -996,8 +1715,148 @@ pub(super) fn install(
                 draft.set_lyrics_import_filename("原创虚构测试.lrc".into());
             }
             let mut current = state.borrow_mut();
+            if current.current.has_song() {
+                current.draft_owner = Some(current.current.token());
+                current.draft_frozen = false;
+            }
             current.import_status =
                 "已填入原创虚构测试 LRC（仅本地测试，不含外部歌词）".to_string();
+            render(&ui, &mut current);
+        });
+    }
+
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        draft.on_lyrics_import_text_edited(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut current = state.borrow_mut();
+            if current.current.has_song() {
+                match current.draft_owner.as_ref() {
+                    None => {
+                        current.draft_owner = Some(current.current.token());
+                        current.draft_frozen = false;
+                    }
+                    Some(owner) if owner.matches(&current.current) => {
+                        current.draft_frozen = false;
+                    }
+                    Some(_) => {
+                        // A frozen draft from another song stays frozen until the
+                        // user explicitly rebinds it.
+                    }
+                }
+            }
+            render(&ui, &mut current);
+        });
+    }
+
+    {
+        let state = Rc::clone(&state);
+        let weak = ui.as_weak();
+        draft.on_rebind_lyrics_draft(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut current = state.borrow_mut();
+            if !current.current.has_song() || current.current.item_id.is_empty() {
+                set_notice(&ui, "当前没有歌曲，无法改绑草稿", true);
+                return;
+            }
+            current.draft_owner = Some(current.current.token());
+            current.draft_frozen = false;
+            current.import_status = format!(
+                "已将导入草稿改绑到当前歌曲：{}（尚未导入，点击「导入到当前歌曲」后生效）",
+                current.current.title
+            );
+            render(&ui, &mut current);
+            set_notice(&ui, "已将导入草稿改绑到当前歌曲", false);
+        });
+    }
+
+    {
+        let state = Rc::clone(&state);
+        let bridge = Arc::clone(&bridge);
+        let weak = ui.as_weak();
+        draft.on_select_lyrics_candidate(move |song_id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let candidate = song_id.to_string();
+            let mut current = state.borrow_mut();
+            if !current.current.has_song() {
+                set_notice(&ui, "当前没有歌曲，无法预览候选", true);
+                return;
+            }
+            let known = matching_current_panel(&current)
+                .map(|snapshot| {
+                    snapshot
+                        .candidates
+                        .iter()
+                        .any(|item| item.song_id == candidate)
+                })
+                .unwrap_or(false);
+            if !known {
+                set_notice(&ui, "所选候选不在当前同名候选中", true);
+                return;
+            }
+            current.selected_candidate = Some(candidate.clone());
+            current.candidate_written_back = false;
+            current.candidate_writeback_note.clear();
+            current.request_generation = current.request_generation.wrapping_add(1);
+            let generation = current.request_generation;
+            let token = current.current.token();
+            current.import_status = "正在后台只读预览所选候选（不会写回）…".to_string();
+            dispatch(
+                &mut current,
+                &bridge,
+                JobRequest::Panel {
+                    generation,
+                    mode: LyricsPreviewMode::Current,
+                    local_only: false,
+                    candidate: Some(candidate),
+                    token: Some(token),
+                    announce: PanelAnnounce::CandidatePreview,
+                },
+            );
+            render(&ui, &mut current);
+        });
+    }
+
+    {
+        let state = Rc::clone(&state);
+        let bridge = Arc::clone(&bridge);
+        let weak = ui.as_weak();
+        draft.on_resolve_lyrics_candidate(move |song_id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let candidate = song_id.to_string();
+            let mut current = state.borrow_mut();
+            if !current.current.has_song() {
+                set_notice(&ui, "当前没有歌曲，无法写回候选", true);
+                return;
+            }
+            let known = matching_current_panel(&current)
+                .map(|snapshot| {
+                    snapshot
+                        .candidates
+                        .iter()
+                        .any(|item| item.song_id == candidate)
+                })
+                .unwrap_or(false);
+            if !known {
+                set_notice(&ui, "所选候选不在当前同名候选中", true);
+                return;
+            }
+            current.selected_candidate = Some(candidate.clone());
+            current.candidate_writeback_note.clear();
+            current.request_generation = current.request_generation.wrapping_add(1);
+            let generation = current.request_generation;
+            let token = current.current.token();
+            current.import_status = "正在解析候选并尝试写回缺失元数据…".to_string();
+            dispatch(
+                &mut current,
+                &bridge,
+                JobRequest::Resolve {
+                    generation,
+                    token,
+                    candidate,
+                },
+            );
             render(&ui, &mut current);
         });
     }
@@ -1007,14 +1866,32 @@ pub(super) fn sync(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot) {
     let state = state_handle();
     let mut current = state.borrow_mut();
     let next = CurrentRef::from_snapshot(snapshot);
-    if next != current.current {
-        current.current = next;
+    let identity_changed = next.item_id != current.current.item_id
+        || next.song_id != current.current.song_id
+        || next.title != current.current.title
+        || next.artist != current.current.artist;
+    current.current = next;
+    if identity_changed {
         // The current song changed: never keep lyrics that belong to the old song.
         current.current_panel = None;
+        current.selected_candidate = None;
+        current.candidate_written_back = false;
+        current.candidate_writeback_note.clear();
+        current.preview_error = None;
+        current.active_index = -1;
+        current.request_generation = current.request_generation.wrapping_add(1);
+        current.lines_version = current.lines_version.wrapping_add(1);
         if current.preview_mode == LyricsPreviewMode::Current {
             current.panel = None;
-            current.preview_error = None;
-            current.active_index = -1;
+        }
+        // Preserve a non-empty import draft across song switches, but freeze it
+        // so it can never be written into a different song by accident.
+        let text = ui.global::<OverlayDraft>().get_lyrics_import_text();
+        if text.trim().is_empty() {
+            current.draft_owner = None;
+            current.draft_frozen = false;
+        } else if let Some(owner) = current.draft_owner.as_ref() {
+            current.draft_frozen = !owner.matches(&current.current);
         }
     }
     current.playback_ms = snapshot.song_ms.max(0);
@@ -1028,19 +1905,8 @@ pub(super) fn tick(ui: &ConsoleWindow, elapsed: i32) {
     }
     let state = state_handle();
     let mut current = state.borrow_mut();
-    let lines = match current.preview_mode {
-        LyricsPreviewMode::Fixture | LyricsPreviewMode::Empty => current
-            .panel
-            .as_ref()
-            .map(|panel| panel.snapshot.lines.clone())
-            .unwrap_or_default(),
-        LyricsPreviewMode::Current => current
-            .current_panel
-            .as_ref()
-            .map(|snapshot| snapshot.lines.clone())
-            .unwrap_or_default(),
-    };
     let (time_ms, loop_total) = match current.preview_mode {
+        LyricsPreviewMode::Empty => return,
         LyricsPreviewMode::Fixture => {
             let time = current
                 .fixture_started
@@ -1061,9 +1927,22 @@ pub(super) fn tick(ui: &ConsoleWindow, elapsed: i32) {
             };
             (base.saturating_add(advance), None)
         }
-        LyricsPreviewMode::Empty => return,
     };
-    let next = active_index_for(&lines, time_ms, loop_total);
+    let next = {
+        let lines: &[LyricLineData] = match current.preview_mode {
+            LyricsPreviewMode::Fixture | LyricsPreviewMode::Empty => current
+                .panel
+                .as_ref()
+                .map(|panel| panel.snapshot.lines.as_slice())
+                .unwrap_or(&[]),
+            LyricsPreviewMode::Current => current
+                .current_panel
+                .as_ref()
+                .map(|snapshot| snapshot.lines.as_slice())
+                .unwrap_or(&[]),
+        };
+        active_index_for(lines, time_ms, loop_total)
+    };
     if next != current.active_index {
         current.active_index = next;
         if draft.get_lyrics_active_index() != next {
@@ -1103,9 +1982,16 @@ mod tests {
         calls: Vec<String>,
         catalog_error: Option<ConsoleError>,
         panel_error: Option<ConsoleError>,
+        import_error: Option<ConsoleError>,
         imported: bool,
         picked: Option<PathBuf>,
         last_import: Option<LyricsImportInput>,
+        panel_override: Option<LyricsSnapshot>,
+        local_override: Option<LyricsSnapshot>,
+        candidate_panels: std::collections::HashMap<String, LyricsSnapshot>,
+        resolved: Vec<String>,
+        resolve_metadata_saved: bool,
+        delay_ms: u64,
     }
 
     struct FakeBridge {
@@ -1122,6 +2008,23 @@ mod tests {
             }),
             state,
         )
+    }
+
+    fn pump_jobs(ui: &ConsoleWindow) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            pump(ui);
+            let pending = state_handle().borrow().pending_jobs;
+            if pending == 0 {
+                pump(ui);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "lyrics worker did not finish in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     fn catalog() -> LyricsCatalogData {
@@ -1219,7 +2122,7 @@ mod tests {
             "ok": true,
             "fixture": false,
             "preview": false,
-            "song": {"itemId": "item-1", "songId": "song-1", "title": "虚构曲", "artist": "虚构歌手", "durationMs": 185000},
+            "song": {"itemId": "item-1", "songId": "song-1", "rawSongId": "song-1", "title": "虚构曲", "artist": "虚构歌手", "durationMs": 185000},
             "source": {"kind": "local-import", "provider": "local-import", "label": "本地导入（仅本机）", "authorization": "local-user-file"},
             "lookup": {
                 "duration": {"durationMs": 185000, "source": "library", "status": "known"},
@@ -1240,12 +2143,15 @@ mod tests {
             "ok": true,
             "fixture": false,
             "preview": false,
-            "song": {"itemId": "item-1", "songId": "song-1", "title": "虚构曲", "artist": "虚构歌手", "durationMs": 185000},
-            "source": {"kind": "none", "provider": "", "label": "未找到歌词", "authorization": "none"},
+            "song": {"itemId": "item-1", "songId": "song-1", "rawSongId": "song-1", "title": "虚构曲", "artist": "虚构歌手", "durationMs": 185000},
+            "source": {"kind": "local-miss", "provider": "", "label": "本地未导入（未请求第三方来源）", "authorization": "none"},
             "lookup": {
                 "duration": {"durationMs": 185000, "source": "library", "status": "known"},
                 "lyricsStatus": "not_found",
-                "lyrics": null
+                "lyrics": null,
+                "attempts": [
+                    {"stage": "lyrics", "provider": "local-import", "status": "not_found", "detail": "仅查询本地导入歌词，未调用第三方来源", "elapsedMs": 0}
+                ]
             }
         }))
         .unwrap()
@@ -1256,9 +2162,9 @@ mod tests {
             "ok": true,
             "fixture": false,
             "preview": false,
-            "song": {"itemId": "item-1", "songId": "song-1", "title": "虚构曲", "artist": "虚构歌手", "durationMs": null},
+            "song": {"itemId": "item-1", "songId": "song-1", "rawSongId": "song-1", "title": "虚构曲", "artist": "虚构歌手", "durationMs": null},
             "source": {"kind": "provider", "provider": "amll-ttml-db", "label": "AMLL TTML DB（公共只读）", "authorization": "public-readonly"},
-            "binding": {"status": "song_id"},
+            "binding": {"status": "song_id", "rawSongId": "song-1", "songId": "song-1"},
             "lookup": {
                 "duration": {"durationMs": null, "source": "unknown", "status": "unknown", "fallback": false},
                 "lyricsStatus": "found",
@@ -1271,9 +2177,120 @@ mod tests {
         .unwrap()
     }
 
+    fn unique_inferred_snapshot() -> LyricsSnapshot {
+        parse_lyrics_snapshot(&json!({
+            "ok": true,
+            "fixture": false,
+            "preview": false,
+            "song": {
+                "itemId": "item-1",
+                "songId": "lib-A",
+                "rawSongId": null,
+                "title": "晴天",
+                "artist": "虚构歌手A",
+                "creditArtist": "虚构歌手A",
+                "durationMs": null
+            },
+            "source": {"kind": "local-import", "provider": "local-import", "label": "本地导入（仅本机）", "authorization": "local-user-file"},
+            "binding": {"status": "title_artist", "rawSongId": null, "songId": "lib-A", "inferred": true},
+            "lookup": {
+                "duration": {"durationMs": null, "source": "unknown", "status": "unknown"},
+                "lyricsStatus": "found",
+                "lyrics": {"provider": "local-import", "lines": [
+                    {"startMs": 0, "endMs": 4000, "text": "原创合成 · 晴天候选第一行"},
+                    {"startMs": 4000, "endMs": 8000, "text": "只用于本地测试"}
+                ]}
+            }
+        }))
+        .unwrap()
+    }
+
+    fn ambiguous_snapshot() -> LyricsSnapshot {
+        parse_lyrics_snapshot(&json!({
+            "ok": true,
+            "fixture": false,
+            "preview": false,
+            "song": {
+                "itemId": "item-1",
+                "songId": null,
+                "rawSongId": null,
+                "title": "晴天",
+                "artist": null,
+                "creditArtist": "虚构歌手A",
+                "durationMs": null
+            },
+            "source": {"kind": "ambiguous", "provider": "", "label": "同名歌曲待选择（未查询来源）", "authorization": "none"},
+            "binding": {
+                "status": "ambiguous",
+                "rawSongId": null,
+                "songId": null,
+                "inferred": false,
+                "writebackBlockedReason": "ambiguous-song-binding",
+                "lookupBlockedReason": "ambiguous-song-binding",
+                "candidates": [
+                    {"songId": "lib-A", "title": "晴天", "artist": "虚构歌手A", "durationMs": 200000, "selected": false},
+                    {"songId": "lib-B", "title": "晴天", "artist": "虚构歌手B", "durationMs": 210000, "selected": false}
+                ]
+            },
+            "lookup": {
+                "duration": {"durationMs": null, "source": "unknown", "status": "unknown"},
+                "lyricsStatus": "not_found",
+                "lyrics": null,
+                "attempts": [
+                    {"stage": "query", "provider": "library-binding", "status": "not_found", "detail": "ambiguous-song-binding", "elapsedMs": 0}
+                ]
+            }
+        }))
+        .unwrap()
+    }
+
+    fn candidate_snapshot(song_id: &str, artist: &str) -> LyricsSnapshot {
+        parse_lyrics_snapshot(&json!({
+            "ok": true,
+            "fixture": false,
+            "preview": false,
+            "song": {
+                "itemId": "item-1",
+                "songId": song_id,
+                "rawSongId": null,
+                "title": "晴天",
+                "artist": artist,
+                "creditArtist": "虚构歌手A",
+                "durationMs": 200000
+            },
+            "source": {"kind": "provider", "provider": "amll-ttml-db", "label": "AMLL TTML DB（公共只读）", "authorization": "public-readonly"},
+            "binding": {
+                "status": "selected_candidate",
+                "rawSongId": null,
+                "songId": song_id,
+                "inferred": true,
+                "selectedCandidateSongId": song_id,
+                "candidates": [
+                    {"songId": "lib-A", "title": "晴天", "artist": "虚构歌手A", "durationMs": 200000, "selected": song_id == "lib-A"},
+                    {"songId": "lib-B", "title": "晴天", "artist": "虚构歌手B", "durationMs": 210000, "selected": song_id == "lib-B"}
+                ]
+            },
+            "lookup": {
+                "duration": {"durationMs": 200000, "source": "library", "status": "known"},
+                "lyricsStatus": "found",
+                "lyrics": {"provider": "amll-ttml-db", "lines": [
+                    {"startMs": 0, "endMs": 4000, "text": format!("虚构候选 {song_id} 第一行")},
+                    {"startMs": 4000, "endMs": 8000, "text": "原创合成歌词，非外部来源"}
+                ]}
+            }
+        }))
+        .unwrap()
+    }
+
     impl ConsoleBridge for FakeBridge {
         fn snapshot(&self, _now_ms: i64) -> Result<ConsoleSnapshot, ConsoleError> {
-            Ok(console_snapshot("item-1", "song-1", "虚构曲", 185_000, 0))
+            Ok(console_snapshot(
+                "item-1",
+                Some("song-1"),
+                "虚构曲",
+                185_000,
+                0,
+            ))
         }
 
         fn dispatch(
@@ -1303,31 +2320,101 @@ mod tests {
             local_only: bool,
             _now_ms: i64,
         ) -> Result<LyricsPanelData, ConsoleError> {
-            let mut guard = self.state.lock().unwrap();
-            guard
-                .calls
-                .push(format!("panel:{}:{}", mode.as_str(), local_only));
-            if let Some(error) = guard
-                .panel_error
-                .clone()
-                .or_else(|| guard.catalog_error.clone())
-            {
-                return Err(error);
-            }
-            let snapshot = match mode {
-                LyricsPreviewMode::Fixture => fixture_snapshot(),
-                LyricsPreviewMode::Empty => empty_snapshot(),
-                LyricsPreviewMode::Current if local_only && guard.imported => {
-                    local_snapshot_found()
+            let (snapshot, delay) = {
+                let mut guard = self.state.lock().unwrap();
+                guard
+                    .calls
+                    .push(format!("panel:{}:{}", mode.as_str(), local_only));
+                if let Some(error) = guard
+                    .panel_error
+                    .clone()
+                    .or_else(|| guard.catalog_error.clone())
+                {
+                    return Err(error);
                 }
-                LyricsPreviewMode::Current if local_only => local_snapshot_missing(),
-                LyricsPreviewMode::Current => provider_snapshot(),
+                let snapshot = match mode {
+                    LyricsPreviewMode::Fixture => fixture_snapshot(),
+                    LyricsPreviewMode::Empty => empty_snapshot(),
+                    LyricsPreviewMode::Current => {
+                        let override_snapshot = if local_only {
+                            guard.local_override.clone()
+                        } else {
+                            guard.panel_override.clone()
+                        };
+                        match override_snapshot {
+                            Some(snapshot) => snapshot,
+                            None if local_only && guard.imported => local_snapshot_found(),
+                            None if local_only => local_snapshot_missing(),
+                            None => provider_snapshot(),
+                        }
+                    }
+                };
+                (snapshot, guard.delay_ms)
             };
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
             Ok(LyricsPanelData {
                 snapshot,
                 presets: catalog().presets,
                 sources: catalog().sources,
             })
+        }
+
+        fn lyrics_panel_for_candidate(
+            &self,
+            mode: LyricsPreviewMode,
+            local_only: bool,
+            candidate_song_id: Option<&str>,
+            now_ms: i64,
+        ) -> Result<LyricsPanelData, ConsoleError> {
+            let Some(candidate) = candidate_song_id.map(str::trim).filter(|id| !id.is_empty())
+            else {
+                return self.lyrics_panel(mode, local_only, now_ms);
+            };
+            let (snapshot, delay) = {
+                let mut guard = self.state.lock().unwrap();
+                guard.calls.push(format!(
+                    "panel:{}:{}:candidate={candidate}",
+                    mode.as_str(),
+                    local_only
+                ));
+                (
+                    guard.candidate_panels.get(candidate).cloned(),
+                    guard.delay_ms,
+                )
+            };
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            let snapshot = snapshot
+                .ok_or_else(|| ConsoleError::new("candidate_not_found", "测试桥未配置该候选"))?;
+            Ok(LyricsPanelData {
+                snapshot,
+                presets: catalog().presets,
+                sources: catalog().sources,
+            })
+        }
+
+        fn resolve_lyrics_candidate(
+            &self,
+            candidate_song_id: &str,
+            _now_ms: i64,
+        ) -> Result<LyricsSnapshot, ConsoleError> {
+            let mut guard = self.state.lock().unwrap();
+            guard.calls.push(format!("resolve:{candidate_song_id}"));
+            guard.resolved.push(candidate_song_id.to_string());
+            let mut snapshot = guard
+                .candidate_panels
+                .get(candidate_song_id)
+                .cloned()
+                .ok_or_else(|| ConsoleError::new("candidate_not_found", "测试桥未配置该候选"))?;
+            snapshot.binding_status = "selected_candidate".to_string();
+            snapshot.metadata_saved = guard.resolve_metadata_saved;
+            for candidate in snapshot.candidates.iter_mut() {
+                candidate.selected = candidate.song_id == candidate_song_id;
+            }
+            Ok(snapshot)
         }
 
         fn import_lyrics(
@@ -1339,12 +2426,16 @@ mod tests {
             guard
                 .calls
                 .push(format!("import:{}:{}", input.item_id, input.title));
+            if let Some(error) = guard.import_error.clone() {
+                return Err(error);
+            }
             guard.last_import = Some(input);
             guard.imported = true;
             Ok(LyricsImportReceipt {
                 line_count: 4,
                 timed: true,
                 filename: Some("原创虚构测试.lrc".into()),
+                lyrics_revision: 2,
                 message: "已导入 4 行 LRC 歌词到当前歌曲（原创虚构测试.lrc）".into(),
             })
         }
@@ -1360,7 +2451,7 @@ mod tests {
 
     fn console_snapshot(
         item_id: &str,
-        song_id: &str,
+        song_id: Option<&str>,
         title: &str,
         duration_ms: u64,
         song_ms: i64,
@@ -1431,12 +2522,19 @@ mod tests {
         let (bridge, state) = fake_bridge();
         install(&ui, bridge, false);
         let draft = ui.global::<OverlayDraft>();
+        assert!(draft.get_lyrics_busy());
+        pump_jobs(&ui);
+        assert!(!draft.get_lyrics_busy());
 
         assert!(draft.get_lyrics_service_ready());
-        assert_eq!(
-            draft.get_lyrics_service_status().as_str(),
-            "本地歌词服务已连接"
-        );
+        assert!(draft
+            .get_lyrics_service_status()
+            .as_str()
+            .contains("本地歌词服务已连接"));
+        assert!(draft
+            .get_lyrics_service_status()
+            .as_str()
+            .contains("非来源健康探测"));
         assert_eq!(draft.get_lyrics_presets().row_count(), 2);
         assert_eq!(draft.get_lyrics_preset().as_str(), "amll_like");
         assert_eq!(
@@ -1473,6 +2571,7 @@ mod tests {
         let (bridge, state) = fake_bridge();
         install(&ui, bridge, false);
         let draft = ui.global::<OverlayDraft>();
+        pump_jobs(&ui);
         assert_eq!(draft.get_mode().as_str(), "legacy");
 
         draft.invoke_set_mode("lyrics".into());
@@ -1514,8 +2613,10 @@ mod tests {
         let (bridge, state) = fake_bridge();
         install(&ui, bridge, false);
         let draft = ui.global::<OverlayDraft>();
+        pump_jobs(&ui);
 
         draft.invoke_set_lyrics_preview_mode("empty".into());
+        pump_jobs(&ui);
         assert_eq!(draft.get_lyrics_preview_mode().as_str(), "empty");
         assert_eq!(draft.get_lyrics_lines().row_count(), 0);
         assert_eq!(draft.get_lyrics_display_title().as_str(), "无歌词空态预览");
@@ -1533,18 +2634,23 @@ mod tests {
         );
 
         draft.invoke_set_lyrics_preview_mode("fixture".into());
+        pump_jobs(&ui);
         assert_eq!(draft.get_lyrics_lines().row_count(), 4);
         assert!(draft.get_lyrics_display_fixture());
 
         sync(
             &ui,
-            &console_snapshot("item-1", "song-1", "虚构曲", 185_000, 0),
+            &console_snapshot("item-1", Some("song-1"), "虚构曲", 185_000, 0),
         );
         draft.invoke_set_lyrics_preview_mode("current".into());
+        pump_jobs(&ui);
         assert_eq!(call_count(&state, "panel:current:true"), 1);
         assert_eq!(call_count(&state, "panel:current:false"), 0);
         assert_eq!(draft.get_lyrics_display_title().as_str(), "虚构曲");
-        assert_eq!(draft.get_lyrics_display_status().as_str(), "未找到歌词");
+        assert_eq!(
+            draft.get_lyrics_display_status().as_str(),
+            "本地未导入（未请求第三方来源）"
+        );
         assert_eq!(draft.get_lyrics_lines().row_count(), 0);
         assert!(draft
             .get_lyrics_display_empty()
@@ -1556,6 +2662,7 @@ mod tests {
         );
 
         draft.invoke_refresh_lyrics();
+        pump_jobs(&ui);
         assert_eq!(call_count(&state, "panel:current:false"), 1);
         assert_eq!(draft.get_lyrics_lines().row_count(), 2);
         assert_eq!(
@@ -1576,9 +2683,10 @@ mod tests {
         let (bridge, state) = fake_bridge();
         install(&ui, bridge, false);
         let draft = ui.global::<OverlayDraft>();
+        pump_jobs(&ui);
         sync(
             &ui,
-            &console_snapshot("item-1", "song-1", "虚构曲", 185_000, 0),
+            &console_snapshot("item-1", Some("song-1"), "虚构曲", 185_000, 0),
         );
         assert!(draft.get_lyrics_has_current());
         assert_eq!(draft.get_lyrics_current_title().as_str(), "虚构曲");
@@ -1599,6 +2707,7 @@ mod tests {
         );
 
         draft.invoke_import_lyrics_text();
+        pump_jobs(&ui);
         assert_eq!(call_count(&state, "import:item-1:虚构曲"), 1);
         let imported = state.lock().unwrap().last_import.clone().unwrap();
         assert_eq!(imported.song_id.as_deref(), Some("song-1"));
@@ -1634,17 +2743,19 @@ mod tests {
         let (bridge, state) = fake_bridge();
         install(&ui, bridge, false);
         let draft = ui.global::<OverlayDraft>();
+        pump_jobs(&ui);
         sync(
             &ui,
-            &console_snapshot("item-1", "song-1", "虚构曲", 185_000, 0),
+            &console_snapshot("item-1", Some("song-1"), "虚构曲", 185_000, 0),
         );
         draft.invoke_fill_lyrics_fixture();
         draft.invoke_import_lyrics_text();
+        pump_jobs(&ui);
         assert_eq!(draft.get_lyrics_lines().row_count(), 4);
 
         sync(
             &ui,
-            &console_snapshot("item-2", "song-2", "另一首", 200_000, 0),
+            &console_snapshot("item-2", Some("song-2"), "另一首", 200_000, 0),
         );
         assert_eq!(draft.get_lyrics_current_title().as_str(), "另一首");
         assert_eq!(draft.get_lyrics_current_item_id().as_str(), "item-2");
@@ -1661,6 +2772,7 @@ mod tests {
 
         // The fake provider still answers for item-1; the console must reject it.
         draft.invoke_refresh_lyrics();
+        pump_jobs(&ui);
         assert_eq!(draft.get_lyrics_lines().row_count(), 0);
         assert!(draft
             .get_lyrics_display_status()
@@ -1685,6 +2797,7 @@ mod tests {
         state.lock().unwrap().picked = Some(file.clone());
         install(&ui, bridge, false);
         let draft = ui.global::<OverlayDraft>();
+        pump_jobs(&ui);
 
         draft.invoke_pick_lyrics_file();
         assert_eq!(
@@ -1716,6 +2829,7 @@ mod tests {
         ));
         install(&ui, bridge, false);
         let draft = ui.global::<OverlayDraft>();
+        pump_jobs(&ui);
         assert!(!draft.get_lyrics_service_ready());
         assert!(draft
             .get_lyrics_service_status()
@@ -1747,20 +2861,23 @@ mod tests {
         let (bridge, _state) = fake_bridge();
         install(&ui, bridge, false);
         let draft = ui.global::<OverlayDraft>();
+        pump_jobs(&ui);
         sync(
             &ui,
-            &console_snapshot("item-1", "song-1", "虚构曲", 185_000, 4_500),
+            &console_snapshot("item-1", Some("song-1"), "虚构曲", 185_000, 4_500),
         );
         draft.invoke_fill_lyrics_fixture();
         draft.invoke_import_lyrics_text();
+        pump_jobs(&ui);
         draft.invoke_set_mode("lyrics".into());
         draft.invoke_set_lyrics_preview_mode("current".into());
+        pump_jobs(&ui);
         assert_eq!(draft.get_lyrics_lines().row_count(), 4);
         tick(&ui, 0);
         assert_eq!(draft.get_lyrics_active_index(), 1);
         sync(
             &ui,
-            &console_snapshot("item-1", "song-1", "虚构曲", 185_000, 9_000),
+            &console_snapshot("item-1", Some("song-1"), "虚构曲", 185_000, 9_000),
         );
         tick(&ui, 0);
         assert_eq!(draft.get_lyrics_active_index(), 2);
@@ -1768,5 +2885,427 @@ mod tests {
         draft.invoke_set_mode("legacy".into());
         tick(&ui, 0);
         assert_eq!(draft.get_lyrics_active_index(), 2);
+    }
+
+    #[test]
+    fn ordinary_queue_item_without_song_id_displays_unique_local_import() {
+        let ui = test_window();
+        let (bridge, state) = fake_bridge();
+        install(&ui, bridge, false);
+        pump_jobs(&ui);
+        let draft = ui.global::<OverlayDraft>();
+        sync(&ui, &console_snapshot("item-1", None, "晴天", 0, 0));
+        state.lock().unwrap().local_override = Some(unique_inferred_snapshot());
+
+        draft.invoke_set_lyrics_preview_mode("current".into());
+        pump_jobs(&ui);
+
+        assert_eq!(draft.get_lyrics_current_song_id().as_str(), "");
+        assert_eq!(draft.get_lyrics_lines().row_count(), 2);
+        assert_eq!(
+            draft.get_lyrics_display_source().as_str(),
+            "本地导入（仅本机）"
+        );
+        assert_eq!(draft.get_lyrics_current_status().as_str(), "已找到歌词");
+        assert!(!ui.get_notice_error());
+
+        // Cross-layer identity rules: one-way completion is allowed, fixture
+        // previews and conflicting explicit raw IDs are rejected.
+        assert!(snapshot_matches_current(
+            &unique_inferred_snapshot(),
+            "item-1",
+            None,
+            "晴天"
+        ));
+        assert!(!snapshot_matches_current(
+            &fixture_snapshot(),
+            "item-1",
+            None,
+            "晴天"
+        ));
+        assert!(!snapshot_matches_current(
+            &unique_inferred_snapshot(),
+            "item-1",
+            Some("other-raw"),
+            "晴天"
+        ));
+        assert!(!snapshot_matches_current(
+            &unique_inferred_snapshot(),
+            "item-2",
+            None,
+            "晴天"
+        ));
+    }
+
+    #[test]
+    fn fixture_or_conflicting_response_is_rejected_on_current_path() {
+        let ui = test_window();
+        let (bridge, state) = fake_bridge();
+        install(&ui, bridge, false);
+        pump_jobs(&ui);
+        let draft = ui.global::<OverlayDraft>();
+        sync(
+            &ui,
+            &console_snapshot("item-1", Some("song-1"), "虚构曲", 185_000, 0),
+        );
+        draft.invoke_set_lyrics_preview_mode("current".into());
+        pump_jobs(&ui);
+
+        state.lock().unwrap().panel_override = Some(fixture_snapshot());
+        draft.invoke_refresh_lyrics();
+        pump_jobs(&ui);
+        assert_eq!(draft.get_lyrics_lines().row_count(), 0);
+        assert!(draft
+            .get_lyrics_display_status()
+            .as_str()
+            .contains("当前曲目已切换"));
+        assert!(ui.get_notice_error());
+
+        let mut conflict = provider_snapshot();
+        conflict.song.as_mut().unwrap().raw_song_id = Some("other-song".into());
+        state.lock().unwrap().panel_override = Some(conflict);
+        draft.invoke_refresh_lyrics();
+        pump_jobs(&ui);
+        assert_eq!(draft.get_lyrics_lines().row_count(), 0);
+        assert!(draft
+            .get_lyrics_display_status()
+            .as_str()
+            .contains("当前曲目已切换"));
+    }
+
+    #[test]
+    fn draft_freezes_across_song_switch_and_requires_explicit_rebind() {
+        let ui = test_window();
+        let (bridge, state) = fake_bridge();
+        install(&ui, bridge, false);
+        pump_jobs(&ui);
+        let draft = ui.global::<OverlayDraft>();
+        sync(
+            &ui,
+            &console_snapshot("item-1", Some("song-1"), "虚构曲", 185_000, 0),
+        );
+        draft.invoke_fill_lyrics_fixture();
+        assert!(!draft.get_lyrics_draft_frozen());
+        assert!(draft.get_lyrics_draft_owner().as_str().contains("虚构曲"));
+
+        sync(
+            &ui,
+            &console_snapshot("item-2", Some("song-2"), "另一首", 200_000, 0),
+        );
+        assert!(draft.get_lyrics_draft_frozen());
+        assert!(draft.get_lyrics_draft_owner().as_str().contains("虚构曲"));
+        assert!(draft
+            .get_lyrics_import_text()
+            .as_str()
+            .contains("原创测试 · 第一行"));
+        assert_eq!(
+            draft.get_lyrics_import_filename().as_str(),
+            "原创虚构测试.lrc"
+        );
+
+        // Default import must never write the frozen draft into song B.
+        draft.invoke_import_lyrics_text();
+        pump_jobs(&ui);
+        assert_eq!(call_count(&state, "import:item-2:另一首"), 0);
+        assert!(draft
+            .get_lyrics_import_status()
+            .as_str()
+            .contains("不会写入当前歌曲"));
+        assert!(ui.get_notice_error());
+
+        // Returning to song A unfreezes the preserved draft.
+        sync(
+            &ui,
+            &console_snapshot("item-1", Some("song-1"), "虚构曲", 185_000, 0),
+        );
+        assert!(!draft.get_lyrics_draft_frozen());
+        draft.invoke_import_lyrics_text();
+        pump_jobs(&ui);
+        assert_eq!(call_count(&state, "import:item-1:虚构曲"), 1);
+
+        // Switching to B again keeps the draft frozen until an explicit rebind.
+        sync(
+            &ui,
+            &console_snapshot("item-2", Some("song-2"), "另一首", 200_000, 0),
+        );
+        assert!(draft.get_lyrics_draft_frozen());
+        draft.invoke_rebind_lyrics_draft();
+        assert!(!draft.get_lyrics_draft_frozen());
+        assert!(draft.get_lyrics_draft_owner().as_str().contains("另一首"));
+        draft.invoke_import_lyrics_text();
+        pump_jobs(&ui);
+        assert_eq!(call_count(&state, "import:item-2:另一首"), 1);
+        let imported = state.lock().unwrap().last_import.clone().unwrap();
+        assert_eq!(imported.item_id, "item-2");
+    }
+
+    #[test]
+    fn slow_bridge_result_is_nonblocking_and_late_result_cannot_overwrite_switched_song() {
+        let ui = test_window();
+        let (bridge, state) = fake_bridge();
+        install(&ui, bridge, false);
+        pump_jobs(&ui);
+        let draft = ui.global::<OverlayDraft>();
+        draft.invoke_set_mode("lyrics".into());
+        sync(
+            &ui,
+            &console_snapshot("item-1", Some("song-1"), "虚构曲", 185_000, 0),
+        );
+        draft.invoke_set_lyrics_preview_mode("current".into());
+        pump_jobs(&ui);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.delay_ms = 300;
+            guard.panel_override = Some(provider_snapshot());
+        }
+
+        let started = Instant::now();
+        draft.invoke_refresh_lyrics();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(120),
+            "refresh must not block the Slint event loop"
+        );
+        assert!(draft.get_lyrics_busy());
+
+        // The UI stays responsive while the worker waits on the slow provider.
+        sync(
+            &ui,
+            &console_snapshot("item-2", Some("song-2"), "另一首", 200_000, 0),
+        );
+        tick(&ui, 0);
+        assert_eq!(draft.get_lyrics_current_title().as_str(), "另一首");
+        assert_eq!(draft.get_lyrics_lines().row_count(), 0);
+
+        // The late worker result belongs to item-1 and must be discarded.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            pump(&ui);
+            if state_handle().borrow().pending_jobs == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "slow worker did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        pump(&ui);
+        assert_eq!(draft.get_lyrics_lines().row_count(), 0);
+        assert_eq!(draft.get_lyrics_current_title().as_str(), "另一首");
+        assert!(!draft.get_lyrics_busy());
+    }
+
+    #[test]
+    fn candidate_preview_is_read_only_until_explicit_writeback() {
+        let ui = test_window();
+        let (bridge, state) = fake_bridge();
+        install(&ui, bridge, false);
+        pump_jobs(&ui);
+        let draft = ui.global::<OverlayDraft>();
+        sync(&ui, &console_snapshot("item-1", None, "晴天", 0, 0));
+        state.lock().unwrap().local_override = Some(ambiguous_snapshot());
+        draft.invoke_set_lyrics_preview_mode("current".into());
+        pump_jobs(&ui);
+
+        assert_eq!(draft.get_lyrics_candidates().row_count(), 2);
+        assert!(draft
+            .get_lyrics_candidate_status()
+            .as_str()
+            .contains("同名歌曲待选择"));
+        assert_eq!(draft.get_lyrics_lines().row_count(), 0);
+        assert!(draft
+            .get_lyrics_attempt_summary()
+            .as_str()
+            .contains("ambiguous-song-binding"));
+
+        {
+            let mut guard = state.lock().unwrap();
+            guard
+                .candidate_panels
+                .insert("lib-A".into(), candidate_snapshot("lib-A", "虚构歌手A"));
+            guard
+                .candidate_panels
+                .insert("lib-B".into(), candidate_snapshot("lib-B", "虚构歌手B"));
+        }
+
+        // Read-only preview must not write back the library binding.
+        draft.invoke_select_lyrics_candidate("lib-A".into());
+        pump_jobs(&ui);
+        assert!(state.lock().unwrap().resolved.is_empty());
+        assert_eq!(draft.get_lyrics_lines().row_count(), 2);
+        assert!(draft
+            .get_lyrics_candidate_status()
+            .as_str()
+            .contains("只读预览"));
+        assert!(draft
+            .get_lyrics_candidate_status()
+            .as_str()
+            .contains("未写回"));
+        assert!(!ui.get_notice_error());
+
+        // Explicit writeback records a metadata save when provider metadata exists.
+        state.lock().unwrap().resolve_metadata_saved = true;
+        draft.invoke_resolve_lyrics_candidate("lib-A".into());
+        pump_jobs(&ui);
+        assert_eq!(state.lock().unwrap().resolved, vec!["lib-A".to_string()]);
+        assert!(draft
+            .get_lyrics_import_status()
+            .as_str()
+            .contains("已写回所选曲目元数据"));
+        assert!(draft
+            .get_lyrics_candidate_status()
+            .as_str()
+            .contains("已写回所选曲目元数据"));
+        assert!(draft
+            .get_lyrics_candidate_status()
+            .as_str()
+            .contains("队列原始 songId 未改写"));
+        assert_eq!(draft.get_lyrics_lines().row_count(), 2);
+        assert!(!ui.get_notice_error());
+    }
+
+    #[test]
+    fn candidate_resolve_without_metadata_does_not_claim_songid_writeback() {
+        let ui = test_window();
+        let (bridge, state) = fake_bridge();
+        install(&ui, bridge, false);
+        pump_jobs(&ui);
+        let draft = ui.global::<OverlayDraft>();
+        sync(&ui, &console_snapshot("item-1", None, "晴天", 0, 0));
+        state.lock().unwrap().local_override = Some(ambiguous_snapshot());
+        draft.invoke_set_lyrics_preview_mode("current".into());
+        pump_jobs(&ui);
+        {
+            let mut guard = state.lock().unwrap();
+            guard
+                .candidate_panels
+                .insert("lib-A".into(), candidate_snapshot("lib-A", "虚构歌手A"));
+            guard.resolve_metadata_saved = false;
+        }
+
+        draft.invoke_resolve_lyrics_candidate("lib-A".into());
+        pump_jobs(&ui);
+
+        assert_eq!(state.lock().unwrap().resolved, vec!["lib-A".to_string()]);
+        let status = draft.get_lyrics_candidate_status();
+        let import_status = draft.get_lyrics_import_status();
+        assert!(import_status.as_str().contains("没有可写回的缺失元数据"));
+        assert!(!import_status.as_str().contains("已写回所选曲目元数据"));
+        assert!(status.as_str().contains("未修改曲库"));
+        assert!(!status.as_str().contains("已写回所选曲目元数据"));
+        assert!(!ui.get_notice_error());
+    }
+
+    #[test]
+    fn large_timed_lyrics_rebuild_line_model_only_on_version_change() {
+        let ui = test_window();
+        let (bridge, state) = fake_bridge();
+        install(&ui, bridge, false);
+        pump_jobs(&ui);
+        let draft = ui.global::<OverlayDraft>();
+        sync(
+            &ui,
+            &console_snapshot("item-1", Some("song-1"), "长歌词", 3_600_000, 0),
+        );
+        let mut snapshot = local_snapshot_found();
+        snapshot.song.as_mut().unwrap().title = "长歌词".into();
+        snapshot.lines = (0..4000)
+            .map(|index| LyricLineData {
+                start_ms: index * 500,
+                end_ms: (index + 1) * 500,
+                text: format!("原创合成第 {index} 行"),
+                translation: String::new(),
+            })
+            .collect();
+        state.lock().unwrap().local_override = Some(snapshot);
+        state.lock().unwrap().imported = true;
+        draft.invoke_set_lyrics_preview_mode("current".into());
+        pump_jobs(&ui);
+        assert_eq!(draft.get_lyrics_lines().row_count(), 4000);
+        let builds = state_handle().borrow().line_model_builds;
+
+        for step in 0..20 {
+            sync(
+                &ui,
+                &console_snapshot("item-1", Some("song-1"), "长歌词", 3_600_000, step * 1000),
+            );
+            tick(&ui, 0);
+        }
+        assert_eq!(
+            state_handle().borrow().line_model_builds,
+            builds,
+            "ticks and playback syncs must not rebuild the line model"
+        );
+        assert_eq!(draft.get_lyrics_active_index(), 38);
+
+        sync(
+            &ui,
+            &console_snapshot("item-2", Some("song-2"), "另一首", 200_000, 0),
+        );
+        assert_eq!(draft.get_lyrics_lines().row_count(), 0);
+        assert_eq!(state_handle().borrow().line_model_builds, builds + 1);
+    }
+
+    #[test]
+    fn temporary_failures_and_attempt_details_are_distinct_from_not_found() {
+        let ui = test_window();
+        let (bridge, state) = fake_bridge();
+        install(&ui, bridge, false);
+        pump_jobs(&ui);
+        let draft = ui.global::<OverlayDraft>();
+        sync(
+            &ui,
+            &console_snapshot("item-1", Some("song-1"), "虚构曲", 185_000, 0),
+        );
+
+        let cases = [
+            ("timeout", "timeout", "查询超时（暂时失败，可重试）"),
+            (
+                "rate-limited",
+                "rate_limited",
+                "来源限流（暂时失败，可重试）",
+            ),
+            (
+                "unauthorized",
+                "unauthorized",
+                "来源需要授权（当前不支持登录/扫码）",
+            ),
+            ("unavailable", "unavailable", "来源暂时不可用（可重试）"),
+            ("not-found", "not_found", "来源未收录（已查询）"),
+        ];
+        for (source_kind, status, expected) in cases {
+            let snapshot = parse_lyrics_snapshot(&json!({
+                "ok": true,
+                "fixture": false,
+                "preview": false,
+                "song": {"itemId": "item-1", "songId": "song-1", "rawSongId": "song-1", "title": "虚构曲", "artist": "虚构歌手", "durationMs": 185000},
+                "source": {"kind": source_kind, "provider": "", "label": "测试来源状态", "authorization": "none"},
+                "binding": {"status": "song_id", "rawSongId": "song-1", "songId": "song-1"},
+                "lookup": {
+                    "duration": {"durationMs": 185000, "source": "library", "status": "known"},
+                    "lyricsStatus": status,
+                    "lyrics": null,
+                    "attempts": [
+                        {"stage": "lyrics", "provider": "amll-ttml-db", "status": status, "detail": "synthetic provider fixture", "elapsedMs": 123}
+                    ]
+                }
+            }))
+            .unwrap();
+            state.lock().unwrap().panel_override = Some(snapshot);
+            draft.invoke_refresh_lyrics();
+            pump_jobs(&ui);
+            assert_eq!(
+                draft.get_lyrics_display_status().as_str(),
+                expected,
+                "source kind {source_kind}"
+            );
+            assert!(
+                draft.get_lyrics_attempt_summary().as_str().contains(status),
+                "attempt summary for {source_kind}"
+            );
+            assert!(draft
+                .get_lyrics_attempt_detail()
+                .as_str()
+                .contains("amll-ttml-db"));
+            assert!(draft.get_lyrics_attempt_detail().as_str().contains("123ms"));
+            assert_eq!(draft.get_lyrics_lines().row_count(), 0);
+        }
     }
 }

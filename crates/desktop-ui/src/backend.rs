@@ -1,4 +1,4 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -20,7 +20,7 @@ use crate::hotkeys::{
 use crate::lyrics::{
     parse_lyrics_config, parse_lyrics_import_receipt, parse_lyrics_snapshot, parse_lyrics_sources,
     snapshot_matches_current, LyricsCatalogData, LyricsImportInput, LyricsImportReceipt,
-    LyricsPanelData, LyricsPreviewMode,
+    LyricsPanelData, LyricsPreviewMode, LyricsSnapshot,
 };
 use crate::model::{
     build_library_items, build_snapshot_from_view, snapshot_sessions, snapshot_statistics,
@@ -163,6 +163,23 @@ impl SettingsInput {
 type ArtworkPicker = fn() -> Result<Option<std::path::PathBuf>, String>;
 type LyricsFilePicker = fn() -> Result<Option<std::path::PathBuf>, String>;
 
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        let character = byte as char;
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '~') {
+            encoded.push(character);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+const LYRICS_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
+const LYRICS_SHORT_TIMEOUT: Duration = Duration::from_secs(4);
+const LYRICS_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Clone)]
 struct CachedLibrary {
     revision: u64,
@@ -180,6 +197,9 @@ pub struct ConsoleBackend {
     lyrics_picker: Option<LyricsFilePicker>,
     lyrics_api_base: Option<String>,
     lyrics_client: reqwest::Client,
+    lyrics_catalog_cache: Arc<RwLock<Option<LyricsCatalogData>>>,
+    lyrics_short_timeout: Duration,
+    lyrics_query_timeout: Duration,
     runtime: Arc<AsyncMutex<CoreRuntime>>,
     runtime_handle: Handle,
     config: Arc<RwLock<ConsoleConfig>>,
@@ -193,7 +213,8 @@ impl ConsoleBackend {
     pub fn new(runtime: Arc<AsyncMutex<CoreRuntime>>, runtime_handle: Handle) -> Self {
         let lyrics_client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(std::time::Duration::from_secs(5))
+            .connect_timeout(LYRICS_CONNECT_TIMEOUT)
+            .timeout(LYRICS_QUERY_TIMEOUT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -211,6 +232,9 @@ impl ConsoleBackend {
             lyrics_picker: None,
             lyrics_api_base: None,
             lyrics_client,
+            lyrics_catalog_cache: Arc::new(RwLock::new(None)),
+            lyrics_short_timeout: LYRICS_SHORT_TIMEOUT,
+            lyrics_query_timeout: LYRICS_QUERY_TIMEOUT,
             library_cache: Arc::new(RwLock::new(None)),
         }
     }
@@ -346,29 +370,64 @@ impl ConsoleBackend {
             })
     }
 
-    fn lyrics_get_json(&self, path: &str) -> Result<Value, ConsoleError> {
+    fn lyrics_request_timeout_error(timeout: Duration, error: &reqwest::Error) -> ConsoleError {
+        let limit = if timeout.as_millis() < 1_000 {
+            format!("{}ms", timeout.as_millis())
+        } else {
+            format!("{}s", timeout.as_secs())
+        };
+        ConsoleError::new(
+            "lyrics-request-timeout",
+            format!("本地歌词服务响应超时（{limit} 内未返回）：{error}"),
+        )
+    }
+
+    fn lyrics_send_error(timeout: Duration, error: &reqwest::Error) -> ConsoleError {
+        // A connect timeout (e.g. a closed local port on Windows) is a service
+        // reachability failure, not a slow provider response.
+        if error.is_connect() {
+            return ConsoleError::new(
+                "lyrics-service-unavailable",
+                format!("未连接本地歌词服务：{error}"),
+            );
+        }
+        if error.is_timeout() {
+            return Self::lyrics_request_timeout_error(timeout, error);
+        }
+        ConsoleError::new(
+            "lyrics-service-unavailable",
+            format!("本地歌词服务请求失败：{error}"),
+        )
+    }
+
+    fn lyrics_get_json_with_timeout(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Value, ConsoleError> {
         let base = self.lyrics_api_base()?;
         let url = format!("{base}{path}");
         let client = self.lyrics_client.clone();
         let response = self
             .runtime_handle
-            .block_on(async move { client.get(&url).send().await })
-            .map_err(|error| {
-                ConsoleError::new(
-                    "lyrics-service-unavailable",
-                    format!("未连接本地歌词服务：{error}"),
-                )
-            })?;
+            .block_on(async move { client.get(&url).timeout(timeout).send().await })
+            .map_err(|error| Self::lyrics_send_error(timeout, &error))?;
         let status = response.status();
-        let bytes = self
+        let bytes_result = self
             .runtime_handle
-            .block_on(async move { response.bytes().await })
-            .map_err(|error| {
-                ConsoleError::new(
-                    "lyrics-invalid-response",
-                    format!("读取本地歌词服务响应失败：{error}"),
-                )
-            })?;
+            .block_on(async move { tokio::time::timeout(timeout, response.bytes()).await });
+        let bytes = match bytes_result {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) => {
+                return Err(Self::lyrics_send_error(timeout, &error));
+            }
+            Err(_) => {
+                return Err(ConsoleError::new(
+                    "lyrics-request-timeout",
+                    "本地歌词服务响应体读取超时",
+                ));
+            }
+        };
         let value = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
             ConsoleError::new("lyrics-invalid-response", "本地歌词服务返回了非 JSON 响应")
         })?;
@@ -376,7 +435,13 @@ impl ConsoleBackend {
             let code = value
                 .get("error")
                 .and_then(Value::as_str)
-                .unwrap_or("lyrics-http-error");
+                .unwrap_or_else(|| match status.as_u16() {
+                    401 | 403 => "lyrics-unauthorized",
+                    429 => "lyrics-rate-limited",
+                    408 | 504 => "lyrics-request-timeout",
+                    500..=599 => "lyrics-upstream-error",
+                    _ => "lyrics-http-error",
+                });
             let message = value
                 .get("message")
                 .and_then(Value::as_str)
@@ -386,29 +451,33 @@ impl ConsoleBackend {
         Ok(value)
     }
 
-    fn lyrics_post_json(&self, path: &str, body: Value) -> Result<Value, ConsoleError> {
+    fn lyrics_post_json_with_timeout(
+        &self,
+        path: &str,
+        body: Value,
+        timeout: Duration,
+    ) -> Result<Value, ConsoleError> {
         let base = self.lyrics_api_base()?;
         let url = format!("{base}{path}");
         let client = self.lyrics_client.clone();
         let response = self
             .runtime_handle
-            .block_on(async move { client.post(&url).json(&body).send().await })
-            .map_err(|error| {
-                ConsoleError::new(
-                    "lyrics-service-unavailable",
-                    format!("未连接本地歌词服务：{error}"),
-                )
-            })?;
+            .block_on(async move { client.post(&url).timeout(timeout).json(&body).send().await })
+            .map_err(|error| Self::lyrics_send_error(timeout, &error))?;
         let status = response.status();
-        let bytes = self
+        let bytes_result = self
             .runtime_handle
-            .block_on(async move { response.bytes().await })
-            .map_err(|error| {
-                ConsoleError::new(
-                    "lyrics-invalid-response",
-                    format!("读取本地歌词服务响应失败：{error}"),
-                )
-            })?;
+            .block_on(async move { tokio::time::timeout(timeout, response.bytes()).await });
+        let bytes = match bytes_result {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) => return Err(Self::lyrics_send_error(timeout, &error)),
+            Err(_) => {
+                return Err(ConsoleError::new(
+                    "lyrics-request-timeout",
+                    "本地歌词服务响应体读取超时",
+                ))
+            }
+        };
         let value = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
             ConsoleError::new("lyrics-invalid-response", "本地歌词服务返回了非 JSON 响应")
         })?;
@@ -416,7 +485,13 @@ impl ConsoleBackend {
             let code = value
                 .get("error")
                 .and_then(Value::as_str)
-                .unwrap_or("lyrics-http-error");
+                .unwrap_or_else(|| match status.as_u16() {
+                    401 | 403 => "lyrics-unauthorized",
+                    429 => "lyrics-rate-limited",
+                    408 | 504 => "lyrics-request-timeout",
+                    500..=599 => "lyrics-upstream-error",
+                    _ => "lyrics-http-error",
+                });
             let message = value
                 .get("message")
                 .and_then(Value::as_str)
@@ -429,12 +504,26 @@ impl ConsoleBackend {
     /// Reads only the local lyrics configuration and source descriptions.
     /// Never queries the current song and never triggers a provider.
     pub fn lyrics_catalog(&self) -> Result<LyricsCatalogData, ConsoleError> {
-        let config_value = self.lyrics_get_json("/lyrics/config")?;
-        let sources_value = self.lyrics_get_json("/lyrics/sources")?;
-        Ok(LyricsCatalogData {
+        if let Some(cached) = self
+            .lyrics_catalog_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.clone())
+        {
+            return Ok(cached);
+        }
+        let config_value =
+            self.lyrics_get_json_with_timeout("/lyrics/config", self.lyrics_short_timeout)?;
+        let sources_value =
+            self.lyrics_get_json_with_timeout("/lyrics/sources", self.lyrics_short_timeout)?;
+        let catalog = LyricsCatalogData {
             presets: parse_lyrics_config(&config_value)?,
             sources: parse_lyrics_sources(&sources_value)?,
-        })
+        };
+        if let Ok(mut cache) = self.lyrics_catalog_cache.write() {
+            *cache = Some(catalog.clone());
+        }
+        Ok(catalog)
     }
 
     /// `local_only` is honored for the `Current` mode: it hits
@@ -446,15 +535,51 @@ impl ConsoleBackend {
         local_only: bool,
         now_ms: i64,
     ) -> Result<LyricsPanelData, ConsoleError> {
-        let config_value = self.lyrics_get_json("/lyrics/config")?;
-        let sources_value = self.lyrics_get_json("/lyrics/sources")?;
+        self.lyrics_panel_for_candidate(mode, local_only, None, now_ms)
+    }
+
+    pub fn lyrics_panel_for_candidate(
+        &self,
+        mode: LyricsPreviewMode,
+        local_only: bool,
+        candidate_song_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<LyricsPanelData, ConsoleError> {
+        let catalog = self.lyrics_catalog()?;
+        let candidate = candidate_song_id
+            .map(str::trim)
+            .filter(|candidate| !candidate.is_empty());
+        let timeout = if mode == LyricsPreviewMode::Current && !local_only {
+            self.lyrics_query_timeout
+        } else {
+            self.lyrics_short_timeout
+        };
         let snapshot_value = match mode {
             LyricsPreviewMode::Current if local_only => {
-                self.lyrics_get_json("/lyrics/current?localOnly=1")?
+                let mut path = "/lyrics/current?localOnly=1".to_string();
+                if let Some(candidate) = candidate {
+                    path.push_str("&candidateSongId=");
+                    path.push_str(&percent_encode(candidate));
+                }
+                self.lyrics_get_json_with_timeout(&path, timeout)?
             }
-            LyricsPreviewMode::Current => self.lyrics_get_json("/lyrics/current")?,
-            LyricsPreviewMode::Fixture => self.lyrics_get_json("/lyrics/preview?mode=fixture")?,
-            LyricsPreviewMode::Empty => self.lyrics_get_json("/lyrics/preview?mode=empty")?,
+            LyricsPreviewMode::Current => {
+                let path = candidate
+                    .map(|candidate| {
+                        format!(
+                            "/lyrics/current?candidateSongId={}",
+                            percent_encode(candidate)
+                        )
+                    })
+                    .unwrap_or_else(|| "/lyrics/current".to_string());
+                self.lyrics_get_json_with_timeout(&path, timeout)?
+            }
+            LyricsPreviewMode::Fixture => {
+                self.lyrics_get_json_with_timeout("/lyrics/preview?mode=fixture", timeout)?
+            }
+            LyricsPreviewMode::Empty => {
+                self.lyrics_get_json_with_timeout("/lyrics/preview?mode=empty", timeout)?
+            }
         };
         let snapshot = parse_lyrics_snapshot(&snapshot_value)?;
         if mode == LyricsPreviewMode::Current {
@@ -474,9 +599,52 @@ impl ConsoleBackend {
         }
         Ok(LyricsPanelData {
             snapshot,
-            presets: parse_lyrics_config(&config_value)?,
-            sources: parse_lyrics_sources(&sources_value)?,
+            presets: catalog.presets,
+            sources: catalog.sources,
         })
+    }
+
+    pub fn resolve_lyrics_candidate(
+        &self,
+        candidate_song_id: &str,
+        now_ms: i64,
+    ) -> Result<LyricsSnapshot, ConsoleError> {
+        let candidate = candidate_song_id.trim();
+        if candidate.is_empty() {
+            return Err(ConsoleError::new(
+                "candidate_required",
+                "请先选择一个同名候选歌曲",
+            ));
+        }
+        let snapshot = self.snapshot_at(now_ms)?;
+        let current = snapshot
+            .current
+            .ok_or_else(|| ConsoleError::new("no_current_song", "当前没有歌曲，无法写回候选"))?;
+        let payload = json!({
+            "itemId": current.id,
+            "candidateSongId": candidate,
+            "title": current.title,
+            "expectedRevision": snapshot.revision,
+            "idempotencyKey": format!("candidate-{}-{}-{}", current.id, candidate, now_ms),
+        });
+        let response = self.lyrics_post_json_with_timeout(
+            "/lyrics/current/resolve",
+            payload,
+            self.lyrics_query_timeout,
+        )?;
+        let snapshot = parse_lyrics_snapshot(&response)?;
+        if !snapshot_matches_current(
+            &snapshot,
+            &current.id,
+            current.song_id.as_deref(),
+            &current.title,
+        ) {
+            return Err(ConsoleError::new(
+                "stale_current",
+                "当前曲目已切换，旧候选结果已丢弃",
+            ));
+        }
+        Ok(snapshot)
     }
 
     pub fn import_lyrics(
@@ -524,7 +692,11 @@ impl ConsoleBackend {
         {
             payload["filename"] = Value::String(filename.to_string());
         }
-        let response = self.lyrics_post_json("/lyrics/import", payload)?;
+        let response = self.lyrics_post_json_with_timeout(
+            "/lyrics/import",
+            payload,
+            self.lyrics_short_timeout,
+        )?;
         parse_lyrics_import_receipt(&response)
     }
 
@@ -1854,6 +2026,8 @@ mod lyrics_http_tests {
     struct ServerState {
         requests: Vec<RecordedRequest>,
         current: Option<(String, Option<String>, String)>,
+        query_delay: Duration,
+        config_delay: Duration,
     }
 
     struct TestLyricsServer {
@@ -1883,6 +2057,19 @@ mod lyrics_http_tests {
                                     let guard = shared_state.lock().unwrap();
                                     respond(&request, &guard)
                                 };
+                                let delay = {
+                                    let guard = shared_state.lock().unwrap();
+                                    if request.path.starts_with("/lyrics/current") {
+                                        guard.query_delay
+                                    } else if request.path == "/lyrics/config" {
+                                        guard.config_delay
+                                    } else {
+                                        Duration::ZERO
+                                    }
+                                };
+                                if !delay.is_zero() {
+                                    std::thread::sleep(delay);
+                                }
                                 let _ = write_response(&mut stream, status, &body);
                                 shared_state.lock().unwrap().requests.push(request);
                             }
@@ -1904,6 +2091,10 @@ mod lyrics_http_tests {
 
         fn set_current(&self, item_id: String, song_id: Option<String>, title: String) {
             self.state.lock().unwrap().current = Some((item_id, song_id, title));
+        }
+
+        fn set_query_delay(&self, delay: Duration) {
+            self.state.lock().unwrap().query_delay = delay;
         }
 
         fn paths(&self) -> Vec<String> {
@@ -1998,7 +2189,9 @@ mod lyrics_http_tests {
             "ok": true,
             "fixture": false,
             "preview": false,
-            "song": {"itemId": item_id, "songId": song_id, "title": title, "artist": "虚构歌手", "durationMs": 185000},
+            "song": {"itemId": item_id, "songId": song_id, "rawSongId": song_id, "title": title, "artist": "虚构歌手", "durationMs": 185000},
+            "binding": {"status": "song_id", "rawSongId": song_id, "songId": song_id},
+            "lyricsRevision": 1,
             "source": {"kind": "local-import", "provider": "local-import", "label": "本地导入（仅本机）", "authorization": "local-user-file"},
             "lookup": {
                 "duration": {"durationMs": 185000, "source": "library", "status": "known"},
@@ -2007,6 +2200,36 @@ mod lyrics_http_tests {
                     {"startMs": 0, "endMs": 4000, "text": "原创测试 · 第一行"},
                     {"startMs": 4000, "endMs": 8000, "text": "只用于本地导入与预览"}
                 ]}
+            }
+        })
+        .to_string()
+    }
+
+    fn candidate_response(state: &ServerState, candidate: &str, resolved: bool) -> String {
+        let (item_id, _, title) = state.current.clone().unwrap_or_default();
+        json!({
+            "ok": true,
+            "fixture": false,
+            "preview": false,
+            "metadataSaved": resolved,
+            "song": {"itemId": item_id, "songId": candidate, "rawSongId": null, "title": title, "artist": "乙歌手", "durationMs": 200000},
+            "binding": {
+                "status": "selected_candidate",
+                "rawSongId": null,
+                "songId": candidate,
+                "inferred": true,
+                "selectedCandidateSongId": candidate,
+                "candidates": [
+                    {"songId": "s1", "title": title, "artist": "甲歌手", "selected": false},
+                    {"songId": candidate, "title": title, "artist": "乙歌手", "selected": true}
+                ]
+            },
+            "lyricsRevision": 1,
+            "source": {"kind": "provider", "provider": "amll-ttml-db", "label": "AMLL TTML DB（公共只读）", "authorization": "public-readonly"},
+            "lookup": {
+                "duration": {"durationMs": 200000, "source": "netease", "status": "known"},
+                "lyricsStatus": "found",
+                "lyrics": {"provider": "amll-ttml-db", "lines": [{"startMs": 0, "endMs": 4000, "text": "虚构候选歌词"}]}
             }
         })
         .to_string()
@@ -2072,6 +2295,21 @@ mod lyrics_http_tests {
             ("GET", "/lyrics/current?localOnly=1") | ("GET", "/lyrics/current") => {
                 (200, current_response(state))
             }
+            ("GET", path) if path.starts_with("/lyrics/current?candidateSongId=") => {
+                let candidate = path
+                    .split("candidateSongId=")
+                    .nth(1)
+                    .unwrap_or("s2");
+                (200, candidate_response(state, candidate, false))
+            }
+            ("POST", "/lyrics/current/resolve") => {
+                let body: Value = serde_json::from_str(&request.body).unwrap_or_else(|_| json!({}));
+                let candidate = body
+                    .get("candidateSongId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("s2");
+                (200, candidate_response(state, candidate, true))
+            }
             ("POST", "/lyrics/import") => (
                 200,
                 json!({
@@ -2080,6 +2318,7 @@ mod lyrics_http_tests {
                     "lineCount": 2,
                     "timed": true,
                     "filename": "测试.lrc",
+                    "lyricsRevision": 2,
                     "source": {"kind": "local-import", "provider": "local-import", "label": "本地导入（仅本机）", "authorization": "local-user-file", "loginSupported": false, "qrSupported": false}
                 })
                 .to_string(),
@@ -2229,5 +2468,134 @@ mod lyrics_http_tests {
             .lyrics_panel(LyricsPreviewMode::Current, true, now + 10)
             .unwrap_err();
         assert_eq!(stale.code, "stale_current");
+    }
+
+    #[test]
+    fn backend_caches_catalog_and_uses_separate_query_timeout() {
+        let server = TestLyricsServer::start();
+        let (_runtime, mut backend, now) = singing_backend(&server);
+        let current = backend.snapshot_at(now + 3).unwrap().current.unwrap();
+        server.set_current(
+            current.id.clone(),
+            current.song_id.clone(),
+            current.title.clone(),
+        );
+        backend.lyrics_catalog().unwrap();
+        backend
+            .lyrics_panel(LyricsPreviewMode::Fixture, false, now + 4)
+            .unwrap();
+        backend
+            .lyrics_panel(LyricsPreviewMode::Current, true, now + 5)
+            .unwrap();
+        let config_calls = server
+            .paths()
+            .iter()
+            .filter(|path| path.as_str() == "/lyrics/config")
+            .count();
+        assert_eq!(
+            config_calls, 1,
+            "static catalog should be fetched once and reused by panels"
+        );
+
+        server.set_query_delay(Duration::from_millis(350));
+        backend.lyrics_query_timeout = Duration::from_millis(120);
+        let timeout = backend
+            .lyrics_panel(LyricsPreviewMode::Current, false, now + 6)
+            .unwrap_err();
+        assert_eq!(timeout.code, "lyrics-request-timeout");
+        assert!(timeout.message.contains("超时"), "{}", timeout.message);
+        assert!(
+            !timeout.message.contains("未连接本地歌词服务"),
+            "slow provider query must not be misreported as an unreachable local service"
+        );
+    }
+
+    #[test]
+    fn backend_waits_for_six_second_provider_response() {
+        let server = TestLyricsServer::start();
+        let (_runtime, backend, now) = singing_backend(&server);
+        let current = backend.snapshot_at(now + 3).unwrap().current.unwrap();
+        server.set_current(
+            current.id.clone(),
+            current.song_id.clone(),
+            current.title.clone(),
+        );
+        server.set_query_delay(Duration::from_secs(6));
+        let started = std::time::Instant::now();
+        let panel = backend
+            .lyrics_panel(LyricsPreviewMode::Current, false, now + 4)
+            .expect("a 6s provider response must fit inside the query operation budget");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(6),
+            "mock server should have delayed the response; elapsed {elapsed:?}"
+        );
+        assert_eq!(panel.snapshot.source.kind, "local-import");
+    }
+
+    #[test]
+    fn backend_candidate_panel_is_read_only_and_resolve_is_explicit() {
+        let server = TestLyricsServer::start();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let now = 1_800_000_000_000i64;
+        let library: SongLibrary = serde_json::from_value(json!({
+            "songs": [
+                {"id": "s1", "title": "同名虚构曲", "artist": "甲歌手"},
+                {"id": "s2", "title": "同名虚构曲", "artist": "乙歌手"}
+            ]
+        }))
+        .unwrap();
+        let core = CoreRuntime::fresh(json!({"acceptRequests": true}), library, now);
+        let backend =
+            ConsoleBackend::new(Arc::new(AsyncMutex::new(core)), runtime.handle().clone())
+                .with_lyrics(server.base_url.clone(), fake_picker);
+        backend.start_stream(now).unwrap();
+        backend.add_song("同名虚构曲", now + 1).unwrap();
+        backend.press_hotkey("F1", None, now + 2).unwrap();
+        let current = backend.snapshot_at(now + 3).unwrap().current.unwrap();
+        assert_eq!(
+            current.song_id, None,
+            "ambiguous queue item has no stable songId"
+        );
+        server.set_current(current.id.clone(), None, current.title.clone());
+
+        let panel = backend
+            .lyrics_panel_for_candidate(LyricsPreviewMode::Current, false, Some("s2"), now + 4)
+            .unwrap();
+        assert_eq!(panel.snapshot.binding_status, "selected_candidate");
+        assert_eq!(
+            panel.snapshot.song.as_ref().unwrap().song_id.as_deref(),
+            Some("s2")
+        );
+        assert!(!panel.snapshot.metadata_saved);
+        let panel_request = server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .find(|request| request.path == "/lyrics/current?candidateSongId=s2")
+            .cloned()
+            .expect("candidate GET should carry candidateSongId");
+        assert_eq!(panel_request.method, "GET");
+
+        let resolved = backend.resolve_lyrics_candidate("s2", now + 5).unwrap();
+        assert!(resolved.metadata_saved);
+        assert_eq!(resolved.binding_status, "selected_candidate");
+        let resolve_request = server
+            .request("POST", "/lyrics/current/resolve")
+            .expect("explicit candidate resolve should POST");
+        let body: Value = serde_json::from_str(&resolve_request.body).unwrap();
+        assert_eq!(body["candidateSongId"], "s2");
+        assert_eq!(body["itemId"], current.id);
+        assert_eq!(body["title"], "同名虚构曲");
+        assert!(body["expectedRevision"].as_u64().is_some());
+        assert!(body["idempotencyKey"]
+            .as_str()
+            .is_some_and(|key| key.contains("candidate-")));
     }
 }

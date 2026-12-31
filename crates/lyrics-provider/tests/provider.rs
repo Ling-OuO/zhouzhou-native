@@ -495,3 +495,128 @@ async fn successful_retry_does_not_carry_backoff_to_next_lookup() {
         .as_deref()
         .is_some_and(|detail| detail.contains("重试"))));
 }
+
+#[tokio::test]
+async fn transient_failures_use_a_short_cache_while_not_found_stays_cached() {
+    let (transient_base, transient_count) = spawn_mock(|path| {
+        if path.starts_with("/search") {
+            MockResponse::status(503)
+        } else {
+            MockResponse::status(404)
+        }
+    })
+    .await;
+    let mut config = test_config(&transient_base);
+    config.retry_max_attempts = 2;
+    config.failure_cache_ttl = Duration::from_millis(60);
+    let provider = ResolvedLyricsProvider::new(config).unwrap();
+    let query = SongQuery::new("虚构短缓存曲", Some("虚构歌手".to_string()));
+
+    let first = provider.lookup(&query).await;
+    assert_eq!(first.lyrics_status, LyricsStatus::Unavailable);
+    assert!(!first.cached);
+    let requests_after_first = transient_count.load(Ordering::SeqCst);
+    assert!(requests_after_first >= 2);
+
+    let cached = provider.lookup(&query).await;
+    assert!(cached.cached);
+    assert_eq!(cached.lyrics_status, LyricsStatus::Unavailable);
+    assert_eq!(transient_count.load(Ordering::SeqCst), requests_after_first);
+
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    let retried = provider.lookup(&query).await;
+    assert!(!retried.cached);
+    assert_eq!(retried.lyrics_status, LyricsStatus::Unavailable);
+    assert!(transient_count.load(Ordering::SeqCst) > requests_after_first);
+
+    let (missing_base, missing_count) = spawn_mock(|_| MockResponse::status(404)).await;
+    let mut missing_config = test_config(&missing_base);
+    missing_config.failure_cache_ttl = Duration::from_millis(30);
+    missing_config.miss_cache_ttl = Duration::from_secs(10);
+    let missing_provider = ResolvedLyricsProvider::new(missing_config).unwrap();
+    let mut missing_query = SongQuery::new("虚构未收录曲", Some("虚构歌手".to_string()));
+    missing_query.ncm_id = Some("900001".to_string());
+
+    let missing = missing_provider.lookup(&missing_query).await;
+    assert_eq!(missing.lyrics_status, LyricsStatus::NotFound);
+    let missing_requests = missing_count.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let cached_missing = missing_provider.lookup(&missing_query).await;
+    assert!(cached_missing.cached);
+    assert_eq!(cached_missing.lyrics_status, LyricsStatus::NotFound);
+    assert_eq!(missing_count.load(Ordering::SeqCst), missing_requests);
+}
+
+#[tokio::test]
+async fn unauthorized_responses_are_not_retried_and_are_reported_distinctly() {
+    let (base, count) = spawn_mock(|_| MockResponse::status(401)).await;
+    let mut config = test_config(&base);
+    config.retry_max_attempts = 3;
+    let provider = ResolvedLyricsProvider::new(config).unwrap();
+    let mut query = SongQuery::new("虚构授权曲", Some("虚构歌手".to_string()));
+    query.ncm_id = Some("900002".to_string());
+
+    let lookup = provider.lookup(&query).await;
+    assert_eq!(lookup.lyrics_status, LyricsStatus::Unauthorized);
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        3,
+        "detail, one AMLL source, and lyric fallback are each attempted once"
+    );
+    assert!(lookup
+        .attempts
+        .iter()
+        .all(|attempt| attempt.status == "unauthorized"));
+    assert!(lookup.attempts.iter().all(|attempt| !attempt
+        .detail
+        .as_deref()
+        .is_some_and(|detail| detail.contains("重试"))));
+}
+
+#[tokio::test]
+async fn metadata_stage_transient_failure_is_not_misreported_as_not_found() {
+    let (base, _) = spawn_mock(|path| {
+        if path.starts_with("/search") {
+            MockResponse::status(503)
+        } else {
+            MockResponse::status(404)
+        }
+    })
+    .await;
+    let mut config = test_config(&base);
+    config.retry_max_attempts = 1;
+    let provider = ResolvedLyricsProvider::new(config).unwrap();
+    let lookup = provider
+        .lookup(&SongQuery::new(
+            "虚构临时失败曲",
+            Some("虚构歌手".to_string()),
+        ))
+        .await;
+    assert_eq!(lookup.lyrics_status, LyricsStatus::Unavailable);
+    assert!(lookup
+        .attempts
+        .iter()
+        .any(|attempt| attempt.stage == "metadata" && attempt.status == "unavailable"));
+}
+
+#[tokio::test]
+async fn rate_limiter_wait_is_bounded_by_lookup_budget() {
+    let (base, _) = spawn_mock(|_| MockResponse::status(404)).await;
+    let mut config = test_config(&base);
+    config.netease_min_interval = Duration::from_secs(2);
+    config.lookup_budget = Duration::from_millis(120);
+    config.request_timeout = Duration::from_millis(100);
+    config.retry_max_attempts = 1;
+    let provider = ResolvedLyricsProvider::new(config).unwrap();
+
+    let first = provider.lookup(&SongQuery::new("虚构限流曲甲", None)).await;
+    assert_eq!(first.lyrics_status, LyricsStatus::NotFound);
+
+    let started = Instant::now();
+    let second = provider.lookup(&SongQuery::new("虚构限流曲乙", None)).await;
+    assert_eq!(second.lyrics_status, LyricsStatus::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "waiting for the rate limiter must be bounded by the lookup budget"
+    );
+}

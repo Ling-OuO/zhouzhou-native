@@ -10,7 +10,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use crate::cache::TimedCache;
+use crate::cache::{CacheKind, TimedCache};
 use crate::lrc::parse_lrc;
 use crate::matching::match_score;
 use crate::ttml::parse_ttml;
@@ -65,6 +65,7 @@ pub struct ProviderConfig {
     pub retry_jitter: Duration,
     pub cache_ttl: Duration,
     pub miss_cache_ttl: Duration,
+    pub failure_cache_ttl: Duration,
     pub cache_capacity: usize,
     pub netease_min_interval: Duration,
     pub amll_min_interval: Duration,
@@ -87,6 +88,7 @@ impl Default for ProviderConfig {
             retry_jitter: Duration::from_millis(100),
             cache_ttl: Duration::from_secs(6 * 60 * 60),
             miss_cache_ttl: Duration::from_secs(30 * 60),
+            failure_cache_ttl: Duration::from_secs(5),
             cache_capacity: 256,
             netease_min_interval: Duration::from_millis(250),
             amll_min_interval: Duration::from_millis(200),
@@ -140,6 +142,7 @@ impl ProviderError {
             Self::NotFound => LyricsStatus::NotFound,
             Self::Http(408) => LyricsStatus::Timeout,
             Self::Http(429) => LyricsStatus::RateLimited,
+            Self::Http(401 | 403) => LyricsStatus::Unauthorized,
             Self::Http(_) => LyricsStatus::Unavailable,
             Self::Unavailable(_) => LyricsStatus::Unavailable,
             Self::Invalid(_) => LyricsStatus::Invalid,
@@ -151,6 +154,8 @@ impl ProviderError {
             Self::Timeout => "请求超时".to_string(),
             Self::RateLimited => "请求被限流".to_string(),
             Self::NotFound => "未收录".to_string(),
+            Self::Http(401) => "需要授权（HTTP 401，当前不支持登录或扫码）".to_string(),
+            Self::Http(403) => "来源拒绝访问（HTTP 403，当前不支持登录或扫码）".to_string(),
             Self::Http(code) => format!("HTTP {code}"),
             Self::Unavailable(message) | Self::Invalid(message) => message.clone(),
         }
@@ -308,6 +313,7 @@ impl ResolvedLyricsProvider {
             config.cache_capacity,
             config.cache_ttl,
             config.miss_cache_ttl,
+            config.failure_cache_ttl,
         );
         let netease_limiter = RateLimiter::new(config.netease_min_interval);
         let amll_limiter = RateLimiter::new(config.amll_min_interval);
@@ -339,8 +345,7 @@ impl ResolvedLyricsProvider {
         }
     }
 
-    async fn lookup_uncached(&self, query: &SongQuery) -> CachedCore {
-        let deadline = Instant::now() + self.config.lookup_budget;
+    async fn lookup_uncached(&self, query: &SongQuery, deadline: Instant) -> CachedCore {
         let mut attempts = Vec::new();
         let mut metadata: Option<SongMetadata> = None;
         let mut track_id = query
@@ -866,7 +871,12 @@ impl ResolvedLyricsProvider {
             if remaining.is_zero() {
                 return Err(ProviderError::Timeout);
             }
-            limiter.wait().await;
+            if tokio::time::timeout(remaining, limiter.wait())
+                .await
+                .is_err()
+            {
+                return Err(ProviderError::Timeout);
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(ProviderError::Timeout);
@@ -1016,6 +1026,7 @@ impl LyricsProvider for ResolvedLyricsProvider {
         if let Some(core) = self.cache.get(&key).await {
             return self.build_lookup(query, core, true);
         }
+        let deadline = Instant::now() + self.config.lookup_budget;
         let slot = {
             let mut inflight = self.inflight.lock().await;
             Arc::clone(
@@ -1024,15 +1035,53 @@ impl LyricsProvider for ResolvedLyricsProvider {
                     .or_insert_with(|| Arc::new(Mutex::new(()))),
             )
         };
-        let guard = slot.lock().await;
-        let result = if let Some(core) = self.cache.get(&key).await {
-            self.build_lookup(query, core, true)
-        } else {
-            let core = self.lookup_uncached(query).await;
-            let negative = core.lyrics.is_none();
-            self.cache.insert(key.clone(), core.clone(), negative).await;
-            self.build_lookup(query, core, false)
+        let guard = match tokio::time::timeout_at(deadline, slot.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                return self.build_lookup(
+                    query,
+                    CachedCore {
+                        metadata: None,
+                        lyrics: None,
+                        lyrics_status: LyricsStatus::Timeout,
+                        attempts: vec![attempt(
+                            "lookup",
+                            "singleflight",
+                            "timeout",
+                            Some("等待同一歌曲的查询超过总时限".to_string()),
+                            0,
+                        )],
+                    },
+                    false,
+                )
+            }
         };
+        let result =
+            if let Some(core) = self.cache.get(&key).await {
+                self.build_lookup(query, core, true)
+            } else {
+                let core =
+                    match tokio::time::timeout_at(deadline, self.lookup_uncached(query, deadline))
+                        .await
+                    {
+                        Ok(core) => core,
+                        Err(_) => CachedCore {
+                            metadata: None,
+                            lyrics: None,
+                            lyrics_status: LyricsStatus::Timeout,
+                            attempts: vec![attempt(
+                                "lookup",
+                                "budget",
+                                "timeout",
+                                Some("歌词查询超过总时限".to_string()),
+                                0,
+                            )],
+                        },
+                    };
+                let kind = cache_kind(core.lyrics_status);
+                self.cache.insert(key.clone(), core.clone(), kind).await;
+                self.build_lookup(query, core, false)
+            };
         drop(guard);
         let mut inflight = self.inflight.lock().await;
         if inflight
@@ -1272,8 +1321,8 @@ fn value_as_u64(value: &Value) -> Option<u64> {
 fn summarize_lyrics_status(attempts: &[ProviderAttempt]) -> LyricsStatus {
     let statuses: Vec<&str> = attempts
         .iter()
-        .filter(|attempt| attempt.stage == "lyrics")
         .map(|attempt| attempt.status.as_str())
+        .filter(|status| *status != "ok")
         .collect();
     if statuses.is_empty() {
         return LyricsStatus::NotFound;
@@ -1287,6 +1336,9 @@ fn summarize_lyrics_status(attempts: &[ProviderAttempt]) -> LyricsStatus {
     if statuses.contains(&"rate_limited") {
         return LyricsStatus::RateLimited;
     }
+    if statuses.contains(&"unauthorized") {
+        return LyricsStatus::Unauthorized;
+    }
     if statuses.contains(&"unavailable") {
         return LyricsStatus::Unavailable;
     }
@@ -1294,6 +1346,17 @@ fn summarize_lyrics_status(attempts: &[ProviderAttempt]) -> LyricsStatus {
         return LyricsStatus::NotFound;
     }
     LyricsStatus::NotFound
+}
+
+fn cache_kind(status: LyricsStatus) -> CacheKind {
+    match status {
+        LyricsStatus::Found => CacheKind::Hit,
+        LyricsStatus::NotFound | LyricsStatus::Invalid => CacheKind::Negative,
+        LyricsStatus::Timeout
+        | LyricsStatus::RateLimited
+        | LyricsStatus::Unauthorized
+        | LyricsStatus::Unavailable => CacheKind::Failure,
+    }
 }
 
 fn attempt(

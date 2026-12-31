@@ -36,6 +36,16 @@ Douyin live ingestion is provided by the independent [Ling-OuO/douyin-live-sdk](
 
 The legacy HTML/CSS/JS overlay remains the compatibility output for OBS browser sources. The native console has its own Slint renderer. Both renderers read the same live state and layout document.
 
+## 歌词叠层与本地导入 | Lyrics overlay and local imports
+
+独立歌词叠层位于 `/lyrics-overlay`（旧版 `/overlay` 不变）。查询与显示规则：
+
+- 原生控制台「当前歌曲」只读本地导入（`/lyrics/current?localOnly=1`），不会自动请求第三方来源；「刷新歌词状态 / 查询当前歌曲歌词」才显式查询，且始终先命中当前曲目的本地导入，再回退公共只读词库。
+- 支持稳定 `songId`、规范化歌名 + 歌手唯一匹配；同名多候选不会自动选取，可只读预览候选或显式「写回元数据」（`POST /lyrics/current/resolve`；只写缺失元数据，不改队列原始 `songId`）。
+- 明确区分未找到、本地未导入、同名待选择、绑定失效、超时、限流、需要授权、来源不可用；暂时性失败只做有限重试并仅短时缓存（默认 5 秒），不会长期负缓存。
+- 本地导入保存在数据目录 `local-lyrics.json`（上限 200 条 / 8 MiB 文件 / 256 KiB 文本 / 4000 行）；超限导入会被拒绝并保留原文件。导入成功会发送 `lyrics` SSE 事件，已打开的 OBS 叠层按 `itemId` + `lyricsRevision` 自动刷新。
+- 当前版本没有第三方账号登录或扫码授权能力；「本地歌词服务已连接」只表示本机配置接口可用，不代表第三方来源健康或已收录当前歌曲。本地导入仅保存在本机，不加密、不上传。
+
 ## 构建要求 | Build requirements
 
 - Windows 10/11 x64

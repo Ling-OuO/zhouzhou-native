@@ -31,6 +31,14 @@ export struct LyricPresetRow {
     accent: color,
 }
 
+export struct LyricCandidateRow {
+    song-id: string,
+    title: string,
+    artist: string,
+    duration: string,
+    selected: bool,
+}
+
 export global OverlayDraft {
     in-out property <string> form: "walkman";
     in-out property <string> theme: "sakura";
@@ -157,6 +165,13 @@ export global OverlayDraft {
     in-out property <color> lyrics-accent: #8ec5ff;
     in-out property <string> lyrics-preset-label: "";
     in-out property <string> lyrics-preset-description: "";
+    in-out property <string> lyrics-attempt-summary: "";
+    in-out property <string> lyrics-attempt-detail: "";
+    in-out property <[LyricCandidateRow]> lyrics-candidates;
+    in-out property <string> lyrics-candidate-status: "";
+    in-out property <bool> lyrics-busy: false;
+    in-out property <bool> lyrics-draft-frozen: false;
+    in-out property <string> lyrics-draft-owner: "";
 
     callback tick-preview(int);
     callback save;
@@ -178,4 +193,8 @@ export global OverlayDraft {
     callback import-lyrics-text();
     callback pick-lyrics-file();
     callback fill-lyrics-fixture();
+    callback lyrics-import-text-edited();
+    callback rebind-lyrics-draft();
+    callback select-lyrics-candidate(string);
+    callback resolve-lyrics-candidate(string);
 }

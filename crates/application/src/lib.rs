@@ -1684,6 +1684,10 @@ impl CoreRuntime {
         self.notifications.subscribe()
     }
 
+    pub fn emit_lyrics_update(&self, data: Value) {
+        self.emit("lyrics", data);
+    }
+
     fn emit(&self, event: &str, data: Value) {
         let _ = self.notifications.send(ServerEvent {
             event: event.to_string(),

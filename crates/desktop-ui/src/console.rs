@@ -197,6 +197,7 @@ impl ConsoleApp {
             Duration::from_millis(100),
             move || {
                 if let Some(ui) = timer_ui.upgrade() {
+                    lyrics::pump(&ui);
                     let active = window_active(&ui);
                     let animating = active && preview_animating(&ui);
                     let interval = Duration::from_millis(if animating { 16 } else { 100 });

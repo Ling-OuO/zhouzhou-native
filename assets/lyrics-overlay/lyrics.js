@@ -56,6 +56,7 @@ let view = null;
 let clockOffset = 0;
 let lookup = null;
 let lookupKey = '';
+let lookupRevision = 0;
 let lookupSequence = 0;
 let lines = [];
 let lineElements = [];
@@ -216,7 +217,36 @@ function currentItem() {
 function currentSongKey(state) {
   const current = state?.current;
   if (!current) return '';
-  return `${current.itemId || ''}|${current.songId || ''}|${current.title || ''}|${current.value || ''}`;
+  const revision = Number(state?.lyricsRevision);
+  const revisionKey = Number.isFinite(revision) && revision > 0 ? revision : 0;
+  return `${current.itemId || ''}|${current.songId || ''}|${current.title || ''}|${current.value || ''}|r${revisionKey}`;
+}
+
+export function lyricsResponseMatchesState(payload, state) {
+  const current = state?.current;
+  if (!current || !payload || typeof payload !== 'object') return false;
+  const song = payload.song;
+  if (!song || song.itemId !== current.itemId) return false;
+  if ((song.rawSongId || '') !== (current.songId || '')) return false;
+  const responseRevision = Number(payload.lyricsRevision);
+  const stateRevision = Number(state.lyricsRevision);
+  if (
+    Number.isFinite(responseRevision) &&
+    Number.isFinite(stateRevision) &&
+    responseRevision < stateRevision
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function shouldRefreshLyricsForEvent(payload, state, displayedRevision) {
+  const current = state?.current;
+  if (!current || !payload || typeof payload !== 'object') return false;
+  if (payload.itemId && payload.itemId !== current.itemId) return false;
+  const revision = Number(payload.lyricsRevision);
+  if (!Number.isFinite(revision)) return false;
+  return revision !== Number(displayedRevision || 0);
 }
 
 export function resolveCanonicalDuration(lookupValue, current, playback) {
@@ -324,46 +354,68 @@ function renderSongCard(state) {
 
   const lyrics = lookup?.lyrics;
   if (lyrics) {
-    const provider = lyrics.provider === 'netease' ? 'netease' : 'amll';
+    const isLocal = lyrics.provider === 'local-import';
+    const isNetease = lyrics.provider === 'netease';
+    const provider = isLocal ? 'local-import' : isNetease ? 'netease' : 'amll';
+    const providerLabel = isLocal ? '本地导入（仅本机）' : isNetease ? '网易云歌词' : 'AMLL TTML DB';
     const type = lyrics.wordSynced ? '逐词' : '逐行';
     const format = (lyrics.format || '').toUpperCase();
     els.lyricsSource.hidden = false;
     els.lyricsSource.dataset.source = provider;
     setText(
       els.lyricsSource,
-      `${lyrics.provider === 'netease' ? '网易云歌词' : 'AMLL TTML DB'} · ${format || type}${lookup?.cached ? ' · 缓存' : ''}`,
+      `${providerLabel} · ${format || type}${lookup?.cached ? ' · 缓存' : ''}`,
     );
   } else {
     els.lyricsSource.hidden = true;
   }
 }
 
-function emptyMessage(status, hasCurrent, duration) {
+export function emptyMessage(status, hasCurrent, duration, source) {
+  const kind = String(status || '').trim().toLowerCase();
   const map = {
     not_found: '暂未找到这首歌的可验证歌词',
+    'not-found': '来源未收录这首歌的可验证歌词',
+    local_miss: '本地未导入歌词',
+    'local-miss': '本地未导入歌词',
+    ambiguous: '同名歌曲待选择',
+    'binding-invalid': '歌曲绑定失效',
+    unauthorized: '歌词来源需要授权',
     timeout: '歌词服务响应超时',
     rate_limited: '歌词服务繁忙，请稍后重试',
+    'rate-limited': '歌词服务繁忙，请稍后重试',
     unavailable: '歌词服务暂不可用',
     http_5xx: '歌词服务暂不可用',
     http_4xx: '歌词服务暂不可用',
     invalid: '歌词来源返回了无法解析的内容',
   };
-  let title = map[status] || (hasCurrent ? '正在查找歌词…' : '等待点歌');
+  let title = map[kind] || (hasCurrent ? '正在查找歌词…' : '等待点歌');
   let detail = '';
   if (!hasCurrent) {
     detail = '开唱或入队后，这里会显示当前歌曲与同步歌词。';
   } else if (!duration.ms) {
     detail = '歌曲时长尚未获取，暂不显示总进度；当前歌词仍可继续使用';
-  } else if (status === 'not_found') {
+  } else if (kind === 'not_found' || kind === 'not-found') {
     detail = '当前歌曲会继续显示；可稍后重试，或在曲库中补充歌手信息以提高匹配准确度。';
+  } else if (kind === 'local_miss' || kind === 'local-miss') {
+    detail = '当前歌曲还没有本地导入歌词；可在舟粥电台导入 LRC/文本，或点击重试查询公共只读来源。';
+  } else if (kind === 'ambiguous') {
+    detail = '曲库中有多首同名歌曲，未自动选取；请在原生控制台选择候选后重试。';
+  } else if (kind === 'binding-invalid') {
+    detail = '队列中的 songId 在曲库中未找到；请在原生控制台重新绑定歌曲。';
+  } else if (kind === 'unauthorized') {
+    detail = '当前版本不支持第三方账号登录或扫码授权，请使用本地导入或公共只读来源。';
   } else if (
-    status === 'timeout' ||
-    status === 'rate_limited' ||
-    status === 'unavailable' ||
-    status === 'http_5xx' ||
-    status === 'http_4xx'
+    kind === 'timeout' ||
+    kind === 'rate_limited' ||
+    kind === 'rate-limited' ||
+    kind === 'unavailable' ||
+    kind === 'http_5xx' ||
+    kind === 'http_4xx' ||
+    kind === 'network' ||
+    kind === 'network_error'
   ) {
-    detail = '已自动尝试网易云与 AMLL TTML DB 回退；当前歌曲信息不受影响。';
+    detail = '这是暂时性失败，会自动短间隔重试；当前歌曲信息不受影响。';
   } else {
     detail = '歌词为空或缺少可用的时间轴，无法进行同步高亮。';
   }
@@ -450,8 +502,18 @@ function renderLyrics() {
     return;
   }
   if (!documentLines.length || !timed) {
-    const status = lookup.lyricsStatus || (documentLines.length ? 'invalid' : 'not_found');
-    const message = emptyMessage(documentLines.length ? 'invalid' : status, true, duration);
+    const sourceKind = lookup?.source?.kind;
+    const baseStatus = lookup.lyricsStatus || (documentLines.length ? 'invalid' : 'not_found');
+    const status =
+      sourceKind && !['none', 'provider', 'fixture', 'empty'].includes(sourceKind)
+        ? sourceKind
+        : baseStatus;
+    const message = emptyMessage(
+      documentLines.length ? 'invalid' : status,
+      true,
+      duration,
+      lookup?.source,
+    );
     showEmpty(message.title, message.detail, true);
     return;
   }
@@ -638,6 +700,7 @@ async function requestLyrics(force = false, auto = false) {
   if (!auto && (keyChanged || force)) {
     lookupKey = key;
     lookup = null;
+    lookupRevision = 0;
     renderLyrics();
   } else {
     lookupKey = key;
@@ -653,7 +716,10 @@ async function requestLyrics(force = false, auto = false) {
     }
     const payload = await response.json();
     if (sequence !== lookupSequence || key !== currentSongKey(view?.state)) return;
+    if (!lyricsResponseMatchesState(payload, view?.state)) return;
     lookup = payload.lookup || payload;
+    const revision = Number(payload.lyricsRevision ?? view?.state?.lyricsRevision ?? 0);
+    lookupRevision = Number.isFinite(revision) ? revision : 0;
     const status = lookup?.lyricsStatus || '';
     if (lookup?.lyrics || status === 'found') {
       resetLyricsRetry();
@@ -743,6 +809,25 @@ function connect() {
     } catch {
       // Ignore malformed intermediate frames; the next SSE state replaces them.
     }
+  });
+  events.addEventListener('lyrics', (event) => {
+    reconnectAttempt = 0;
+    let payload;
+    try {
+      payload = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    const current = currentItem();
+    if (!current || !payload || payload.itemId !== current.itemId) return;
+    const revision = Number(payload.lyricsRevision);
+    if (!Number.isFinite(revision)) return;
+    if (view?.state && typeof view.state === 'object') {
+      view.state.lyricsRevision = revision;
+    }
+    if (!shouldRefreshLyricsForEvent(payload, view?.state, lookupRevision)) return;
+    resetLyricsRetry();
+    requestLyrics(true, true);
   });
   events.addEventListener('error', () => {
     if (events.readyState !== EventSource.CLOSED) return;

@@ -988,8 +988,25 @@ fn array_len(value: Option<&Value>) -> usize {
 }
 
 async fn state_get(State(context): State<ServerContext>) -> Response {
-    let runtime = context.runtime.lock().await;
-    Json(runtime.view(now_ms())).into_response()
+    let view = {
+        let runtime = context.runtime.lock().await;
+        runtime.view(now_ms())
+    };
+    Json(view_with_lyrics_revision(&context.local_lyrics, view)).into_response()
+}
+
+fn view_with_lyrics_revision(local_lyrics: &lyrics::LocalLyricsStore, mut view: Value) -> Value {
+    let item_id = view
+        .pointer("/state/current/itemId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let lyrics_revision = local_lyrics.item_revision(item_id.as_deref());
+    let global_revision = local_lyrics.global_revision();
+    if let Some(object) = view.as_object_mut() {
+        object.insert("lyricsRevision".to_string(), json!(lyrics_revision));
+        object.insert("lyricsGlobalRevision".to_string(), json!(global_revision));
+    }
+    view
 }
 
 struct ClientGuard(Arc<AtomicU64>);
@@ -1015,6 +1032,8 @@ async fn events_get(
         let runtime = context.runtime.lock().await;
         (runtime.subscribe(), runtime.view(now_ms()))
     };
+    let initial = view_with_lyrics_revision(&context.local_lyrics, initial);
+    let local_lyrics = Arc::clone(&context.local_lyrics);
     let runtime = context.runtime.clone();
     let guard = ClientGuard::new(context.clients.clone());
     let stream = stream! {
@@ -1043,6 +1062,7 @@ async fn events_get(
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let view = runtime.lock().await.view(now_ms());
+                    let view = view_with_lyrics_revision(&local_lyrics, view);
                     if let Ok(data) = serde_json::to_string(&view) {
                         yield Ok(Event::default().event("state").data(data));
                     }

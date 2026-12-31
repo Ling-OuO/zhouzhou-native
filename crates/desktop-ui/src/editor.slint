@@ -518,6 +518,7 @@ export component LyricsSettingsCard inherits Card {
             multiline: true;
             placeholder: "粘贴 LRC（如 [00:12.50]歌词）或纯文本；仅保存在本机数据目录，不上传。";
             text <=> D.lyrics-import-text;
+            edited => { D.lyrics-import-text-edited(); }
         }
         HorizontalLayout {
             spacing: 8px;
@@ -526,6 +527,23 @@ export component LyricsSettingsCard inherits Card {
             ActionButton { width: 140px; label: "填入原创测试 LRC"; clicked => { D.fill-lyrics-fixture(); } }
             ActionButton { width: 124px; label: "刷新歌词状态"; clicked => { D.refresh-lyrics(); } }
         }
+        if D.lyrics-draft-frozen : Rectangle {
+            border-radius: 8px;
+            background: #3a2a14;
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 8px;
+                Hint {
+                    horizontal-stretch: 1;
+                    text: "已保留其他歌曲的导入草稿，不会写入当前歌曲：" + D.lyrics-draft-owner;
+                    wrap: word-wrap;
+                    color: #ffe2a8;
+                }
+                ActionButton { width: 150px; label: "改绑到当前歌曲"; clicked => { D.rebind-lyrics-draft(); } }
+            }
+        }
+        if D.lyrics-busy : Hint { text: "正在后台查询或导入歌词，界面保持可操作…"; wrap: word-wrap; }
+        if D.lyrics-candidate-status != "" : Hint { text: D.lyrics-candidate-status; wrap: word-wrap; }
         if D.lyrics-import-filename != "" : Hint { text: "已选择文件：" + D.lyrics-import-filename; overflow: elide; }
         if D.lyrics-import-status != "" : Hint { text: D.lyrics-import-status; wrap: word-wrap; color: T.ink; }
         Hint { text: "「刷新歌词状态」会查询当前歌曲：优先命中本地导入；未命中时才使用现有公共只读词库，不会登录账号或抓取受保护内容。"; wrap: word-wrap; }
@@ -627,6 +645,14 @@ export component LyricsEditor inherits VerticalLayout {
                     Text { text: D.lyrics-display-duration; color: #9fb0c8; font-family: "Microsoft YaHei UI"; font-size: 12px; }
                 }
                 Text { text: D.lyrics-display-status; color: #d7e1f0; font-family: "Microsoft YaHei UI"; font-size: 12px; overflow: elide; }
+                if D.lyrics-busy : Text { text: "正在后台查询歌词，界面保持可操作…"; color: D.lyrics-accent; font-family: "Microsoft YaHei UI"; font-size: 12px; }
+                if D.lyrics-attempt-summary != "" && !D.lyrics-display-fixture : Text {
+                    text: "查询尝试：" + D.lyrics-attempt-summary;
+                    color: #93a4bc;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
                 if D.lyrics-lines.length == 0 : Rectangle {
                     vertical-stretch: 1;
                     min-height: 220px;
@@ -743,6 +769,7 @@ export component LyricsEditor inherits VerticalLayout {
                     multiline: true;
                     placeholder: "粘贴 LRC（如 [00:12.50]歌词）或纯文本，导入到当前歌曲；仅保存在本机。";
                     text <=> D.lyrics-import-text;
+                    edited => { D.lyrics-import-text-edited(); }
                 }
                 HorizontalLayout {
                     spacing: 8px;
@@ -750,15 +777,56 @@ export component LyricsEditor inherits VerticalLayout {
                     ActionButton { horizontal-stretch: 1; label: "选择 LRC/文本文件"; clicked => { D.pick-lyrics-file(); } }
                     ActionButton { horizontal-stretch: 1; label: "填入原创测试 LRC"; clicked => { D.fill-lyrics-fixture(); } }
                 }
+                if D.lyrics-draft-frozen : Rectangle {
+                    border-radius: 8px;
+                    background: #3a2a14;
+                    HorizontalLayout {
+                        padding: 8px;
+                        spacing: 8px;
+                        Hint {
+                            horizontal-stretch: 1;
+                            text: "已保留其他歌曲的导入草稿，不会写入当前歌曲：" + D.lyrics-draft-owner;
+                            wrap: word-wrap;
+                            color: #ffe2a8;
+                        }
+                        ActionButton { width: 150px; label: "改绑到当前歌曲"; clicked => { D.rebind-lyrics-draft(); } }
+                    }
+                }
                 if D.lyrics-import-filename != "" : Hint { text: "已选择：" + D.lyrics-import-filename; overflow: elide; }
                 if D.lyrics-import-status != "" : Hint { text: D.lyrics-import-status; wrap: word-wrap; color: T.ink; }
                 Hint { text: "同一导入入口也在「设置 → 歌词与歌曲信息」；两处共用文本、文件名与导入状态。"; wrap: word-wrap; }
+            }
+            Card {
+                SectionTitle { text: "同名候选与查询尝试"; }
+                Hint { text: "同名歌曲不会自动选取；「只读预览」不写回。「写回元数据」只把缺失的歌手/时长等元数据写入所选曲目，不会更改队列原始 songId。"; wrap: word-wrap; }
+                if D.lyrics-candidate-status != "" : Hint { text: D.lyrics-candidate-status; wrap: word-wrap; color: T.ink; }
+                for candidate in D.lyrics-candidates : Rectangle {
+                    border-radius: 8px;
+                    background: T.subtle;
+                    HorizontalLayout {
+                        padding: 8px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            alignment: center;
+                            Label { text: candidate.title + (candidate.selected ? "（当前）" : ""); font-weight: 600; overflow: elide; }
+                            Hint { text: (candidate.artist == "" ? "歌手未设置" : candidate.artist) + (candidate.duration == "" ? "" : " · " + candidate.duration); overflow: elide; }
+                        }
+                        ActionButton { width: 96px; compact: true; label: "只读预览"; selected: candidate.selected; clicked => { D.select-lyrics-candidate(candidate.song-id); } }
+                        ActionButton { width: 96px; compact: true; label: "写回元数据"; clicked => { D.resolve-lyrics-candidate(candidate.song-id); } }
+                    }
+                }
+                if D.lyrics-candidates.length == 0 : Hint { text: "当前歌曲没有同名候选；如有稳定 songId 或唯一标题匹配则直接使用。"; wrap: word-wrap; }
+                if D.lyrics-attempt-summary != "" : Hint { text: "查询尝试：" + D.lyrics-attempt-summary; wrap: word-wrap; color: T.ink; }
+                if D.lyrics-attempt-detail != "" : Hint { text: D.lyrics-attempt-detail; wrap: word-wrap; }
             }
             Card {
                 SectionTitle { text: "来源与授权"; }
                 Hint { text: D.lyrics-sources-text == "" ? D.lyrics-service-status : D.lyrics-sources-text; wrap: word-wrap; }
                 Hint { text: D.lyrics-auth-note; wrap: word-wrap; }
                 Hint { text: "当前没有第三方账号登录/扫码授权能力，未提供扫码按钮。"; wrap: word-wrap; }
+                Hint { text: "「本地歌词服务已连接」只表示本机控制服务与配置可用，不代表第三方来源健康或已收录当前歌曲；查询结果会分别显示未找到、超时、限流、需要授权或来源不可用。"; wrap: word-wrap; }
             }
             }
         }

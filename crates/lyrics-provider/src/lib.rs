@@ -173,6 +173,7 @@ pub enum LyricsStatus {
     NotFound,
     Timeout,
     RateLimited,
+    Unauthorized,
     Unavailable,
     Invalid,
 }
@@ -184,6 +185,7 @@ impl LyricsStatus {
             Self::NotFound => "not_found",
             Self::Timeout => "timeout",
             Self::RateLimited => "rate_limited",
+            Self::Unauthorized => "unauthorized",
             Self::Unavailable => "unavailable",
             Self::Invalid => "invalid",
         }

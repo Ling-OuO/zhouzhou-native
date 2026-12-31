@@ -2,6 +2,7 @@ use crate::backend::{ActionReceipt, ConsoleBackend, LibrarySongInput, SettingsIn
 use crate::error::ConsoleError;
 use crate::lyrics::{
     LyricsCatalogData, LyricsImportInput, LyricsImportReceipt, LyricsPanelData, LyricsPreviewMode,
+    LyricsSnapshot,
 };
 use crate::model::ConsoleSnapshot;
 
@@ -80,6 +81,27 @@ pub trait ConsoleBridge: Send + Sync + 'static {
         Err(ConsoleError::new(
             "lyrics-service-unavailable",
             "未连接本地歌词服务：此控制台未注入歌词服务",
+        ))
+    }
+
+    fn lyrics_panel_for_candidate(
+        &self,
+        mode: LyricsPreviewMode,
+        local_only: bool,
+        _candidate_song_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<LyricsPanelData, ConsoleError> {
+        self.lyrics_panel(mode, local_only, now_ms)
+    }
+
+    fn resolve_lyrics_candidate(
+        &self,
+        _candidate_song_id: &str,
+        _now_ms: i64,
+    ) -> Result<LyricsSnapshot, ConsoleError> {
+        Err(ConsoleError::new(
+            "lyrics-service-unavailable",
+            "未连接本地歌词服务：此控制台不支持候选写回",
         ))
     }
 
@@ -196,6 +218,30 @@ impl ConsoleBridge for ConsoleBackend {
         now_ms: i64,
     ) -> Result<LyricsPanelData, ConsoleError> {
         ConsoleBackend::lyrics_panel(self, mode, local_only, now_ms)
+    }
+
+    fn lyrics_panel_for_candidate(
+        &self,
+        mode: LyricsPreviewMode,
+        local_only: bool,
+        candidate_song_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<LyricsPanelData, ConsoleError> {
+        ConsoleBackend::lyrics_panel_for_candidate(
+            self,
+            mode,
+            local_only,
+            candidate_song_id,
+            now_ms,
+        )
+    }
+
+    fn resolve_lyrics_candidate(
+        &self,
+        candidate_song_id: &str,
+        now_ms: i64,
+    ) -> Result<LyricsSnapshot, ConsoleError> {
+        ConsoleBackend::resolve_lyrics_candidate(self, candidate_song_id, now_ms)
     }
 
     fn import_lyrics(

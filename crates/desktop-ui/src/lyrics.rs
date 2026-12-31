@@ -49,9 +49,28 @@ pub struct LyricLineData {
 pub struct LyricsSongInfo {
     pub item_id: String,
     pub song_id: Option<String>,
+    pub raw_song_id: Option<String>,
     pub title: String,
     pub artist: Option<String>,
     pub duration_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LyricsCandidateData {
+    pub song_id: String,
+    pub title: String,
+    pub artist: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LyricsAttemptData {
+    pub stage: String,
+    pub provider: String,
+    pub status: String,
+    pub detail: Option<String>,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -80,7 +99,15 @@ pub struct LyricsSnapshot {
     pub has_timed_lines: bool,
     pub revision: u64,
     pub library_revision: u64,
+    pub lyrics_revision: u64,
     pub binding_status: String,
+    pub binding_inferred: bool,
+    pub binding_writeback_blocked: Option<String>,
+    pub candidates: Vec<LyricsCandidateData>,
+    pub attempts: Vec<LyricsAttemptData>,
+    pub attempt_summary: String,
+    pub metadata_saved: bool,
+    pub metadata_warning: Option<String>,
 }
 
 impl LyricsSnapshot {
@@ -162,6 +189,7 @@ pub struct LyricsImportReceipt {
     pub line_count: usize,
     pub timed: bool,
     pub filename: Option<String>,
+    pub lyrics_revision: u64,
     pub message: String,
 }
 
@@ -202,13 +230,57 @@ pub fn status_label(status: &str, fixture: bool, empty_preview: bool) -> &'stati
     match status {
         "found" => "已找到歌词",
         "not_found" => "未找到歌词",
-        "timeout" => "歌词查询超时",
-        "rate_limited" => "歌词来源限流",
-        "unavailable" => "歌词来源不可用",
+        "timeout" => "查询超时（暂时失败，可重试）",
+        "rate_limited" => "来源限流（暂时失败，可重试）",
+        "unauthorized" => "来源需要授权（当前不支持登录/扫码）",
+        "unavailable" => "来源暂时不可用（可重试）",
         "invalid" => "歌词格式无效",
         "no_current" => "当前没有歌曲",
         _ => "等待歌词",
     }
+}
+
+fn contextual_status_label(
+    status: &str,
+    fixture: bool,
+    empty_preview: bool,
+    source_kind: &str,
+    binding_status: &str,
+    attempts: &[LyricsAttemptData],
+) -> String {
+    if fixture {
+        return status_label(status, true, empty_preview).to_string();
+    }
+    match source_kind {
+        "local-miss" => return "本地未导入（未请求第三方来源）".to_string(),
+        "ambiguous" => return "同名歌曲待选择（未查询来源）".to_string(),
+        "binding-invalid" => return "歌曲绑定失效（未查询来源）".to_string(),
+        "timeout" => return "查询超时（暂时失败，可重试）".to_string(),
+        "rate-limited" => return "来源限流（暂时失败，可重试）".to_string(),
+        "unauthorized" => return "来源需要授权（当前不支持登录/扫码）".to_string(),
+        "unavailable" => return "来源暂时不可用（可重试）".to_string(),
+        "not-found" => return "来源未收录（已查询）".to_string(),
+        _ => {}
+    }
+    if status == "not_found" {
+        if binding_status == "ambiguous" {
+            return "同名歌曲待选择（未查询来源）".to_string();
+        }
+        if binding_status == "song_id_not_found" {
+            return "歌曲绑定失效（未查询来源）".to_string();
+        }
+        if attempts.iter().any(|attempt| {
+            attempt.provider == "local-import"
+                && attempt
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("仅查询本地导入"))
+        }) {
+            return "本地未导入（未请求第三方来源）".to_string();
+        }
+        return "来源未收录（已查询）".to_string();
+    }
+    status_label(status, fixture, empty_preview).to_string()
 }
 
 fn parse_source(value: &Value, lookup: Option<&Value>) -> LyricsSourceMeta {
@@ -277,9 +349,10 @@ pub fn parse_lyrics_snapshot(value: &Value) -> Result<LyricsSnapshot, ConsoleErr
     }
     let lookup = value.get("lookup").filter(|lookup| lookup.is_object());
     let song_value = value.get("song").filter(|song| song.is_object());
-    let song = song_value.map(|song| LyricsSongInfo {
+    let mut song = song_value.map(|song| LyricsSongInfo {
         item_id: text_field(song, "itemId"),
         song_id: optional_text(song, "songId"),
+        raw_song_id: optional_text(song, "rawSongId"),
         title: text_field(song, "title"),
         artist: optional_text(song, "artist"),
         duration_ms: song
@@ -288,6 +361,98 @@ pub fn parse_lyrics_snapshot(value: &Value) -> Result<LyricsSnapshot, ConsoleErr
             .filter(|duration| *duration > 0),
     });
     let source = parse_source(value, lookup);
+    let binding_status = value
+        .pointer("/binding/status")
+        .and_then(Value::as_str)
+        .unwrap_or("none")
+        .to_string();
+    let binding_inferred = value
+        .pointer("/binding/inferred")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let binding_writeback_blocked = value
+        .pointer("/binding/writebackBlockedReason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let raw_song_id = value
+        .pointer("/binding/rawSongId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| song.as_ref().and_then(|song| song.raw_song_id.clone()));
+    if let (Some(raw_song_id), Some(song)) = (raw_song_id, song.as_mut()) {
+        song.raw_song_id = Some(raw_song_id);
+    }
+    let candidates = value
+        .pointer("/binding/candidates")
+        .and_then(Value::as_array)
+        .map(|candidates| {
+            candidates
+                .iter()
+                .filter_map(|candidate| {
+                    let song_id = text_field(candidate, "songId");
+                    if song_id.is_empty() {
+                        return None;
+                    }
+                    Some(LyricsCandidateData {
+                        song_id,
+                        title: text_field(candidate, "title"),
+                        artist: optional_text(candidate, "artist"),
+                        duration_ms: candidate
+                            .get("durationMs")
+                            .and_then(Value::as_u64)
+                            .filter(|duration| *duration > 0),
+                        selected: candidate
+                            .get("selected")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let attempts = lookup
+        .and_then(|lookup| lookup.get("attempts"))
+        .and_then(Value::as_array)
+        .map(|attempts| {
+            attempts
+                .iter()
+                .map(|attempt| LyricsAttemptData {
+                    stage: text_field(attempt, "stage"),
+                    provider: text_field(attempt, "provider"),
+                    status: text_field(attempt, "status"),
+                    detail: optional_text(attempt, "detail"),
+                    elapsed_ms: attempt
+                        .get("elapsedMs")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let attempt_summary = {
+        let parts = attempts
+            .iter()
+            .map(|attempt| {
+                let label = if attempt.provider.is_empty() {
+                    attempt.stage.clone()
+                } else {
+                    attempt.provider.clone()
+                };
+                match attempt.detail.as_deref() {
+                    Some(detail) if !detail.is_empty() => {
+                        format!("{label}: {}（{detail}）", attempt.status)
+                    }
+                    _ => format!("{label}: {}", attempt.status),
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut summary = parts.join("；");
+        if summary.chars().count() > 480 {
+            summary = summary.chars().take(480).collect::<String>();
+            summary.push('…');
+        }
+        summary
+    };
     let fixture = value
         .get("fixture")
         .and_then(Value::as_bool)
@@ -319,6 +484,14 @@ pub fn parse_lyrics_snapshot(value: &Value) -> Result<LyricsSnapshot, ConsoleErr
     } else {
         raw_status
     };
+    let status_label = contextual_status_label(
+        &status,
+        fixture,
+        empty_preview,
+        &source.kind,
+        &binding_status,
+        &attempts,
+    );
     let duration = lookup.and_then(|lookup| lookup.get("duration"));
     let duration_ms = duration
         .and_then(|duration| duration.get("durationMs"))
@@ -370,7 +543,7 @@ pub fn parse_lyrics_snapshot(value: &Value) -> Result<LyricsSnapshot, ConsoleErr
         preview_mode,
         song,
         status: status.clone(),
-        status_label: status_label(&status, fixture, empty_preview).to_string(),
+        status_label,
         source,
         duration_ms,
         duration_source,
@@ -382,11 +555,21 @@ pub fn parse_lyrics_snapshot(value: &Value) -> Result<LyricsSnapshot, ConsoleErr
             .get("libraryRevision")
             .and_then(Value::as_u64)
             .unwrap_or(0),
-        binding_status: value
-            .pointer("/binding/status")
-            .and_then(Value::as_str)
-            .unwrap_or("none")
-            .to_string(),
+        lyrics_revision: value
+            .get("lyricsRevision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        binding_status,
+        binding_inferred,
+        binding_writeback_blocked,
+        candidates,
+        attempts,
+        attempt_summary,
+        metadata_saved: value
+            .get("metadataSaved")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        metadata_warning: optional_text(value, "metadataWarning"),
     })
 }
 
@@ -513,6 +696,10 @@ pub fn parse_lyrics_import_receipt(value: &Value) -> Result<LyricsImportReceipt,
     let line_count = value.get("lineCount").and_then(Value::as_u64).unwrap_or(0) as usize;
     let timed = value.get("timed").and_then(Value::as_bool).unwrap_or(false);
     let filename = optional_text(value, "filename");
+    let lyrics_revision = value
+        .get("lyricsRevision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let message = format!(
         "已导入 {line_count} 行{}到当前歌曲{}",
         if timed {
@@ -529,6 +716,7 @@ pub fn parse_lyrics_import_receipt(value: &Value) -> Result<LyricsImportReceipt,
         line_count,
         timed,
         filename,
+        lyrics_revision,
         message,
     })
 }
@@ -600,7 +788,7 @@ pub fn snapshot_matches_current(
     current_title: &str,
 ) -> bool {
     if snapshot.fixture || snapshot.preview {
-        return true;
+        return false;
     }
     if current_item_id.trim().is_empty() {
         return snapshot.song.is_none();
@@ -611,11 +799,16 @@ pub fn snapshot_matches_current(
     if song.item_id != current_item_id {
         return false;
     }
-    match (song.song_id.as_deref(), current_song_id) {
-        (Some(response_song), Some(current_song)) if response_song != current_song => return false,
+    match (song.raw_song_id.as_deref(), current_song_id) {
+        (Some(response_raw), Some(current_raw)) if response_raw != current_raw => return false,
         (Some(_), None) => return false,
         (None, Some(_)) => return false,
         _ => {}
+    }
+    if let (Some(current_raw), Some(response_song)) = (current_song_id, song.song_id.as_deref()) {
+        if current_raw != response_song {
+            return false;
+        }
     }
     song.title.trim().is_empty()
         || current_title.trim().is_empty()
@@ -691,7 +884,7 @@ mod tests {
     #[test]
     fn current_identity_check_rejects_stale_and_different_song() {
         let snapshot = parse_lyrics_snapshot(&json!({
-            "song": {"itemId": "q1", "songId": "s1", "title": "虚构曲"},
+            "song": {"itemId": "q1", "songId": "s1", "rawSongId": "s1", "title": "虚构曲"},
             "source": {"kind": "local-import"},
             "lookup": {"lyricsStatus": "found", "lyrics": {"provider": "local-import", "lines": [{"text": "x"}]}}
         }))
@@ -743,6 +936,117 @@ mod tests {
         }))
         .unwrap();
         assert!(snapshot_matches_current(&no_song, "", None, ""));
+    }
+
+    #[test]
+    fn current_identity_allows_one_way_title_artist_completion_and_rejects_fixture_or_conflict() {
+        let inferred = parse_lyrics_snapshot(&json!({
+            "fixture": false,
+            "preview": false,
+            "song": {"itemId": "q1", "songId": "library-1", "rawSongId": null, "title": "虚构曲"},
+            "source": {"kind": "local-import"},
+            "binding": {"status": "title_artist", "songId": "library-1", "rawSongId": null, "inferred": true},
+            "lookup": {"lyricsStatus": "found", "lyrics": {"provider": "local-import", "lines": [{"text": "虚构歌词"}]}}
+        }))
+        .unwrap();
+        assert!(
+            snapshot_matches_current(&inferred, "q1", None, "虚构曲"),
+            "a unique library candidate may complete a missing raw queue songId for the same item"
+        );
+        assert!(!snapshot_matches_current(
+            &inferred,
+            "q1",
+            Some("explicit-other"),
+            "虚构曲"
+        ));
+        assert!(!snapshot_matches_current(&inferred, "q2", None, "虚构曲"));
+
+        let explicit_conflict = parse_lyrics_snapshot(&json!({
+            "song": {"itemId": "q1", "songId": "library-1", "rawSongId": "library-1", "title": "虚构曲"},
+            "source": {"kind": "provider"},
+            "binding": {"status": "song_id", "rawSongId": "library-1"},
+            "lookup": {"lyricsStatus": "found", "lyrics": {"provider": "amll-ttml-db", "lines": [{"text": "x"}]}}
+        }))
+        .unwrap();
+        assert!(!snapshot_matches_current(
+            &explicit_conflict,
+            "q1",
+            Some("library-2"),
+            "虚构曲"
+        ));
+
+        let fixture = parse_lyrics_snapshot(&json!({
+            "fixture": true,
+            "preview": true,
+            "previewMode": "fixture",
+            "song": {"itemId": "preview-fixture", "title": "原创测试歌词"},
+            "source": {"kind": "fixture"},
+            "lookup": {"lyricsStatus": "found", "lyrics": {"provider": "test-fixture", "lines": [{"text": "原创"}]}}
+        }))
+        .unwrap();
+        assert!(
+            !snapshot_matches_current(&fixture, "preview-fixture", None, "原创测试歌词"),
+            "fixture responses must never pass the current-song identity check"
+        );
+    }
+
+    #[test]
+    fn parses_failure_statuses_candidates_and_attempt_summary() {
+        let ambiguous = parse_lyrics_snapshot(&json!({
+            "fixture": false,
+            "preview": false,
+            "song": {"itemId": "q1", "songId": null, "rawSongId": null, "title": "同名虚构曲"},
+            "source": {"kind": "ambiguous", "label": "同名歌曲待选择（未查询来源）"},
+            "binding": {
+                "status": "ambiguous",
+                "writebackBlockedReason": "ambiguous-song-binding",
+                "candidates": [
+                    {"songId": "s1", "title": "同名虚构曲", "artist": "甲歌手", "durationMs": 120000, "selected": false},
+                    {"songId": "s2", "title": "同名虚构曲", "artist": "乙歌手", "durationMs": null, "selected": true}
+                ]
+            },
+            "lookup": {
+                "lyricsStatus": "not_found",
+                "attempts": [{"stage": "query", "provider": "library-binding", "status": "not_found", "detail": "ambiguous-song-binding", "elapsedMs": 0}]
+            }
+        }))
+        .unwrap();
+        assert_eq!(ambiguous.status_label, "同名歌曲待选择（未查询来源）");
+        assert_eq!(ambiguous.binding_status, "ambiguous");
+        assert_eq!(ambiguous.candidates.len(), 2);
+        assert_eq!(ambiguous.candidates[0].song_id, "s1");
+        assert!(ambiguous.candidates[1].selected);
+        assert_eq!(
+            ambiguous.binding_writeback_blocked.as_deref(),
+            Some("ambiguous-song-binding")
+        );
+        assert!(ambiguous.attempt_summary.contains("library-binding"));
+
+        let timeout = parse_lyrics_snapshot(&json!({
+            "fixture": false,
+            "preview": false,
+            "song": {"itemId": "q1", "title": "超时虚构曲"},
+            "source": {"kind": "timeout", "label": "查询超时（暂时失败，可重试）"},
+            "binding": {"status": "title_artist"},
+            "lookup": {"lyricsStatus": "timeout", "attempts": [{"stage": "lyrics", "provider": "netease-lrc", "status": "timeout", "detail": "请求超时", "elapsedMs": 9000}]}
+        }))
+        .unwrap();
+        assert_eq!(timeout.status_label, "查询超时（暂时失败，可重试）");
+        assert!(timeout.attempt_summary.contains("netease-lrc: timeout"));
+
+        let unauthorized = parse_lyrics_snapshot(&json!({
+            "fixture": false,
+            "preview": false,
+            "song": {"itemId": "q1", "title": "授权虚构曲"},
+            "source": {"kind": "unauthorized", "label": "来源需要授权（当前不支持登录/扫码）"},
+            "binding": {"status": "title_artist"},
+            "lookup": {"lyricsStatus": "unauthorized", "attempts": [{"stage": "lyrics", "provider": "netease-lrc", "status": "unauthorized", "detail": "需要授权（HTTP 401）"}]}
+        }))
+        .unwrap();
+        assert_eq!(
+            unauthorized.status_label,
+            "来源需要授权（当前不支持登录/扫码）"
+        );
     }
 
     #[test]

@@ -1327,9 +1327,9 @@ fn summarize_lyrics_status(attempts: &[ProviderAttempt]) -> LyricsStatus {
     if statuses.is_empty() {
         return LyricsStatus::NotFound;
     }
-    if statuses.contains(&"invalid") {
-        return LyricsStatus::Invalid;
-    }
+    // A recoverable failure from any source must keep the aggregate in the
+    // short-lived failure cache; a corrupt payload from another source must
+    // not turn the whole lookup into a 30-minute negative cache entry.
     if statuses.contains(&"timeout") {
         return LyricsStatus::Timeout;
     }
@@ -1341,6 +1341,9 @@ fn summarize_lyrics_status(attempts: &[ProviderAttempt]) -> LyricsStatus {
     }
     if statuses.contains(&"unavailable") {
         return LyricsStatus::Unavailable;
+    }
+    if statuses.contains(&"invalid") {
+        return LyricsStatus::Invalid;
     }
     if statuses.iter().all(|status| *status == "not_found") {
         return LyricsStatus::NotFound;
@@ -1509,5 +1512,43 @@ mod tests {
         assert!(!ProviderError::Invalid("bad payload".to_string()).is_retryable());
         assert!(!ProviderError::Http(400).is_retryable());
         assert!(!ProviderError::Http(422).is_retryable());
+    }
+
+    #[test]
+    fn mixed_status_summary_keeps_recoverable_failures_in_short_cache() {
+        let attempts = |statuses: &[&str]| {
+            statuses
+                .iter()
+                .map(|status| ProviderAttempt {
+                    stage: "lyrics".to_string(),
+                    provider: "mock".to_string(),
+                    status: (*status).to_string(),
+                    detail: None,
+                    elapsed_ms: 0,
+                })
+                .collect::<Vec<_>>()
+        };
+        for (failure, expected) in [
+            ("timeout", LyricsStatus::Timeout),
+            ("rate_limited", LyricsStatus::RateLimited),
+            ("unauthorized", LyricsStatus::Unauthorized),
+            ("unavailable", LyricsStatus::Unavailable),
+        ] {
+            let mixed = summarize_lyrics_status(&attempts(&["invalid", failure]));
+            assert_eq!(mixed, expected, "invalid + {failure} must preserve failure");
+            assert_eq!(cache_kind(mixed), CacheKind::Failure);
+            let reversed = summarize_lyrics_status(&attempts(&[failure, "invalid"]));
+            assert_eq!(
+                reversed, expected,
+                "{failure} + invalid must preserve failure"
+            );
+            assert_eq!(cache_kind(reversed), CacheKind::Failure);
+        }
+        let invalid_only = summarize_lyrics_status(&attempts(&["invalid", "not_found"]));
+        assert_eq!(invalid_only, LyricsStatus::Invalid);
+        assert_eq!(cache_kind(invalid_only), CacheKind::Negative);
+        let not_found_only = summarize_lyrics_status(&attempts(&["not_found"]));
+        assert_eq!(not_found_only, LyricsStatus::NotFound);
+        assert_eq!(cache_kind(not_found_only), CacheKind::Negative);
     }
 }

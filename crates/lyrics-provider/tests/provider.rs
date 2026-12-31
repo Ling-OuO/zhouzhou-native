@@ -548,6 +548,92 @@ async fn transient_failures_use_a_short_cache_while_not_found_stays_cached() {
 }
 
 #[tokio::test]
+async fn mixed_invalid_and_transient_sources_use_the_short_failure_cache() {
+    let (mixed_base, mixed_count) = spawn_mock(|path| {
+        if path.starts_with("/search") {
+            MockResponse::json(
+                r#"{"result":{"songs":[{"id":424242,"name":"虚构混合曲","duration":200000,"artists":[{"name":"虚构歌手"}],"album":{"name":"虚构专辑"}}]}}"#,
+            )
+        } else if path.starts_with("/amll/424242.ttml") {
+            MockResponse::xml("not valid ttml")
+        } else if path.starts_with("/lyric") {
+            MockResponse::status(503)
+        } else {
+            MockResponse::status(404)
+        }
+    })
+    .await;
+    let mut config = test_config(&mixed_base);
+    config.retry_max_attempts = 1;
+    config.failure_cache_ttl = Duration::from_millis(60);
+    config.miss_cache_ttl = Duration::from_secs(10);
+    let provider = ResolvedLyricsProvider::new(config).unwrap();
+    let query = SongQuery::new("虚构混合曲", Some("虚构歌手".to_string()));
+
+    let first = provider.lookup(&query).await;
+    assert_eq!(
+        first.lyrics_status,
+        LyricsStatus::Unavailable,
+        "a transient source failure must win over another source's invalid payload"
+    );
+    assert!(first
+        .attempts
+        .iter()
+        .any(|attempt| attempt.status == "invalid"));
+    assert!(first
+        .attempts
+        .iter()
+        .any(|attempt| attempt.status == "unavailable"));
+    assert!(!first.cached);
+    let requests_after_first = mixed_count.load(Ordering::SeqCst);
+
+    let cached = provider.lookup(&query).await;
+    assert!(cached.cached);
+    assert_eq!(cached.lyrics_status, LyricsStatus::Unavailable);
+    assert_eq!(mixed_count.load(Ordering::SeqCst), requests_after_first);
+
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    let retried = provider.lookup(&query).await;
+    assert!(
+        !retried.cached,
+        "the mixed failure must expire after the short failure TTL, not the negative TTL"
+    );
+    assert_eq!(retried.lyrics_status, LyricsStatus::Unavailable);
+    assert!(mixed_count.load(Ordering::SeqCst) > requests_after_first);
+
+    let (invalid_base, invalid_count) = spawn_mock(|path| {
+        if path.starts_with("/search") {
+            MockResponse::json(
+                r#"{"result":{"songs":[{"id":424243,"name":"虚构无效曲","duration":200000,"artists":[{"name":"虚构歌手"}],"album":{"name":"虚构专辑"}}]}}"#,
+            )
+        } else if path.starts_with("/amll/424243.ttml") {
+            MockResponse::xml("not valid ttml")
+        } else {
+            MockResponse::status(404)
+        }
+    })
+    .await;
+    let mut invalid_config = test_config(&invalid_base);
+    invalid_config.retry_max_attempts = 1;
+    invalid_config.failure_cache_ttl = Duration::from_millis(40);
+    invalid_config.miss_cache_ttl = Duration::from_secs(10);
+    let invalid_provider = ResolvedLyricsProvider::new(invalid_config).unwrap();
+    let invalid_query = SongQuery::new("虚构无效曲", Some("虚构歌手".to_string()));
+
+    let invalid = invalid_provider.lookup(&invalid_query).await;
+    assert_eq!(invalid.lyrics_status, LyricsStatus::Invalid);
+    let invalid_requests = invalid_count.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    let still_cached = invalid_provider.lookup(&invalid_query).await;
+    assert!(
+        still_cached.cached,
+        "invalid payloads with no recoverable failure remain in the negative cache"
+    );
+    assert_eq!(still_cached.lyrics_status, LyricsStatus::Invalid);
+    assert_eq!(invalid_count.load(Ordering::SeqCst), invalid_requests);
+}
+
+#[tokio::test]
 async fn unauthorized_responses_are_not_retried_and_are_reported_distinctly() {
     let (base, count) = spawn_mock(|_| MockResponse::status(401)).await;
     let mut config = test_config(&base);

@@ -19,8 +19,9 @@ use crate::hotkeys::{
 };
 use crate::lyrics::{
     parse_lyrics_config, parse_lyrics_import_receipt, parse_lyrics_snapshot, parse_lyrics_sources,
-    snapshot_matches_current, LyricsCatalogData, LyricsImportInput, LyricsImportReceipt,
-    LyricsPanelData, LyricsPreviewMode, LyricsSnapshot,
+    snapshot_matches_current, snapshot_matches_resolve_target, LyricsCatalogData,
+    LyricsImportInput, LyricsImportReceipt, LyricsPanelData, LyricsPreviewMode,
+    LyricsResolveRequest, LyricsSnapshot,
 };
 use crate::model::{
     build_library_items, build_snapshot_from_view, snapshot_sessions, snapshot_statistics,
@@ -583,14 +584,21 @@ impl ConsoleBackend {
         };
         let snapshot = parse_lyrics_snapshot(&snapshot_value)?;
         if mode == LyricsPreviewMode::Current {
-            let current = self.snapshot_at(now_ms)?.current;
+            let snapshot_at = self.snapshot_at(now_ms)?;
+            let current = snapshot_at.current;
             let item_id = current.as_ref().map(|item| item.id.as_str()).unwrap_or("");
             let song_id = current.as_ref().and_then(|item| item.song_id.as_deref());
             let title = current
                 .as_ref()
                 .map(|item| item.title.as_str())
                 .unwrap_or("");
-            if !snapshot_matches_current(&snapshot, item_id, song_id, title) {
+            if !snapshot_matches_current(
+                &snapshot,
+                &snapshot_at.session_id,
+                item_id,
+                song_id,
+                title,
+            ) {
                 return Err(ConsoleError::new(
                     "stale_current",
                     "当前曲目已切换，旧歌词已丢弃，请刷新",
@@ -606,26 +614,31 @@ impl ConsoleBackend {
 
     pub fn resolve_lyrics_candidate(
         &self,
-        candidate_song_id: &str,
-        now_ms: i64,
+        request: &LyricsResolveRequest,
+        _now_ms: i64,
     ) -> Result<LyricsSnapshot, ConsoleError> {
-        let candidate = candidate_song_id.trim();
+        let candidate = request.candidate_song_id.trim();
         if candidate.is_empty() {
             return Err(ConsoleError::new(
                 "candidate_required",
                 "请先选择一个同名候选歌曲",
             ));
         }
-        let snapshot = self.snapshot_at(now_ms)?;
-        let current = snapshot
-            .current
-            .ok_or_else(|| ConsoleError::new("no_current_song", "当前没有歌曲，无法写回候选"))?;
+        if request.session_id.trim().is_empty() || request.item_id.trim().is_empty() {
+            return Err(ConsoleError::new(
+                "stale_current",
+                "当前歌曲身份不完整，请刷新后重试",
+            ));
+        }
         let payload = json!({
-            "itemId": current.id,
+            "sessionId": request.session_id,
+            "itemId": request.item_id,
+            "songId": request.song_id,
             "candidateSongId": candidate,
-            "title": current.title,
-            "expectedRevision": snapshot.revision,
-            "idempotencyKey": format!("candidate-{}-{}-{}", current.id, candidate, now_ms),
+            "title": request.title,
+            "artist": request.artist,
+            "expectedRevision": request.expected_revision,
+            "idempotencyKey": request.idempotency_key,
         });
         let response = self.lyrics_post_json_with_timeout(
             "/lyrics/current/resolve",
@@ -633,15 +646,10 @@ impl ConsoleBackend {
             self.lyrics_query_timeout,
         )?;
         let snapshot = parse_lyrics_snapshot(&response)?;
-        if !snapshot_matches_current(
-            &snapshot,
-            &current.id,
-            current.song_id.as_deref(),
-            &current.title,
-        ) {
+        if !snapshot_matches_resolve_target(&snapshot, request) {
             return Err(ConsoleError::new(
                 "stale_current",
-                "当前曲目已切换，旧候选结果已丢弃",
+                "当前歌曲或场次已切换，旧候选绑定结果已丢弃",
             ));
         }
         Ok(snapshot)
@@ -652,32 +660,55 @@ impl ConsoleBackend {
         input: LyricsImportInput,
         now_ms: i64,
     ) -> Result<LyricsImportReceipt, ConsoleError> {
-        let current = self
-            .snapshot_at(now_ms)?
-            .current
-            .ok_or_else(|| ConsoleError::new("no_current_song", "当前没有歌曲，无法绑定歌词"))?;
-        let item_id = if input.item_id.trim().is_empty() {
-            current.id.clone()
+        let captured = !input.item_id.trim().is_empty() && !input.session_id.trim().is_empty();
+        let (session_id, item_id, song_id, title, artist) = if captured {
+            (
+                input.session_id.trim().to_string(),
+                input.item_id.trim().to_string(),
+                input.song_id.clone(),
+                input.title.trim().to_string(),
+                input.artist.clone(),
+            )
         } else {
-            input.item_id.trim().to_string()
+            let snapshot = self.snapshot_at(now_ms)?;
+            let current = snapshot.current.ok_or_else(|| {
+                ConsoleError::new("no_current_song", "当前没有歌曲，无法绑定歌词")
+            })?;
+            (
+                if input.session_id.trim().is_empty() {
+                    snapshot.session_id
+                } else {
+                    input.session_id.trim().to_string()
+                },
+                if input.item_id.trim().is_empty() {
+                    current.id
+                } else {
+                    input.item_id.trim().to_string()
+                },
+                input.song_id.clone().or(current.song_id),
+                if input.title.trim().is_empty() {
+                    current.title
+                } else {
+                    input.title.trim().to_string()
+                },
+                input.artist.clone().or(current.artist),
+            )
         };
         let mut payload = json!({
+            "sessionId": session_id,
             "itemId": item_id,
-            "title": if input.title.trim().is_empty() { current.title.clone() } else { input.title.trim().to_string() },
+            "title": title,
             "text": input.text,
         });
-        if let Some(song_id) = input
-            .song_id
+        if let Some(song_id) = song_id
             .as_deref()
             .map(str::trim)
             .filter(|song_id| !song_id.is_empty())
             .map(str::to_string)
-            .or_else(|| current.song_id.clone())
         {
             payload["songId"] = Value::String(song_id);
         }
-        if let Some(artist) = input
-            .artist
+        if let Some(artist) = artist
             .as_deref()
             .map(str::trim)
             .filter(|artist| !artist.is_empty())
@@ -2025,6 +2056,7 @@ mod lyrics_http_tests {
     #[derive(Default)]
     struct ServerState {
         requests: Vec<RecordedRequest>,
+        session_id: String,
         current: Option<(String, Option<String>, String)>,
         query_delay: Duration,
         config_delay: Duration,
@@ -2091,6 +2123,10 @@ mod lyrics_http_tests {
 
         fn set_current(&self, item_id: String, song_id: Option<String>, title: String) {
             self.state.lock().unwrap().current = Some((item_id, song_id, title));
+        }
+
+        fn set_session(&self, session_id: String) {
+            self.state.lock().unwrap().session_id = session_id;
         }
 
         fn set_query_delay(&self, delay: Duration) {
@@ -2189,8 +2225,10 @@ mod lyrics_http_tests {
             "ok": true,
             "fixture": false,
             "preview": false,
-            "song": {"itemId": item_id, "songId": song_id, "rawSongId": song_id, "title": title, "artist": "虚构歌手", "durationMs": 185000},
-            "binding": {"status": "song_id", "rawSongId": song_id, "songId": song_id},
+            "bindingSaved": false,
+            "metadataSaved": false,
+            "song": {"sessionId": state.session_id, "itemId": item_id, "songId": song_id, "rawSongId": song_id, "title": title, "artist": "虚构歌手", "durationMs": 185000},
+            "binding": {"status": "song_id", "sessionId": state.session_id, "rawSongId": song_id, "songId": song_id},
             "lyricsRevision": 1,
             "source": {"kind": "local-import", "provider": "local-import", "label": "本地导入（仅本机）", "authorization": "local-user-file"},
             "lookup": {
@@ -2205,17 +2243,36 @@ mod lyrics_http_tests {
         .to_string()
     }
 
-    fn candidate_response(state: &ServerState, candidate: &str, resolved: bool) -> String {
-        let (item_id, _, title) = state.current.clone().unwrap_or_default();
+    fn candidate_response(
+        state: &ServerState,
+        candidate: &str,
+        item_id: &str,
+        title: &str,
+        raw_song_id: Option<&str>,
+        resolved: bool,
+    ) -> String {
+        let (current_item_id, _, current_title) = state.current.clone().unwrap_or_default();
+        let item_id = if item_id.is_empty() {
+            current_item_id
+        } else {
+            item_id.to_string()
+        };
+        let title = if title.is_empty() {
+            current_title
+        } else {
+            title.to_string()
+        };
         json!({
             "ok": true,
             "fixture": false,
             "preview": false,
+            "bindingSaved": resolved,
             "metadataSaved": resolved,
-            "song": {"itemId": item_id, "songId": candidate, "rawSongId": null, "title": title, "artist": "乙歌手", "durationMs": 200000},
+            "song": {"sessionId": state.session_id, "itemId": item_id, "songId": candidate, "rawSongId": raw_song_id, "title": title, "artist": "乙歌手", "durationMs": 200000},
             "binding": {
                 "status": "selected_candidate",
-                "rawSongId": null,
+                "sessionId": state.session_id,
+                "rawSongId": raw_song_id,
                 "songId": candidate,
                 "inferred": true,
                 "selectedCandidateSongId": candidate,
@@ -2300,7 +2357,18 @@ mod lyrics_http_tests {
                     .split("candidateSongId=")
                     .nth(1)
                     .unwrap_or("s2");
-                (200, candidate_response(state, candidate, false))
+                let (item_id, song_id, title) = state.current.clone().unwrap_or_default();
+                (
+                    200,
+                    candidate_response(
+                        state,
+                        candidate,
+                        &item_id,
+                        &title,
+                        song_id.as_deref(),
+                        false,
+                    ),
+                )
             }
             ("POST", "/lyrics/current/resolve") => {
                 let body: Value = serde_json::from_str(&request.body).unwrap_or_else(|_| json!({}));
@@ -2308,7 +2376,14 @@ mod lyrics_http_tests {
                     .get("candidateSongId")
                     .and_then(Value::as_str)
                     .unwrap_or("s2");
-                (200, candidate_response(state, candidate, true))
+                (200, candidate_response(
+                    state,
+                    candidate,
+                    body.get("itemId").and_then(Value::as_str).unwrap_or(""),
+                    body.get("title").and_then(Value::as_str).unwrap_or(""),
+                    body.get("songId").and_then(Value::as_str),
+                    true,
+                ))
             }
             ("POST", "/lyrics/import") => (
                 200,
@@ -2354,6 +2429,8 @@ mod lyrics_http_tests {
         backend.start_stream(now).unwrap();
         backend.add_song("虚构曲", now + 1).unwrap();
         backend.press_hotkey("F1", None, now + 2).unwrap();
+        let session_id = backend.snapshot_at(now + 3).unwrap().session_id;
+        server.set_session(session_id);
         (runtime, backend, now)
     }
 
@@ -2415,6 +2492,7 @@ mod lyrics_http_tests {
         let receipt = backend
             .import_lyrics(
                 LyricsImportInput {
+                    session_id: String::new(),
                     item_id: String::new(),
                     song_id: None,
                     title: String::new(),
@@ -2429,6 +2507,10 @@ mod lyrics_http_tests {
         let import_request = server.request("POST", "/lyrics/import").unwrap();
         let body: Value = serde_json::from_str(&import_request.body).unwrap();
         assert_eq!(body["itemId"], current.id);
+        assert_eq!(
+            body["sessionId"],
+            backend.snapshot_at(now + 8).unwrap().session_id
+        );
         assert_eq!(body["songId"], "song-1");
         assert_eq!(body["title"], "虚构曲");
         assert_eq!(body["filename"], "测试.lrc");
@@ -2556,7 +2638,10 @@ mod lyrics_http_tests {
         backend.start_stream(now).unwrap();
         backend.add_song("同名虚构曲", now + 1).unwrap();
         backend.press_hotkey("F1", None, now + 2).unwrap();
-        let current = backend.snapshot_at(now + 3).unwrap().current.unwrap();
+        let snapshot = backend.snapshot_at(now + 3).unwrap();
+        let session_id = snapshot.session_id.clone();
+        server.set_session(session_id.clone());
+        let current = snapshot.current.unwrap();
         assert_eq!(
             current.song_id, None,
             "ambiguous queue item has no stable songId"
@@ -2583,8 +2668,21 @@ mod lyrics_http_tests {
             .expect("candidate GET should carry candidateSongId");
         assert_eq!(panel_request.method, "GET");
 
-        let resolved = backend.resolve_lyrics_candidate("s2", now + 5).unwrap();
+        let resolve_request = LyricsResolveRequest {
+            session_id: session_id.clone(),
+            item_id: current.id.clone(),
+            song_id: current.song_id.clone(),
+            title: current.title.clone(),
+            artist: current.artist.clone(),
+            expected_revision: snapshot.revision,
+            candidate_song_id: "s2".into(),
+            idempotency_key: "candidate-fixture-s2".into(),
+        };
+        let resolved = backend
+            .resolve_lyrics_candidate(&resolve_request, now + 5)
+            .unwrap();
         assert!(resolved.metadata_saved);
+        assert!(resolved.binding_saved);
         assert_eq!(resolved.binding_status, "selected_candidate");
         let resolve_request = server
             .request("POST", "/lyrics/current/resolve")
@@ -2592,10 +2690,10 @@ mod lyrics_http_tests {
         let body: Value = serde_json::from_str(&resolve_request.body).unwrap();
         assert_eq!(body["candidateSongId"], "s2");
         assert_eq!(body["itemId"], current.id);
+        assert_eq!(body["sessionId"], session_id);
+        assert_eq!(body["songId"], Value::Null);
         assert_eq!(body["title"], "同名虚构曲");
-        assert!(body["expectedRevision"].as_u64().is_some());
-        assert!(body["idempotencyKey"]
-            .as_str()
-            .is_some_and(|key| key.contains("candidate-")));
+        assert_eq!(body["expectedRevision"], json!(snapshot.revision));
+        assert_eq!(body["idempotencyKey"], "candidate-fixture-s2");
     }
 }

@@ -996,11 +996,15 @@ async fn state_get(State(context): State<ServerContext>) -> Response {
 }
 
 fn view_with_lyrics_revision(local_lyrics: &lyrics::LocalLyricsStore, mut view: Value) -> Value {
+    let session_id = view
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let item_id = view
         .pointer("/state/current/itemId")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let lyrics_revision = local_lyrics.item_revision(item_id.as_deref());
+    let lyrics_revision = local_lyrics.item_revision(session_id.as_deref(), item_id.as_deref());
     let global_revision = local_lyrics.global_revision();
     if let Some(object) = view.as_object_mut() {
         object.insert("lyricsRevision".to_string(), json!(lyrics_revision));
@@ -1052,7 +1056,35 @@ async fn events_get(
             };
             match notification {
                 Ok(notification) => {
-                    if let Some(encoded) = notification.encoded {
+                    if notification.event == "state" {
+                        let parsed = notification
+                            .encoded
+                            .as_ref()
+                            .and_then(|encoded| serde_json::from_str::<Value>(encoded).ok())
+                            .unwrap_or_else(|| notification.data.clone());
+                        if parsed.is_object() {
+                            let decorated = view_with_lyrics_revision(&local_lyrics, parsed);
+                            if let Ok(data) = serde_json::to_string(&decorated) {
+                                yield Ok(Event::default().event("state").data(data));
+                                continue;
+                            }
+                        }
+                        if let Some(encoded) = notification.encoded {
+                            yield Ok(Event::default().event("state").data(encoded.as_ref()));
+                        } else if let Ok(data) = serde_json::to_string(&notification.data) {
+                            yield Ok(Event::default().event("state").data(data));
+                        }
+                    } else if notification.event == "lyrics" {
+                        let mut data = notification.data;
+                        if let Some(object) = data.as_object_mut() {
+                            object
+                                .entry("lyricsGlobalRevision".to_string())
+                                .or_insert_with(|| json!(local_lyrics.global_revision()));
+                        }
+                        if let Ok(data) = serde_json::to_string(&data) {
+                            yield Ok(Event::default().event("lyrics").data(data));
+                        }
+                    } else if let Some(encoded) = notification.encoded {
                         yield Ok(Event::default()
                             .event(notification.event)
                             .data(encoded.as_ref()));

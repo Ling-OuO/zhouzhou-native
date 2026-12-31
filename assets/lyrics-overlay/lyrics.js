@@ -214,39 +214,119 @@ function currentItem() {
   return view?.state?.current || null;
 }
 
-function currentSongKey(state) {
-  const current = state?.current;
-  if (!current) return '';
-  const revision = Number(state?.lyricsRevision);
-  const revisionKey = Number.isFinite(revision) && revision > 0 ? revision : 0;
-  return `${current.itemId || ''}|${current.songId || ''}|${current.title || ''}|${current.value || ''}|r${revisionKey}`;
+function overlaySessionId(sourceView) {
+  return String(sourceView?.sessionId ?? sourceView?.state?.sessionId ?? '');
 }
 
-export function lyricsResponseMatchesState(payload, state) {
-  const current = state?.current;
+function overlayLyricsRevision(sourceView) {
+  const revision = Number(sourceView?.lyricsRevision);
+  return Number.isFinite(revision) && revision > 0 ? revision : 0;
+}
+
+export function currentSongKey(sourceView) {
+  const current = sourceView?.state?.current;
+  if (!current) return '';
+  const revisionKey = overlayLyricsRevision(sourceView);
+  return `${overlaySessionId(sourceView)}|${current.itemId || ''}|${current.songId || ''}|${current.title || ''}|${current.value || ''}|r${revisionKey}`;
+}
+
+export function lyricsResponseMatchesState(payload, sourceView) {
+  const current = sourceView?.state?.current;
   if (!current || !payload || typeof payload !== 'object') return false;
+  const sessionId = overlaySessionId(sourceView);
+  if (!sessionId) return false;
   const song = payload.song;
-  if (!song || song.itemId !== current.itemId) return false;
+  if (!song || typeof song !== 'object') return false;
+  if (String(song.sessionId || '') !== sessionId) return false;
+  if (song.itemId !== current.itemId) return false;
   if ((song.rawSongId || '') !== (current.songId || '')) return false;
+  if (current.songId && String(song.songId || '') !== String(current.songId)) return false;
   const responseRevision = Number(payload.lyricsRevision);
-  const stateRevision = Number(state.lyricsRevision);
-  if (
-    Number.isFinite(responseRevision) &&
-    Number.isFinite(stateRevision) &&
-    responseRevision < stateRevision
-  ) {
-    return false;
-  }
+  const viewRevision = overlayLyricsRevision(sourceView);
+  if (!Number.isFinite(responseRevision) || responseRevision < 0) return false;
+  if (responseRevision < viewRevision) return false;
   return true;
 }
 
-export function shouldRefreshLyricsForEvent(payload, state, displayedRevision) {
-  const current = state?.current;
+export function shouldRefreshLyricsForEvent(payload, sourceView, displayedRevision) {
+  const current = sourceView?.state?.current;
   if (!current || !payload || typeof payload !== 'object') return false;
-  if (payload.itemId && payload.itemId !== current.itemId) return false;
+  const sessionId = overlaySessionId(sourceView);
+  if (!sessionId || String(payload.sessionId || '') !== sessionId) return false;
+  if (!payload.itemId || payload.itemId !== current.itemId) return false;
   const revision = Number(payload.lyricsRevision);
   if (!Number.isFinite(revision)) return false;
-  return revision !== Number(displayedRevision || 0);
+  const rootRevision = overlayLyricsRevision(sourceView);
+  const displayed = Number(displayedRevision || 0);
+  return revision > displayed && revision >= rootRevision;
+}
+
+export function reconcileOverlayView(currentView, incomingView) {
+  if (!incomingView || typeof incomingView !== 'object') {
+    return { accepted: false, view: currentView, reason: 'invalid-view' };
+  }
+  if (currentView && typeof currentView === 'object') {
+    const currentSession = overlaySessionId(currentView);
+    const incomingSession = overlaySessionId(incomingView);
+    if (currentSession && incomingSession && currentSession === incomingSession) {
+      const currentRevision = Number(currentView.revision);
+      const incomingRevision = Number(incomingView.revision);
+      if (
+        Number.isFinite(currentRevision) &&
+        Number.isFinite(incomingRevision) &&
+        incomingRevision < currentRevision
+      ) {
+        return { accepted: false, view: currentView, reason: 'stale-state-revision' };
+      }
+      const currentItemId = currentView.state?.current?.itemId || '';
+      const incomingItemId = incomingView.state?.current?.itemId || '';
+      if (
+        currentItemId &&
+        incomingItemId &&
+        currentItemId === incomingItemId &&
+        overlayLyricsRevision(incomingView) < overlayLyricsRevision(currentView)
+      ) {
+        return { accepted: false, view: currentView, reason: 'stale-lyrics-revision' };
+      }
+    }
+  }
+  return { accepted: true, view: incomingView, reason: '' };
+}
+
+export function reconcileLyricsEvent(currentView, payload, displayedRevision) {
+  const current = currentView?.state?.current;
+  const sessionId = overlaySessionId(currentView);
+  if (
+    !current ||
+    !sessionId ||
+    !payload ||
+    typeof payload !== 'object' ||
+    String(payload.sessionId || '') !== sessionId ||
+    payload.itemId !== current.itemId
+  ) {
+    return { accepted: false, view: currentView, refresh: false };
+  }
+  const revision = Number(payload.lyricsRevision);
+  if (!Number.isFinite(revision) || revision < 0) {
+    return { accepted: false, view: currentView, refresh: false };
+  }
+  const rootRevision = overlayLyricsRevision(currentView);
+  if (revision < rootRevision) {
+    return { accepted: false, view: currentView, refresh: false };
+  }
+  const nextView =
+    revision > rootRevision ? { ...currentView, lyricsRevision: revision } : currentView;
+  const refresh = revision > Number(displayedRevision || 0);
+  return { accepted: true, view: nextView, refresh };
+}
+
+export function normalizeLyricsPayload(payload) {
+  const base =
+    payload?.lookup && typeof payload.lookup === 'object' ? payload.lookup : payload || {};
+  return {
+    ...base,
+    source: payload?.source || base.source,
+  };
 }
 
 export function resolveCanonicalDuration(lookupValue, current, playback) {
@@ -670,13 +750,13 @@ function scheduleLyricsRetry(status, key) {
   if (delay == null) return;
   lyricsRetryTimer = setTimeout(() => {
     lyricsRetryTimer = 0;
-    if (key !== currentSongKey(view?.state)) return;
+    if (key !== currentSongKey(view)) return;
     requestLyrics(true, true);
   }, delay);
 }
 
 async function requestLyrics(force = false, auto = false) {
-  const key = currentSongKey(view?.state);
+  const key = currentSongKey(view);
   if (!key) {
     resetLyricsRetry();
     lookup = null;
@@ -715,26 +795,32 @@ async function requestLyrics(force = false, auto = false) {
       throw error;
     }
     const payload = await response.json();
-    if (sequence !== lookupSequence || key !== currentSongKey(view?.state)) return;
-    if (!lyricsResponseMatchesState(payload, view?.state)) return;
-    lookup = payload.lookup || payload;
-    const revision = Number(payload.lyricsRevision ?? view?.state?.lyricsRevision ?? 0);
-    lookupRevision = Number.isFinite(revision) ? revision : 0;
+    if (sequence !== lookupSequence || key !== currentSongKey(view)) return;
+    if (!lyricsResponseMatchesState(payload, view)) return;
+    const revision = Number(payload.lyricsRevision);
+    if (!Number.isFinite(revision) || revision < lookupRevision) return;
+    lookup = normalizeLyricsPayload(payload);
+    lookupRevision = revision;
+    if (revision > overlayLyricsRevision(view)) {
+      view = { ...view, lyricsRevision: revision };
+      lookupKey = currentSongKey(view);
+      requestKey = lookupKey;
+    }
     const status = lookup?.lyricsStatus || '';
     if (lookup?.lyrics || status === 'found') {
       resetLyricsRetry();
     } else {
-      scheduleLyricsRetry(status, key);
+      scheduleLyricsRetry(status, currentSongKey(view));
     }
   } catch (error) {
-    if (sequence !== lookupSequence || key !== currentSongKey(view?.state)) return;
+    if (sequence !== lookupSequence || key !== currentSongKey(view)) return;
     const status = error?.lyricsStatus || 'unavailable';
     lookup = {
       lyrics: null,
       lyricsStatus: status,
       duration: { durationMs: null, source: 'unknown', status: 'unknown', note: String(error?.message || error) },
     };
-    scheduleLyricsRetry(status, key);
+    scheduleLyricsRetry(status, currentSongKey(view));
   } finally {
     if (sequence === lookupSequence) activeRequestKey = '';
   }
@@ -744,12 +830,13 @@ async function requestLyrics(force = false, auto = false) {
 }
 
 function updateView(nextView) {
-  if (!nextView || typeof nextView !== 'object') return;
-  view = nextView;
+  const reconciled = reconcileOverlayView(view, nextView);
+  if (!reconciled.accepted) return;
+  view = reconciled.view;
   const serverTime = Number(view.serverTime ?? view.playback?.observedAtMs);
   if (Number.isFinite(serverTime) && serverTime > 0) clockOffset = serverTime - Date.now();
   document.body.classList.toggle('overlay-hidden', !!view.state?.hidden);
-  const key = currentSongKey(view.state);
+  const key = currentSongKey(view);
   renderSongCard(view.state);
   if (key !== lookupKey) {
     requestLyrics(false);
@@ -818,14 +905,10 @@ function connect() {
     } catch {
       return;
     }
-    const current = currentItem();
-    if (!current || !payload || payload.itemId !== current.itemId) return;
-    const revision = Number(payload.lyricsRevision);
-    if (!Number.isFinite(revision)) return;
-    if (view?.state && typeof view.state === 'object') {
-      view.state.lyricsRevision = revision;
-    }
-    if (!shouldRefreshLyricsForEvent(payload, view?.state, lookupRevision)) return;
+    const reconciled = reconcileLyricsEvent(view, payload, lookupRevision);
+    if (!reconciled.accepted) return;
+    view = reconciled.view;
+    if (!reconciled.refresh) return;
     resetLyricsRetry();
     requestLyrics(true, true);
   });

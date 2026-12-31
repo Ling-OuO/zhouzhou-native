@@ -798,7 +798,7 @@ export component LyricsEditor inherits VerticalLayout {
             }
             Card {
                 SectionTitle { text: "同名候选与查询尝试"; }
-                Hint { text: "同名歌曲不会自动选取；「只读预览」不写回。「写回元数据」只把缺失的歌手/时长等元数据写入所选曲目，不会更改队列原始 songId。"; wrap: word-wrap; }
+                Hint { text: "同名歌曲不会自动选取；「只读预览」不绑定、不写回。「绑定并补全」会把当前队列项持久绑定到所选曲目，并只补全所选曲目缺失的歌手/时长等元数据；不会覆盖已有显式 songId。"; wrap: word-wrap; }
                 if D.lyrics-candidate-status != "" : Hint { text: D.lyrics-candidate-status; wrap: word-wrap; color: T.ink; }
                 for candidate in D.lyrics-candidates : Rectangle {
                     border-radius: 8px;
@@ -814,7 +814,7 @@ export component LyricsEditor inherits VerticalLayout {
                             Hint { text: (candidate.artist == "" ? "歌手未设置" : candidate.artist) + (candidate.duration == "" ? "" : " · " + candidate.duration); overflow: elide; }
                         }
                         ActionButton { width: 96px; compact: true; label: "只读预览"; selected: candidate.selected; clicked => { D.select-lyrics-candidate(candidate.song-id); } }
-                        ActionButton { width: 96px; compact: true; label: "写回元数据"; clicked => { D.resolve-lyrics-candidate(candidate.song-id); } }
+                        ActionButton { width: 104px; compact: true; label: "绑定并补全"; clicked => { D.resolve-lyrics-candidate(candidate.song-id); } }
                     }
                 }
                 if D.lyrics-candidates.length == 0 : Hint { text: "当前歌曲没有同名候选；如有稳定 songId 或唯一标题匹配则直接使用。"; wrap: word-wrap; }

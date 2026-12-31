@@ -47,6 +47,7 @@ pub struct LyricLineData {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LyricsSongInfo {
+    pub session_id: String,
     pub item_id: String,
     pub song_id: Option<String>,
     pub raw_song_id: Option<String>,
@@ -106,6 +107,7 @@ pub struct LyricsSnapshot {
     pub candidates: Vec<LyricsCandidateData>,
     pub attempts: Vec<LyricsAttemptData>,
     pub attempt_summary: String,
+    pub binding_saved: bool,
     pub metadata_saved: bool,
     pub metadata_warning: Option<String>,
 }
@@ -176,6 +178,7 @@ pub struct LyricsCatalogData {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LyricsImportInput {
+    pub session_id: String,
     pub item_id: String,
     pub song_id: Option<String>,
     pub title: String,
@@ -191,6 +194,18 @@ pub struct LyricsImportReceipt {
     pub filename: Option<String>,
     pub lyrics_revision: u64,
     pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LyricsResolveRequest {
+    pub session_id: String,
+    pub item_id: String,
+    pub song_id: Option<String>,
+    pub title: String,
+    pub artist: Option<String>,
+    pub expected_revision: u64,
+    pub candidate_song_id: String,
+    pub idempotency_key: String,
 }
 
 fn text_field(value: &Value, key: &str) -> String {
@@ -350,6 +365,7 @@ pub fn parse_lyrics_snapshot(value: &Value) -> Result<LyricsSnapshot, ConsoleErr
     let lookup = value.get("lookup").filter(|lookup| lookup.is_object());
     let song_value = value.get("song").filter(|song| song.is_object());
     let mut song = song_value.map(|song| LyricsSongInfo {
+        session_id: text_field(song, "sessionId"),
         item_id: text_field(song, "itemId"),
         song_id: optional_text(song, "songId"),
         raw_song_id: optional_text(song, "rawSongId"),
@@ -565,6 +581,10 @@ pub fn parse_lyrics_snapshot(value: &Value) -> Result<LyricsSnapshot, ConsoleErr
         candidates,
         attempts,
         attempt_summary,
+        binding_saved: value
+            .get("bindingSaved")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         metadata_saved: value
             .get("metadataSaved")
             .and_then(Value::as_bool)
@@ -783,6 +803,7 @@ pub fn read_lyrics_text_file(path: &Path) -> Result<(String, String), String> {
 
 pub fn snapshot_matches_current(
     snapshot: &LyricsSnapshot,
+    current_session_id: &str,
     current_item_id: &str,
     current_song_id: Option<&str>,
     current_title: &str,
@@ -796,6 +817,9 @@ pub fn snapshot_matches_current(
     let Some(song) = snapshot.song.as_ref() else {
         return false;
     };
+    if !current_session_id.trim().is_empty() && song.session_id != current_session_id.trim() {
+        return false;
+    }
     if song.item_id != current_item_id {
         return false;
     }
@@ -813,6 +837,29 @@ pub fn snapshot_matches_current(
     song.title.trim().is_empty()
         || current_title.trim().is_empty()
         || song.title.trim() == current_title.trim()
+}
+
+pub fn snapshot_matches_resolve_target(
+    snapshot: &LyricsSnapshot,
+    request: &LyricsResolveRequest,
+) -> bool {
+    if snapshot.fixture || snapshot.preview {
+        return false;
+    }
+    let Some(song) = snapshot.song.as_ref() else {
+        return false;
+    };
+    if song.session_id != request.session_id || song.item_id != request.item_id {
+        return false;
+    }
+    if let Some(raw_song_id) = request.song_id.as_deref() {
+        let raw_matches = song.raw_song_id.as_deref() == Some(raw_song_id)
+            || song.song_id.as_deref() == Some(raw_song_id);
+        if !raw_matches {
+            return false;
+        }
+    }
+    song.song_id.as_deref() == Some(request.candidate_song_id.as_str())
 }
 
 #[cfg(test)]
@@ -891,29 +938,33 @@ mod tests {
         .unwrap();
         assert!(snapshot_matches_current(
             &snapshot,
+            "",
             "q1",
             Some("s1"),
             "虚构曲"
         ));
         assert!(!snapshot_matches_current(
             &snapshot,
+            "",
             "q2",
             Some("s1"),
             "虚构曲"
         ));
         assert!(!snapshot_matches_current(
             &snapshot,
+            "",
             "q1",
             Some("s2"),
             "虚构曲"
         ));
         assert!(!snapshot_matches_current(
             &snapshot,
+            "",
             "q1",
             Some("s1"),
             "另一首"
         ));
-        assert!(!snapshot_matches_current(&snapshot, "", None, ""));
+        assert!(!snapshot_matches_current(&snapshot, "", "", None, ""));
 
         let no_song_id = parse_lyrics_snapshot(&json!({
             "song": {"itemId": "q1", "title": "虚构曲"},
@@ -923,11 +974,18 @@ mod tests {
         .unwrap();
         assert!(!snapshot_matches_current(
             &no_song_id,
+            "",
             "q1",
             Some("s1"),
             "虚构曲"
         ));
-        assert!(snapshot_matches_current(&no_song_id, "q1", None, "虚构曲"));
+        assert!(snapshot_matches_current(
+            &no_song_id,
+            "",
+            "q1",
+            None,
+            "虚构曲"
+        ));
 
         let no_song = parse_lyrics_snapshot(&json!({
             "song": null,
@@ -935,7 +993,7 @@ mod tests {
             "lookup": {"lyricsStatus": "no_current"}
         }))
         .unwrap();
-        assert!(snapshot_matches_current(&no_song, "", None, ""));
+        assert!(snapshot_matches_current(&no_song, "", "", None, ""));
     }
 
     #[test]
@@ -950,16 +1008,23 @@ mod tests {
         }))
         .unwrap();
         assert!(
-            snapshot_matches_current(&inferred, "q1", None, "虚构曲"),
+            snapshot_matches_current(&inferred, "", "q1", None, "虚构曲"),
             "a unique library candidate may complete a missing raw queue songId for the same item"
         );
         assert!(!snapshot_matches_current(
             &inferred,
+            "",
             "q1",
             Some("explicit-other"),
             "虚构曲"
         ));
-        assert!(!snapshot_matches_current(&inferred, "q2", None, "虚构曲"));
+        assert!(!snapshot_matches_current(
+            &inferred,
+            "",
+            "q2",
+            None,
+            "虚构曲"
+        ));
 
         let explicit_conflict = parse_lyrics_snapshot(&json!({
             "song": {"itemId": "q1", "songId": "library-1", "rawSongId": "library-1", "title": "虚构曲"},
@@ -970,6 +1035,7 @@ mod tests {
         .unwrap();
         assert!(!snapshot_matches_current(
             &explicit_conflict,
+            "",
             "q1",
             Some("library-2"),
             "虚构曲"
@@ -985,7 +1051,7 @@ mod tests {
         }))
         .unwrap();
         assert!(
-            !snapshot_matches_current(&fixture, "preview-fixture", None, "原创测试歌词"),
+            !snapshot_matches_current(&fixture, "", "preview-fixture", None, "原创测试歌词"),
             "fixture responses must never pass the current-song identity check"
         );
     }

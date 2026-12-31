@@ -14,9 +14,9 @@ use crate::{
     bridge::ConsoleBridge,
     error::ConsoleError,
     lyrics::{
-        lyrics_preset_url, snapshot_matches_current, LyricLineData, LyricsCatalogData,
-        LyricsImportInput, LyricsImportReceipt, LyricsPanelData, LyricsPreviewMode, LyricsSnapshot,
-        FIXTURE_IMPORT_TEXT,
+        lyrics_preset_url, snapshot_matches_current, snapshot_matches_resolve_target,
+        LyricLineData, LyricsCatalogData, LyricsImportInput, LyricsImportReceipt, LyricsPanelData,
+        LyricsPreviewMode, LyricsResolveRequest, LyricsSnapshot, FIXTURE_IMPORT_TEXT,
     },
     model::ConsoleSnapshot,
 };
@@ -34,17 +34,20 @@ use std::{
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CurrentRef {
+    session_id: String,
     item_id: String,
     song_id: Option<String>,
     title: String,
     artist: Option<String>,
     duration_ms: Option<u64>,
+    revision: u64,
 }
 
 impl CurrentRef {
     fn from_snapshot(snapshot: &ConsoleSnapshot) -> Self {
         match snapshot.current.as_ref() {
             Some(current) => Self {
+                session_id: snapshot.session_id.clone(),
                 item_id: current.id.clone(),
                 song_id: current.song_id.clone(),
                 title: current.title.clone(),
@@ -53,6 +56,7 @@ impl CurrentRef {
                     .duration_sec
                     .filter(|seconds| *seconds > 0)
                     .and_then(|seconds| seconds.checked_mul(1000)),
+                revision: snapshot.revision,
             },
             None => Self::default(),
         }
@@ -64,6 +68,7 @@ impl CurrentRef {
 
     fn token(&self) -> RequestToken {
         RequestToken {
+            session_id: self.session_id.clone(),
             item_id: self.item_id.clone(),
             song_id: self.song_id.clone(),
             title: self.title.clone(),
@@ -73,6 +78,7 @@ impl CurrentRef {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RequestToken {
+    session_id: String,
     item_id: String,
     song_id: Option<String>,
     title: String,
@@ -80,7 +86,8 @@ struct RequestToken {
 
 impl RequestToken {
     fn matches(&self, current: &CurrentRef) -> bool {
-        self.item_id == current.item_id
+        self.session_id == current.session_id
+            && self.item_id == current.item_id
             && self.song_id == current.song_id
             && self.title == current.title
     }
@@ -125,7 +132,7 @@ enum JobRequest {
     Resolve {
         generation: u64,
         token: RequestToken,
-        candidate: String,
+        request: LyricsResolveRequest,
     },
 }
 
@@ -160,7 +167,7 @@ enum JobResult {
     },
     Resolve {
         token: RequestToken,
-        candidate: String,
+        request: LyricsResolveRequest,
         result: Result<LyricsSnapshot, ConsoleError>,
     },
 }
@@ -322,6 +329,7 @@ fn matching_current_panel(state: &LyricsState) -> Option<&LyricsSnapshot> {
         state.current.has_song()
             && snapshot_matches_current(
                 snapshot,
+                &state.current.session_id,
                 &state.current.item_id,
                 state.current.song_id.as_deref(),
                 &state.current.title,
@@ -626,13 +634,11 @@ fn execute_job(bridge: &dyn ConsoleBridge, request: JobRequest) -> JobResult {
             });
             JobResult::Import { token, result }
         }
-        JobRequest::Resolve {
-            token, candidate, ..
-        } => {
-            let result = bridge.resolve_lyrics_candidate(&candidate, unix_time_ms());
+        JobRequest::Resolve { token, request, .. } => {
+            let result = bridge.resolve_lyrics_candidate(&request, unix_time_ms());
             JobResult::Resolve {
                 token,
-                candidate,
+                request,
                 result,
             }
         }
@@ -641,11 +647,7 @@ fn execute_job(bridge: &dyn ConsoleBridge, request: JobRequest) -> JobResult {
 
 fn apply_job_result(ui: &ConsoleWindow, state: &mut LyricsState, message: JobMessage) -> bool {
     let generation_ok = message.generation == state.request_generation;
-    if !matches!(
-        &message.result,
-        JobResult::Init { .. } | JobResult::Catalog(_)
-    ) && !generation_ok
-    {
+    if matches!(&message.result, JobResult::Panel { .. }) && !generation_ok {
         return false;
     }
     match message.result {
@@ -698,6 +700,7 @@ fn apply_job_result(ui: &ConsoleWindow, state: &mut LyricsState, message: JobMes
                     Ok(panel) => {
                         if !snapshot_matches_current(
                             &panel.snapshot,
+                            &state.current.session_id,
                             &state.current.item_id,
                             state.current.song_id.as_deref(),
                             &state.current.title,
@@ -755,7 +758,7 @@ fn apply_job_result(ui: &ConsoleWindow, state: &mut LyricsState, message: JobMes
                                 state.candidate_written_back = false;
                                 state.candidate_writeback_note.clear();
                                 state.import_status = format!(
-                                    "已只读预览候选：{label}（未写回；点击「写回元数据」只写入缺失元数据，不改队列原始 songId）"
+                                    "已只读预览候选：{label}（未绑定、未写回；点击「绑定并补全」会持久绑定当前队列项，并补全所选曲目缺失元数据）"
                                 );
                                 set_notice(ui, "已只读预览候选（未写回）", false);
                             }
@@ -807,6 +810,7 @@ fn apply_job_result(ui: &ConsoleWindow, state: &mut LyricsState, message: JobMes
                         Ok(panel) => {
                             if snapshot_matches_current(
                                 &panel.snapshot,
+                                &state.current.session_id,
                                 &state.current.item_id,
                                 state.current.song_id.as_deref(),
                                 &state.current.title,
@@ -845,7 +849,7 @@ fn apply_job_result(ui: &ConsoleWindow, state: &mut LyricsState, message: JobMes
         }
         JobResult::Resolve {
             token,
-            candidate,
+            request,
             result,
         } => {
             if !token.matches(&state.current) {
@@ -853,16 +857,16 @@ fn apply_job_result(ui: &ConsoleWindow, state: &mut LyricsState, message: JobMes
             }
             match result {
                 Ok(snapshot) => {
-                    if !snapshot_matches_current(
-                        &snapshot,
-                        &state.current.item_id,
-                        state.current.song_id.as_deref(),
-                        &state.current.title,
-                    ) {
-                        state.import_status = "当前曲目已切换，旧候选写回结果已丢弃".to_string();
-                        set_notice(ui, "当前曲目已切换，旧候选写回结果已丢弃", true);
+                    if !snapshot_matches_resolve_target(&snapshot, &request) {
+                        state.import_status = "候选绑定结果与请求目标不一致，已丢弃".to_string();
+                        set_notice(ui, "候选绑定结果与请求目标不一致，已丢弃", true);
                         return true;
                     }
+                    let candidate = snapshot
+                        .song
+                        .as_ref()
+                        .and_then(|song| song.song_id.clone())
+                        .unwrap_or_else(|| request.candidate_song_id.clone());
                     let label = snapshot
                         .candidates
                         .iter()
@@ -873,21 +877,57 @@ fn apply_job_result(ui: &ConsoleWindow, state: &mut LyricsState, message: JobMes
                             }
                             _ => item.title.clone(),
                         })
+                        .or_else(|| {
+                            snapshot
+                                .song
+                                .as_ref()
+                                .map(|song| match song.artist.as_deref() {
+                                    Some(artist) if !artist.is_empty() => {
+                                        format!("{} · {}", song.title, artist)
+                                    }
+                                    _ => song.title.clone(),
+                                })
+                        })
                         .unwrap_or_else(|| candidate.clone());
                     let lyrics_revision = snapshot.lyrics_revision;
-                    let writeback_note = if snapshot.metadata_saved {
-                        format!(
-                            "已写回所选曲目元数据：{label}（songId={candidate}）；队列原始 songId 未改写"
-                        )
-                    } else if let Some(warning) = snapshot.metadata_warning.as_deref() {
-                        format!(
-                            "已解析候选 {label}（songId={candidate}），但未写回元数据：{warning}"
-                        )
-                    } else {
-                        format!(
-                            "已解析候选 {label}（songId={candidate}）；没有可写回的缺失元数据，未修改曲库"
-                        )
+                    let writeback_note = match (snapshot.binding_saved, snapshot.metadata_saved) {
+                        (true, true) => format!(
+                            "已将当前队列歌曲绑定到 {label}（songId={candidate}），并补全所选曲目缺失元数据"
+                        ),
+                        (true, false) if snapshot.metadata_warning.is_some() => format!(
+                            "已将当前队列歌曲绑定到 {label}（songId={candidate}）；元数据未写回：{}",
+                            snapshot.metadata_warning.as_deref().unwrap_or_default()
+                        ),
+                        (true, false) => format!(
+                            "已将当前队列歌曲绑定到 {label}（songId={candidate}）；没有可写回的缺失元数据，未修改曲库"
+                        ),
+                        (false, true) => format!(
+                            "队列绑定未新增变更（bindingSaved=false）；已为 {label}（songId={candidate}）补全缺失元数据"
+                        ),
+                        (false, false) if snapshot.metadata_warning.is_some() => format!(
+                            "队列绑定未新增变更（bindingSaved=false），{label}（songId={candidate}）元数据未写回：{}",
+                            snapshot.metadata_warning.as_deref().unwrap_or_default()
+                        ),
+                        (false, false) => format!(
+                            "队列绑定未新增变更（bindingSaved=false）；{label}（songId={candidate}）没有可写回的缺失元数据，未修改曲库"
+                        ),
                     };
+                    let old_identity = state.current.clone();
+                    if snapshot.binding_saved {
+                        if let Some(bound_song_id) =
+                            snapshot.song.as_ref().and_then(|song| song.song_id.clone())
+                        {
+                            state.current.song_id = Some(bound_song_id);
+                        }
+                    }
+                    state.current.revision = snapshot.revision;
+                    if state
+                        .draft_owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.matches(&old_identity))
+                    {
+                        state.draft_owner = Some(state.current.token());
+                    }
                     state.selected_candidate = Some(candidate.clone());
                     state.candidate_written_back = snapshot.metadata_saved;
                     state.candidate_writeback_note = writeback_note.clone();
@@ -902,15 +942,15 @@ fn apply_job_result(ui: &ConsoleWindow, state: &mut LyricsState, message: JobMes
                     set_notice(
                         ui,
                         if state.candidate_written_back {
-                            "已写回所选曲目元数据"
+                            "已绑定候选并写回缺失元数据"
                         } else {
-                            "候选已解析，未写回元数据"
+                            "已绑定候选，未写回元数据"
                         },
                         false,
                     );
                 }
                 Err(error) => {
-                    state.import_status = format!("候选写回失败：{}", error.diagnostic_text());
+                    state.import_status = format!("候选绑定失败：{}", error.diagnostic_text());
                     set_notice(ui, &error.diagnostic_text(), true);
                 }
             }
@@ -1117,6 +1157,7 @@ fn render(ui: &ConsoleWindow, state: &mut LyricsState) {
                 if state.current.has_song()
                     && snapshot_matches_current(
                         snapshot,
+                        &state.current.session_id,
                         &state.current.item_id,
                         state.current.song_id.as_deref(),
                         &state.current.title,
@@ -1222,22 +1263,22 @@ fn render(ui: &ConsoleWindow, state: &mut LyricsState) {
                             _ => candidate.title.clone(),
                         })
                 });
-                let candidate_status = if snapshot.binding_status == "ambiguous" {
+                let candidate_status = if !state.candidate_writeback_note.is_empty() {
+                    state.candidate_writeback_note.clone()
+                } else if snapshot.binding_status == "ambiguous" {
                     format!(
-                        "同名歌曲待选择（{} 个候选）：可只读预览，不会自动选取；确认后点击「写回元数据」。",
+                        "同名歌曲待选择（{} 个候选）：可只读预览，不会自动选取；确认后点击「绑定并补全」。",
                         snapshot.candidates.len()
                     )
                 } else if let Some(label) = selected_label.as_deref() {
-                    if !state.candidate_writeback_note.is_empty() {
-                        state.candidate_writeback_note.clone()
-                    } else if state.candidate_written_back {
+                    if state.candidate_written_back {
                         format!(
-                            "已写回所选曲目元数据：{label}（songId={}）",
+                            "已绑定并写回所选曲目元数据：{label}（songId={}）",
                             selected.as_deref().unwrap_or_default()
                         )
                     } else {
                         format!(
-                            "只读预览候选：{label}（未写回；点击「写回元数据」只写入缺失元数据，不改队列原始 songId）"
+                            "只读预览候选：{label}（未绑定、未写回；点击「绑定并补全」会持久绑定当前队列项，并补全所选曲目缺失元数据）"
                         )
                     }
                 } else {
@@ -1641,6 +1682,7 @@ pub(super) fn install(
             current.draft_owner = Some(token.clone());
             current.draft_frozen = false;
             let input = LyricsImportInput {
+                session_id: current.current.session_id.clone(),
                 item_id: current.current.item_id.clone(),
                 song_id: current.current.song_id.clone(),
                 title: current.current.title.clone(),
@@ -1801,7 +1843,7 @@ pub(super) fn install(
             current.request_generation = current.request_generation.wrapping_add(1);
             let generation = current.request_generation;
             let token = current.current.token();
-            current.import_status = "正在后台只读预览所选候选（不会写回）…".to_string();
+            current.import_status = "正在后台只读预览所选候选（不会绑定或写回）…".to_string();
             dispatch(
                 &mut current,
                 &bridge,
@@ -1843,18 +1885,34 @@ pub(super) fn install(
                 return;
             }
             current.selected_candidate = Some(candidate.clone());
+            current.candidate_written_back = false;
             current.candidate_writeback_note.clear();
             current.request_generation = current.request_generation.wrapping_add(1);
             let generation = current.request_generation;
             let token = current.current.token();
-            current.import_status = "正在解析候选并尝试写回缺失元数据…".to_string();
+            let request = LyricsResolveRequest {
+                session_id: current.current.session_id.clone(),
+                item_id: current.current.item_id.clone(),
+                song_id: current.current.song_id.clone(),
+                title: current.current.title.clone(),
+                artist: current.current.artist.clone(),
+                expected_revision: current.current.revision,
+                candidate_song_id: candidate,
+                idempotency_key: format!(
+                    "candidate-{}-{}-{}",
+                    current.current.item_id,
+                    song_id,
+                    unix_time_ms()
+                ),
+            };
+            current.import_status = "正在后台绑定所选候选并补全缺失元数据…".to_string();
             dispatch(
                 &mut current,
                 &bridge,
                 JobRequest::Resolve {
                     generation,
                     token,
-                    candidate,
+                    request,
                 },
             );
             render(&ui, &mut current);
@@ -1866,7 +1924,8 @@ pub(super) fn sync(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot) {
     let state = state_handle();
     let mut current = state.borrow_mut();
     let next = CurrentRef::from_snapshot(snapshot);
-    let identity_changed = next.item_id != current.current.item_id
+    let identity_changed = next.session_id != current.current.session_id
+        || next.item_id != current.current.item_id
         || next.song_id != current.current.song_id
         || next.title != current.current.title
         || next.artist != current.current.artist;
@@ -1990,6 +2049,7 @@ mod tests {
         local_override: Option<LyricsSnapshot>,
         candidate_panels: std::collections::HashMap<String, LyricsSnapshot>,
         resolved: Vec<String>,
+        resolve_requests: Vec<LyricsResolveRequest>,
         resolve_metadata_saved: bool,
         delay_ms: u64,
     }
@@ -2398,21 +2458,40 @@ mod tests {
 
         fn resolve_lyrics_candidate(
             &self,
-            candidate_song_id: &str,
+            request: &LyricsResolveRequest,
             _now_ms: i64,
         ) -> Result<LyricsSnapshot, ConsoleError> {
-            let mut guard = self.state.lock().unwrap();
-            guard.calls.push(format!("resolve:{candidate_song_id}"));
-            guard.resolved.push(candidate_song_id.to_string());
-            let mut snapshot = guard
-                .candidate_panels
-                .get(candidate_song_id)
-                .cloned()
-                .ok_or_else(|| ConsoleError::new("candidate_not_found", "测试桥未配置该候选"))?;
-            snapshot.binding_status = "selected_candidate".to_string();
-            snapshot.metadata_saved = guard.resolve_metadata_saved;
-            for candidate in snapshot.candidates.iter_mut() {
-                candidate.selected = candidate.song_id == candidate_song_id;
+            let (snapshot, delay) = {
+                let mut guard = self.state.lock().unwrap();
+                let candidate_song_id = request.candidate_song_id.as_str();
+                guard.calls.push(format!("resolve:{candidate_song_id}"));
+                guard.resolved.push(candidate_song_id.to_string());
+                guard.resolve_requests.push(request.clone());
+                let mut snapshot = guard
+                    .candidate_panels
+                    .get(candidate_song_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        ConsoleError::new("candidate_not_found", "测试桥未配置该候选")
+                    })?;
+                if let Some(song) = snapshot.song.as_mut() {
+                    song.session_id = request.session_id.clone();
+                    song.item_id = request.item_id.clone();
+                    song.song_id = Some(candidate_song_id.to_string());
+                    song.raw_song_id = Some(candidate_song_id.to_string());
+                    song.title = request.title.clone();
+                }
+                snapshot.binding_status = "selected_candidate".to_string();
+                snapshot.binding_saved = true;
+                snapshot.revision = request.expected_revision.saturating_add(1);
+                snapshot.metadata_saved = guard.resolve_metadata_saved;
+                for candidate in snapshot.candidates.iter_mut() {
+                    candidate.selected = candidate.song_id == candidate_song_id;
+                }
+                (snapshot, guard.delay_ms)
+            };
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
             }
             Ok(snapshot)
         }
@@ -2456,8 +2535,23 @@ mod tests {
         duration_ms: u64,
         song_ms: i64,
     ) -> ConsoleSnapshot {
+        console_snapshot_in_session("", 0, item_id, song_id, title, duration_ms, song_ms)
+    }
+
+    fn console_snapshot_in_session(
+        session_id: &str,
+        revision: u64,
+        item_id: &str,
+        song_id: Option<&str>,
+        title: &str,
+        duration_ms: u64,
+        song_ms: i64,
+    ) -> ConsoleSnapshot {
         let view = json!({
+            "sessionId": session_id,
+            "revision": revision,
             "state": {
+                "sessionId": session_id,
                 "status": "singing",
                 "startedAt": 1000,
                 "endedAt": null,
@@ -2913,24 +3007,28 @@ mod tests {
         // previews and conflicting explicit raw IDs are rejected.
         assert!(snapshot_matches_current(
             &unique_inferred_snapshot(),
+            "",
             "item-1",
             None,
             "晴天"
         ));
         assert!(!snapshot_matches_current(
             &fixture_snapshot(),
+            "",
             "item-1",
             None,
             "晴天"
         ));
         assert!(!snapshot_matches_current(
             &unique_inferred_snapshot(),
+            "",
             "item-1",
             Some("other-raw"),
             "晴天"
         ));
         assert!(!snapshot_matches_current(
             &unique_inferred_snapshot(),
+            "",
             "item-2",
             None,
             "晴天"
@@ -3148,15 +3246,15 @@ mod tests {
         assert!(draft
             .get_lyrics_import_status()
             .as_str()
-            .contains("已写回所选曲目元数据"));
+            .contains("已将当前队列歌曲绑定到"));
         assert!(draft
             .get_lyrics_candidate_status()
             .as_str()
-            .contains("已写回所选曲目元数据"));
+            .contains("补全所选曲目缺失元数据"));
         assert!(draft
             .get_lyrics_candidate_status()
             .as_str()
-            .contains("队列原始 songId 未改写"));
+            .contains("songId=lib-A"));
         assert_eq!(draft.get_lyrics_lines().row_count(), 2);
         assert!(!ui.get_notice_error());
     }
@@ -3186,11 +3284,169 @@ mod tests {
         assert_eq!(state.lock().unwrap().resolved, vec!["lib-A".to_string()]);
         let status = draft.get_lyrics_candidate_status();
         let import_status = draft.get_lyrics_import_status();
+        assert!(import_status.as_str().contains("已将当前队列歌曲绑定到"));
         assert!(import_status.as_str().contains("没有可写回的缺失元数据"));
-        assert!(!import_status.as_str().contains("已写回所选曲目元数据"));
+        assert!(!import_status.as_str().contains("补全所选曲目缺失元数据"));
         assert!(status.as_str().contains("未修改曲库"));
-        assert!(!status.as_str().contains("已写回所选曲目元数据"));
+        assert!(!status.as_str().contains("补全所选曲目缺失元数据"));
         assert!(!ui.get_notice_error());
+    }
+
+    #[test]
+    fn session_switch_reusing_same_item_id_clears_lyrics_and_freezes_draft() {
+        let ui = test_window();
+        let (bridge, state) = fake_bridge();
+        install(&ui, bridge, false);
+        pump_jobs(&ui);
+        let draft = ui.global::<OverlayDraft>();
+        sync(
+            &ui,
+            &console_snapshot_in_session("sess-A", 5, "q_1", Some("song-1"), "虚构曲", 185_000, 0),
+        );
+        let mut local = local_snapshot_found();
+        let song = local.song.as_mut().unwrap();
+        song.session_id = "sess-A".into();
+        song.item_id = "q_1".into();
+        state.lock().unwrap().local_override = Some(local);
+        draft.invoke_set_lyrics_preview_mode("current".into());
+        pump_jobs(&ui);
+        assert_eq!(draft.get_lyrics_lines().row_count(), 4);
+        draft.invoke_fill_lyrics_fixture();
+        assert!(!draft.get_lyrics_draft_frozen());
+
+        // A fresh session reuses q_1 for the same library song. It must not
+        // inherit the previous session's lyrics or draft ownership.
+        sync(
+            &ui,
+            &console_snapshot_in_session("sess-B", 1, "q_1", Some("song-1"), "虚构曲", 185_000, 0),
+        );
+        assert_eq!(draft.get_lyrics_lines().row_count(), 0);
+        assert!(draft.get_lyrics_draft_frozen());
+        draft.invoke_import_lyrics_text();
+        pump_jobs(&ui);
+        assert_eq!(call_count(&state, "import:q_1:虚构曲"), 0);
+        assert!(ui.get_notice_error());
+    }
+
+    #[test]
+    fn async_resolve_captures_identity_revision_and_never_targets_switched_item() {
+        let ui = test_window();
+        let (bridge, state) = fake_bridge();
+        install(&ui, bridge, false);
+        pump_jobs(&ui);
+        let draft = ui.global::<OverlayDraft>();
+        sync(
+            &ui,
+            &console_snapshot_in_session("sess-A", 17, "item-A", None, "同名虚构曲", 200_000, 0),
+        );
+        let mut ambiguous = ambiguous_snapshot();
+        let song = ambiguous.song.as_mut().unwrap();
+        song.session_id = "sess-A".into();
+        song.item_id = "item-A".into();
+        song.title = "同名虚构曲".into();
+        state.lock().unwrap().local_override = Some(ambiguous);
+        draft.invoke_set_lyrics_preview_mode("current".into());
+        pump_jobs(&ui);
+        {
+            let mut guard = state.lock().unwrap();
+            guard
+                .candidate_panels
+                .insert("lib-B".into(), candidate_snapshot("lib-B", "虚构歌手B"));
+            guard.delay_ms = 250;
+        }
+
+        let started = Instant::now();
+        draft.invoke_resolve_lyrics_candidate("lib-B".into());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(120),
+            "resolve must be dispatched to the worker without blocking the UI"
+        );
+        assert!(draft.get_lyrics_busy());
+
+        // The user moves to item B before the worker executes. The captured
+        // command must still carry A's full identity and expected revision.
+        sync(
+            &ui,
+            &console_snapshot_in_session("sess-A", 19, "item-B", None, "另一首", 180_000, 0),
+        );
+        assert_eq!(draft.get_lyrics_current_title().as_str(), "另一首");
+        assert_eq!(draft.get_lyrics_lines().row_count(), 0);
+        pump_jobs(&ui);
+
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.resolve_requests.len(), 1);
+        let request = &guard.resolve_requests[0];
+        assert_eq!(request.session_id, "sess-A");
+        assert_eq!(request.item_id, "item-A");
+        assert_eq!(request.title, "同名虚构曲");
+        assert_eq!(request.artist.as_deref(), Some("虚构歌手"));
+        assert_eq!(request.expected_revision, 17);
+        assert_eq!(request.song_id, None);
+        assert_eq!(request.candidate_song_id, "lib-B");
+        assert!(request
+            .idempotency_key
+            .starts_with("candidate-item-A-lib-B-"));
+        drop(guard);
+        assert_eq!(draft.get_lyrics_current_title().as_str(), "另一首");
+        assert_eq!(draft.get_lyrics_lines().row_count(), 0);
+        assert!(draft.get_lyrics_candidate_status().as_str().is_empty());
+        assert!(!draft.get_lyrics_busy());
+    }
+
+    #[test]
+    fn resolved_candidate_binding_survives_followup_state_poll_without_note_loss() {
+        let ui = test_window();
+        let (bridge, state) = fake_bridge();
+        install(&ui, bridge, false);
+        pump_jobs(&ui);
+        let draft = ui.global::<OverlayDraft>();
+        sync(
+            &ui,
+            &console_snapshot_in_session("sess-R", 40, "q_1", None, "晴天", 0, 0),
+        );
+        let mut ambiguous = ambiguous_snapshot();
+        ambiguous.song.as_mut().unwrap().session_id = "sess-R".into();
+        ambiguous.song.as_mut().unwrap().item_id = "q_1".into();
+        state.lock().unwrap().local_override = Some(ambiguous);
+        draft.invoke_set_lyrics_preview_mode("current".into());
+        pump_jobs(&ui);
+        {
+            let mut guard = state.lock().unwrap();
+            guard
+                .candidate_panels
+                .insert("lib-B".into(), candidate_snapshot("lib-B", "虚构歌手B"));
+            guard.resolve_metadata_saved = false;
+        }
+
+        draft.invoke_resolve_lyrics_candidate("lib-B".into());
+        pump_jobs(&ui);
+        let request = state.lock().unwrap().resolve_requests[0].clone();
+        assert_eq!(request.session_id, "sess-R");
+        assert_eq!(request.item_id, "q_1");
+        assert_eq!(request.expected_revision, 40);
+        assert_eq!(request.candidate_song_id, "lib-B");
+        assert_eq!(draft.get_lyrics_current_song_id().as_str(), "lib-B");
+        assert!(draft
+            .get_lyrics_candidate_status()
+            .as_str()
+            .contains("已将当前队列歌曲绑定到"));
+        assert!(draft
+            .get_lyrics_candidate_status()
+            .as_str()
+            .contains("没有可写回的缺失元数据"));
+
+        // The next server state poll reflects the new stable queue binding and
+        // revision. It must keep the resolved panel and truthful note.
+        sync(
+            &ui,
+            &console_snapshot_in_session("sess-R", 41, "q_1", Some("lib-B"), "晴天", 0, 0),
+        );
+        assert_eq!(draft.get_lyrics_current_song_id().as_str(), "lib-B");
+        assert_eq!(draft.get_lyrics_lines().row_count(), 2);
+        assert!(draft
+            .get_lyrics_candidate_status()
+            .as_str()
+            .contains("已将当前队列歌曲绑定到"));
     }
 
     #[test]

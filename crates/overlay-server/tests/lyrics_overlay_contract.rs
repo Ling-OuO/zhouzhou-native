@@ -11,11 +11,12 @@ use axum::{
     body::{to_bytes, Body},
     http::{header, Method, Request, StatusCode},
 };
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
-use zhouzhou_application::{CoreRuntime, LastSession, RuntimePersistence};
+use zhouzhou_application::{CoreRuntime, LastSession, RuntimePersistence, SystemRandom};
 use zhouzhou_domain::{Song, SongLibrary, StoredEvent};
 use zhouzhou_lyrics_provider::{
     DurationResolution, LyricLine, LyricWord, LyricsDocument, LyricsLookup, LyricsProvider,
@@ -252,6 +253,25 @@ fn test_app_with_library(library: SongLibrary) -> TestApp {
     }
 }
 
+fn app_with_data_and_runtime(
+    data_path: &std::path::Path,
+    runtime: CoreRuntime,
+    mode: MockLyricsMode,
+) -> TestApp {
+    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let runtime = Arc::new(Mutex::new(runtime));
+    let provider = Arc::new(MockLyricsProvider::default());
+    *provider.mode.lock().unwrap() = mode;
+    let context = ServerContext::new(Arc::clone(&runtime), assets, data_path.to_path_buf())
+        .with_lyrics_provider(provider.clone());
+    TestApp {
+        router: build_router(context),
+        provider,
+        runtime,
+        _data: tempfile::tempdir().unwrap(),
+    }
+}
+
 fn request(method: Method, uri: &str, body: impl Into<Body>) -> Request<Body> {
     Request::builder()
         .method(method)
@@ -335,6 +355,12 @@ async fn current_snapshot(app: &TestApp) -> (String, u64, u64) {
     let revision = view["revision"].as_u64().unwrap();
     let library_revision = view["libraryRevision"].as_u64().unwrap();
     (item_id, revision, library_revision)
+}
+
+async fn current_session(app: &TestApp) -> String {
+    let (status, view) = get_json(app, "/state").await;
+    assert_eq!(status, StatusCode::OK);
+    view["sessionId"].as_str().unwrap_or("").to_string()
 }
 
 fn two_song_library() -> SongLibrary {
@@ -1012,8 +1038,9 @@ async fn lyrics_overlay_presets_config_and_assets_contract() {
     assert!(!old_html.contains("lyrics-overlay"));
 }
 
-fn resolve_body(item_id: &str, revision: u64, key: &str) -> Value {
+fn resolve_body(session_id: &str, item_id: &str, revision: u64, key: &str) -> Value {
     json!({
+        "sessionId": session_id,
         "itemId": item_id,
         "songId": "s1",
         "title": "晴天",
@@ -1027,10 +1054,11 @@ fn resolve_body(item_id: &str, revision: u64, key: &str) -> Value {
 async fn resolve_with_body_is_idempotent_and_writes_once() {
     let app = test_app();
     assert_eq!(add_song(&app, "晴天").await.0, StatusCode::OK);
+    let session_id = current_session(&app).await;
     let (item_id, revision, library_revision) = current_snapshot(&app).await;
     assert!(!item_id.is_empty());
 
-    let body = resolve_body(&item_id, revision, "resolve-s1-once");
+    let body = resolve_body(&session_id, &item_id, revision, "resolve-s1-once");
     let (status, first) = post_json(&app, "/lyrics/current/resolve", body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["ok"], true);
@@ -1060,9 +1088,15 @@ async fn resolve_with_body_is_idempotent_and_writes_once() {
 async fn resolve_rejects_stale_revision_and_wrong_identity() {
     let app = test_app();
     assert_eq!(add_song(&app, "晴天").await.0, StatusCode::OK);
+    let session_id = current_session(&app).await;
     let (item_id, revision, library_revision) = current_snapshot(&app).await;
 
-    let stale_revision = resolve_body(&item_id, revision.saturating_sub(1), "k-stale-rev");
+    let stale_revision = resolve_body(
+        &session_id,
+        &item_id,
+        revision.saturating_sub(1),
+        "k-stale-rev",
+    );
     let (status, body) = post_json(&app, "/lyrics/current/resolve", stale_revision).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["ok"], false);
@@ -1071,6 +1105,7 @@ async fn resolve_rejects_stale_revision_and_wrong_identity() {
     assert_eq!(body["libraryRevision"], json!(library_revision));
 
     let wrong_item = json!({
+        "sessionId": session_id,
         "itemId": "q_missing",
         "songId": "s1",
         "title": "晴天",
@@ -1083,6 +1118,7 @@ async fn resolve_rejects_stale_revision_and_wrong_identity() {
     assert_eq!(body["error"], "stale_current");
 
     let wrong_song = json!({
+        "sessionId": session_id,
         "itemId": item_id,
         "songId": "s-other",
         "title": "晴天",
@@ -1095,6 +1131,7 @@ async fn resolve_rejects_stale_revision_and_wrong_identity() {
     assert_eq!(body["error"], "song_binding_mismatch");
 
     let wrong_title = json!({
+        "sessionId": session_id,
         "itemId": item_id,
         "songId": "s1",
         "title": "七里香",
@@ -1107,6 +1144,7 @@ async fn resolve_rejects_stale_revision_and_wrong_identity() {
     assert_eq!(body["error"], "stale_current");
 
     let wrong_artist = json!({
+        "sessionId": session_id,
         "itemId": item_id,
         "songId": "s1",
         "title": "晴天",
@@ -1128,6 +1166,11 @@ async fn resolve_rejects_stale_revision_and_wrong_identity() {
         .all(|song| song.duration_ms().is_none()));
     drop(runtime);
     assert!(app.provider.queries.lock().await.is_empty());
+
+    let wrong_session = resolve_body("other-session", &item_id, revision, "k-wrong-session");
+    let (status, body) = post_json(&app, "/lyrics/current/resolve", wrong_session).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "stale_current");
 }
 
 #[tokio::test]
@@ -1138,8 +1181,9 @@ async fn resolve_rechecks_current_item_after_provider_lookup() {
 
     assert_eq!(add_song(&app, "晴天").await.0, StatusCode::OK);
     assert_eq!(add_song(&app, "七里香").await.0, StatusCode::OK);
+    let session_id = current_session(&app).await;
     let (item_id, revision, _) = current_snapshot(&app).await;
-    let body = resolve_body(&item_id, revision, "k-switch-during-lookup");
+    let body = resolve_body(&session_id, &item_id, revision, "k-switch-during-lookup");
 
     let router = app.router.clone();
     let request_body = body.to_string();
@@ -1210,9 +1254,10 @@ async fn resolve_persistence_failure_rolls_back_library_and_revision() {
     };
 
     assert_eq!(add_song(&app, "晴天").await.0, StatusCode::OK);
+    let session_id = current_session(&app).await;
     let (item_id, revision, library_revision) = current_snapshot(&app).await;
     let mut receiver = app.runtime.lock().await.subscribe();
-    let body = resolve_body(&item_id, revision, "k-persist-fail");
+    let body = resolve_body(&session_id, &item_id, revision, "k-persist-fail");
 
     let (status, response) = post_json(&app, "/lyrics/current/resolve", body.clone()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{response}");
@@ -1252,8 +1297,9 @@ async fn resolve_persistence_failure_rolls_back_library_and_revision() {
 async fn resolve_concurrent_same_key_writes_once() {
     let app = test_app();
     assert_eq!(add_song(&app, "晴天").await.0, StatusCode::OK);
+    let session_id = current_session(&app).await;
     let (item_id, revision, library_revision) = current_snapshot(&app).await;
-    let body = resolve_body(&item_id, revision, "k-concurrent").to_string();
+    let body = resolve_body(&session_id, &item_id, revision, "k-concurrent").to_string();
 
     let mut tasks = Vec::new();
     for _ in 0..20 {
@@ -1315,9 +1361,11 @@ async fn resolve_legacy_empty_body_is_marked_deprecated() {
 async fn resolve_validates_key_and_rejects_conflicting_replays() {
     let app = test_app();
     assert_eq!(add_song(&app, "晴天").await.0, StatusCode::OK);
+    let session_id = current_session(&app).await;
     let (item_id, revision, _) = current_snapshot(&app).await;
 
     let missing_key = json!({
+        "sessionId": session_id,
         "itemId": item_id,
         "songId": "s1",
         "title": "晴天",
@@ -1355,6 +1403,7 @@ async fn resolve_validates_key_and_rejects_conflicting_replays() {
         &app,
         "/lyrics/current/resolve",
         json!({
+            "sessionId": session_id,
             "itemId": item_id,
             "expectedRevision": revision,
             "idempotencyKey": "k-body",
@@ -1370,6 +1419,7 @@ async fn resolve_validates_key_and_rejects_conflicting_replays() {
         &app,
         "/lyrics/current/resolve",
         json!({
+            "sessionId": session_id,
             "itemId": item_id,
             "songId": "s1",
             "title": "晴天",
@@ -1388,6 +1438,7 @@ async fn resolve_validates_key_and_rejects_conflicting_replays() {
         &app,
         "/lyrics/current/resolve",
         json!({
+            "sessionId": session_id,
             "itemId": item_id,
             "songId": "s1",
             "title": "晴天",
@@ -1406,6 +1457,7 @@ async fn resolve_validates_key_and_rejects_conflicting_replays() {
         &app,
         "/lyrics/current/resolve",
         json!({
+            "sessionId": session_id,
             "itemId": item_id,
             "songId": "s1",
             "title": "晴天",
@@ -1422,9 +1474,11 @@ async fn resolve_validates_key_and_rejects_conflicting_replays() {
 #[tokio::test]
 async fn resolve_without_current_song_returns_empty_lookup() {
     let app = test_app();
+    let session_id = current_session(&app).await;
     let (_, revision, library_revision) = current_snapshot(&app).await;
 
     let stale_item = json!({
+        "sessionId": session_id,
         "itemId": "q_1",
         "expectedRevision": revision,
         "idempotencyKey": "k-no-current-stale",
@@ -1436,9 +1490,22 @@ async fn resolve_without_current_song_returns_empty_lookup() {
     let (status, body) = post_json(
         &app,
         "/lyrics/current/resolve",
-        json!({"expectedRevision": revision, "idempotencyKey": "k-no-current"}),
+        json!({"sessionId": session_id, "expectedRevision": revision, "idempotencyKey": "k-no-current"}),
     )
     .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "item_id_required");
+    let response = app
+        .router
+        .clone()
+        .oneshot(request(
+            Method::POST,
+            "/lyrics/current/resolve",
+            Body::empty(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = response_json(response).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["ok"], true);
     assert_eq!(body["lookup"], Value::Null);
@@ -1496,6 +1563,7 @@ async fn lyrics_sources_and_previews_are_explicit_and_local() {
 async fn lyrics_current_local_only_never_calls_provider_and_never_leaks_across_songs() {
     let app = test_app_with_library(two_song_library());
     add_song(&app, "晴天").await;
+    let session_id = current_session(&app).await;
     let (first_item, _, _) = current_snapshot(&app).await;
 
     let (status, miss) = get_json(&app, "/lyrics/current?localOnly=1").await;
@@ -1512,6 +1580,7 @@ async fn lyrics_current_local_only_never_calls_provider_and_never_leaks_across_s
         &app,
         "/lyrics/import",
         json!({
+            "sessionId": session_id,
             "itemId": first_item,
             "songId": "s1",
             "title": "晴天",
@@ -1558,12 +1627,14 @@ async fn lyrics_current_local_only_never_calls_provider_and_never_leaks_across_s
 async fn lyrics_import_binds_current_item_uses_local_source_and_preserves_unknown_duration() {
     let app = test_app();
     add_song(&app, "晴天").await;
+    let session_id = current_session(&app).await;
     let (item_id, _, _) = current_snapshot(&app).await;
     let lrc = "[ti:原创虚构测试]\n[00:01.00]原创第一行\n[00:05.00]原创第二行\n";
     let (status, receipt) = post_json(
         &app,
         "/lyrics/import",
         json!({
+            "sessionId": session_id,
             "itemId": item_id,
             "songId": "s1",
             "title": "晴天",
@@ -1603,6 +1674,7 @@ async fn lyrics_import_binds_current_item_uses_local_source_and_preserves_unknow
         &app,
         "/lyrics/import",
         json!({
+            "sessionId": session_id,
             "itemId": item_id,
             "text": "[ti:虚构]\n第一行纯文本\n第二行纯文本\n",
             "filename": "fixture.txt"
@@ -1630,12 +1702,13 @@ async fn lyrics_import_rejects_wrong_identity_and_switching_song_never_leaks_old
     let app = test_app_with_library(two_song_library());
     add_song(&app, "晴天").await;
     add_song(&app, "七里香").await;
+    let session_id = current_session(&app).await;
     let (first_item, _, _) = current_snapshot(&app).await;
 
     let (status, body) = post_json(
         &app,
         "/lyrics/import",
-        json!({"itemId": "other-item", "text": "不应导入"}),
+        json!({"sessionId": session_id, "itemId": "other-item", "text": "不应导入"}),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -1644,20 +1717,35 @@ async fn lyrics_import_rejects_wrong_identity_and_switching_song_never_leaks_old
     let (status, body) = post_json(
         &app,
         "/lyrics/import",
-        json!({"itemId": first_item, "songId": "s2", "text": "不应导入"}),
+        json!({"sessionId": session_id, "itemId": first_item, "songId": "s2", "text": "不应导入"}),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"], "song_binding_mismatch");
 
-    let (status, body) = post_json(&app, "/lyrics/import", json!({"text": "缺少 itemId"})).await;
+    let (status, body) = post_json(
+        &app,
+        "/lyrics/import",
+        json!({"sessionId": session_id, "text": "缺少 itemId"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"], "item_id_required");
 
     let (status, body) = post_json(
         &app,
         "/lyrics/import",
+        json!({"itemId": first_item, "text": "缺少 sessionId"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "session_id_required");
+
+    let (status, body) = post_json(
+        &app,
+        "/lyrics/import",
         json!({
+            "sessionId": session_id,
             "itemId": first_item,
             "songId": "s1",
             "title": "晴天",
@@ -1693,7 +1781,7 @@ async fn lyrics_import_rejects_wrong_identity_and_switching_song_never_leaks_old
     let (status, body) = post_json(
         &app,
         "/lyrics/import",
-        json!({"itemId": first_item, "text": "切换后不应写回旧曲目"}),
+        json!({"sessionId": session_id, "itemId": first_item, "text": "切换后不应写回旧曲目"}),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -1744,6 +1832,7 @@ async fn candidate_selection_is_read_only_on_get_and_explicit_on_resolve() {
     *app.provider.mode.lock().unwrap() = MockLyricsMode::Echo;
     let (status, added) = add_song(&app, "同名虚构曲").await;
     assert_eq!(status, StatusCode::OK, "{added}");
+    let session_id = current_session(&app).await;
     let (item_id, revision, _) = current_snapshot(&app).await;
 
     let (status, ambiguous) = get_json(&app, "/lyrics/current").await;
@@ -1766,6 +1855,8 @@ async fn candidate_selection_is_read_only_on_get_and_explicit_on_resolve() {
     assert_eq!(selected["binding"]["songId"], "s2");
     assert_eq!(selected["song"]["songId"], "s2");
     assert_eq!(selected["song"]["rawSongId"], Value::Null);
+    assert_eq!(selected["song"]["sessionId"], session_id);
+    assert_eq!(selected["bindingSaved"], false);
     assert_eq!(selected["metadataSaved"], false);
     assert_eq!(selected["lookup"]["lyricsStatus"], "found");
     let queries = app.provider.queries.lock().await.clone();
@@ -1782,7 +1873,7 @@ async fn candidate_selection_is_read_only_on_get_and_explicit_on_resolve() {
     let (status, missing_key) = post_json(
         &app,
         "/lyrics/current/resolve",
-        json!({"candidateSongId": "s2", "itemId": item_id}),
+        json!({"sessionId": session_id, "candidateSongId": "s2", "itemId": item_id}),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{missing_key}");
@@ -1792,21 +1883,577 @@ async fn candidate_selection_is_read_only_on_get_and_explicit_on_resolve() {
         &app,
         "/lyrics/current/resolve",
         json!({
+            "sessionId": session_id,
             "candidateSongId": "s2",
             "itemId": item_id,
             "title": "同名虚构曲",
+            "songId": Value::Null,
             "expectedRevision": revision,
             "idempotencyKey": "candidate-s2"
         }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["bindingSaved"], true);
     assert_eq!(resolved["metadataSaved"], true);
     assert_eq!(resolved["binding"]["songId"], "s2");
+    assert_eq!(resolved["binding"]["rawSongId"], "s2");
+    assert_eq!(resolved["binding"]["sessionId"], session_id);
+    assert_eq!(resolved["song"]["rawSongId"], "s2");
     let (_, library) = get_json(&app, "/library").await;
     assert!(library["songs"][0].get("durationMs").is_none());
     assert_eq!(library["songs"][1]["durationMs"], 200_000);
     assert_eq!(library["songs"][1]["artist"], "乙歌手");
+
+    let (_, state) = get_json(&app, "/state").await;
+    assert_eq!(state["state"]["current"]["songId"], "s2");
+    assert_eq!(state["state"]["queue"][0]["songId"], "s2");
+    let (_, rebound) = get_json(&app, "/lyrics/current").await;
+    assert_eq!(rebound["binding"]["status"], "song_id");
+    assert_eq!(rebound["binding"]["songId"], "s2");
+    assert_eq!(rebound["binding"]["rawSongId"], "s2");
+    assert_eq!(rebound["song"]["songId"], "s2");
+    assert!(rebound["binding"]
+        .get("candidates")
+        .is_none_or(|candidates| candidates.as_array().is_some_and(Vec::is_empty)));
+    let queries_after_resolve = app.provider.queries.lock().await.len();
+
+    let (status, replayed) = post_json(
+        &app,
+        "/lyrics/current/resolve",
+        json!({
+            "sessionId": session_id,
+            "candidateSongId": "s2",
+            "itemId": item_id,
+            "title": "同名虚构曲",
+            "songId": Value::Null,
+            "expectedRevision": revision,
+            "idempotencyKey": "candidate-s2"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed, resolved);
+    assert_eq!(
+        app.provider.queries.lock().await.len(),
+        queries_after_resolve,
+        "idempotent candidate replay must not query provider again or write twice"
+    );
+    let (_, state_after_replay) = get_json(&app, "/state").await;
+    assert_eq!(state_after_replay["revision"], state["revision"]);
+}
+
+#[tokio::test]
+async fn candidate_binding_persists_across_restart_and_does_not_leak_to_another_item() {
+    let data = tempfile::tempdir().unwrap();
+    let library = synthetic_same_title_library();
+    let runtime = CoreRuntime::fresh(json!({}), library.clone(), 1_800_000_000_000);
+    let app = app_with_data_and_runtime(data.path(), runtime, MockLyricsMode::Echo);
+    assert_eq!(add_song(&app, "同名虚构曲").await.0, StatusCode::OK);
+    assert_eq!(add_song(&app, "同名虚构曲").await.0, StatusCode::OK);
+    let session_id = current_session(&app).await;
+    let (item_id, revision, _) = current_snapshot(&app).await;
+
+    let (_, initial) = get_json(&app, "/state").await;
+    assert_eq!(initial["state"]["queue"].as_array().unwrap().len(), 2);
+    assert_eq!(initial["state"]["current"]["songId"], Value::Null);
+    assert_eq!(initial["state"]["queue"][0]["songId"], Value::Null);
+    assert_eq!(initial["state"]["queue"][1]["songId"], Value::Null);
+    let (_, ambiguous) = get_json(&app, "/lyrics/current").await;
+    assert_eq!(ambiguous["binding"]["status"], "ambiguous");
+    assert_eq!(ambiguous["binding"]["songId"], Value::Null);
+    assert_eq!(
+        ambiguous["binding"]["candidates"].as_array().unwrap().len(),
+        2
+    );
+    assert!(app.provider.queries.lock().await.is_empty());
+
+    let (status, resolved) = post_json(
+        &app,
+        "/lyrics/current/resolve",
+        json!({
+            "sessionId": session_id,
+            "itemId": item_id,
+            "songId": Value::Null,
+            "candidateSongId": "s2",
+            "title": "同名虚构曲",
+            "expectedRevision": revision,
+            "idempotencyKey": "restart-bind-s2"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["bindingSaved"], true);
+    assert_eq!(resolved["song"]["songId"], "s2");
+    let (_, bound_state) = get_json(&app, "/state").await;
+    assert_eq!(bound_state["state"]["queue"][0]["itemId"], item_id);
+    assert_eq!(bound_state["state"]["queue"][0]["songId"], "s2");
+    assert_eq!(bound_state["state"]["queue"][1]["songId"], Value::Null);
+    assert_eq!(bound_state["state"]["current"]["songId"], "s2");
+
+    let (events, library_after, session_after) = {
+        let runtime = app.runtime.lock().await;
+        (
+            runtime.events().to_vec(),
+            runtime.library().clone(),
+            runtime.session_id().to_string(),
+        )
+    };
+    drop(app);
+    let restarted = CoreRuntime::from_parts(
+        json!({}),
+        json!({}),
+        library_after,
+        events,
+        session_after,
+        None,
+        Box::new(SystemRandom),
+        None,
+    );
+    let app = app_with_data_and_runtime(data.path(), restarted, MockLyricsMode::Echo);
+    let (_, reloaded) = get_json(&app, "/state").await;
+    assert_eq!(reloaded["sessionId"], session_id);
+    assert_eq!(reloaded["state"]["queue"].as_array().unwrap().len(), 2);
+    assert_eq!(reloaded["state"]["queue"][0]["songId"], "s2");
+    assert_eq!(reloaded["state"]["queue"][1]["songId"], Value::Null);
+    let (_, rebound) = get_json(&app, "/lyrics/current").await;
+    assert_eq!(rebound["binding"]["status"], "song_id");
+    assert_eq!(rebound["binding"]["songId"], "s2");
+    assert_eq!(rebound["binding"]["rawSongId"], "s2");
+    assert_eq!(rebound["song"]["songId"], "s2");
+    assert_eq!(rebound["song"]["artist"], "乙歌手");
+
+    // Advance to the second same-title queue item. It must still be ambiguous,
+    // not inherit the first item's explicit binding.
+    assert_eq!(
+        post_json(&app, "/action", json!({"name": "F1", "args": {}}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_json(&app, "/action", json!({"name": "F1", "args": {}}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, state) = get_json(&app, "/state").await;
+    let second_item = state["state"]["current"]["itemId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(second_item, item_id);
+    assert_eq!(state["state"]["current"]["songId"], Value::Null);
+    let (_, second_ambiguous) = get_json(&app, "/lyrics/current").await;
+    assert_eq!(second_ambiguous["binding"]["status"], "ambiguous");
+    assert_eq!(second_ambiguous["binding"]["songId"], Value::Null);
+    assert_eq!(second_ambiguous["song"]["itemId"], second_item);
+
+    let revision = state["revision"].as_u64().unwrap();
+    let (status, second_resolved) = post_json(
+        &app,
+        "/lyrics/current/resolve",
+        json!({
+            "sessionId": session_id,
+            "itemId": second_item,
+            "songId": Value::Null,
+            "candidateSongId": "s1",
+            "title": "同名虚构曲",
+            "expectedRevision": revision,
+            "idempotencyKey": "restart-bind-s1"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second_resolved}");
+    assert_eq!(second_resolved["bindingSaved"], true);
+    assert_eq!(second_resolved["song"]["songId"], "s1");
+    let (_, state) = get_json(&app, "/state").await;
+    assert_eq!(state["state"]["current"]["songId"], "s1");
+    assert_eq!(state["state"]["sung"][0]["itemId"], item_id);
+    assert_eq!(state["state"]["queue"][0]["songId"], "s1");
+}
+
+#[tokio::test]
+async fn explicit_candidate_binding_migrates_item_local_import_without_provider_call() {
+    let app = test_app_with_library(synthetic_same_title_library());
+    *app.provider.mode.lock().unwrap() = MockLyricsMode::Fixed;
+    assert_eq!(add_song(&app, "同名虚构曲").await.0, StatusCode::OK);
+    let session_id = current_session(&app).await;
+    let (item_id, revision, _) = current_snapshot(&app).await;
+
+    let (status, imported) = post_json(
+        &app,
+        "/lyrics/import",
+        json!({
+            "sessionId": session_id,
+            "itemId": item_id,
+            "title": "同名虚构曲",
+            "text": "[00:01.00]候选绑定前导入的原创歌词\n"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(imported["lyricsRevision"], 1);
+
+    let (status, preview) = get_json(&app, "/lyrics/current?candidateSongId=s2&localOnly=1").await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["source"]["kind"], "local-import");
+    assert_eq!(preview["binding"]["status"], "selected_candidate");
+    assert_eq!(preview["binding"]["songId"], "s2");
+    assert_eq!(preview["bindingSaved"], false);
+    assert_eq!(
+        preview["lookup"]["lyrics"]["lines"][0]["text"],
+        "候选绑定前导入的原创歌词"
+    );
+    assert!(app.provider.queries.lock().await.is_empty());
+    let (_, before_resolve) = get_json(&app, "/state").await;
+    assert_eq!(before_resolve["revision"], json!(revision));
+    assert_eq!(before_resolve["state"]["queue"][0]["songId"], Value::Null);
+
+    let (status, resolved) = post_json(
+        &app,
+        "/lyrics/current/resolve",
+        json!({
+            "sessionId": session_id,
+            "itemId": item_id,
+            "songId": Value::Null,
+            "candidateSongId": "s2",
+            "title": "同名虚构曲",
+            "expectedRevision": revision,
+            "idempotencyKey": "migrate-local-binding-s2"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["bindingSaved"], true);
+    assert_eq!(resolved["metadataSaved"], false);
+    assert_eq!(resolved["source"]["kind"], "local-import");
+    assert_eq!(
+        resolved["lookup"]["lyrics"]["lines"][0]["text"],
+        "候选绑定前导入的原创歌词"
+    );
+    assert_eq!(resolved["binding"]["songId"], "s2");
+    assert_eq!(resolved["song"]["rawSongId"], "s2");
+    assert_eq!(resolved["song"]["artist"], "乙歌手");
+    assert_eq!(resolved["lyricsRevision"], 2);
+    assert!(app.provider.queries.lock().await.is_empty());
+
+    let (_, current) = get_json(&app, "/lyrics/current?localOnly=1").await;
+    assert_eq!(current["source"]["kind"], "local-import");
+    assert_eq!(
+        current["lookup"]["lyrics"]["lines"][0]["text"],
+        "候选绑定前导入的原创歌词"
+    );
+    assert_eq!(current["binding"]["status"], "song_id");
+    assert_eq!(current["binding"]["songId"], "s2");
+    assert_eq!(current["lyricsRevision"], 2);
+
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(app._data.path().join("local-lyrics.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["entries"][0]["sessionId"], session_id);
+    assert_eq!(saved["entries"][0]["itemId"], item_id);
+    assert_eq!(saved["entries"][0]["songId"], "s2");
+    assert_eq!(saved["entries"][0]["revision"], 2);
+}
+
+#[tokio::test]
+async fn stale_candidate_resolve_is_rejected_before_provider_binding_or_metadata_write() {
+    let app = test_app_with_library(synthetic_same_title_library());
+    *app.provider.mode.lock().unwrap() = MockLyricsMode::Echo;
+    assert_eq!(add_song(&app, "同名虚构曲").await.0, StatusCode::OK);
+    assert_eq!(add_song(&app, "另一虚构曲").await.0, StatusCode::OK);
+    let session_id = current_session(&app).await;
+    let (item_id, revision, library_revision) = current_snapshot(&app).await;
+
+    let stale_revision = json!({
+        "sessionId": session_id,
+        "itemId": item_id,
+        "songId": Value::Null,
+        "candidateSongId": "s2",
+        "title": "同名虚构曲",
+        "expectedRevision": revision.saturating_sub(1),
+        "idempotencyKey": "stale-candidate-revision"
+    });
+    let (status, body) = post_json(&app, "/lyrics/current/resolve", stale_revision).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "stale_revision");
+    let (status, body) = post_json(
+        &app,
+        "/lyrics/current/resolve",
+        json!({
+            "sessionId": session_id,
+            "itemId": "q_other",
+            "candidateSongId": "s2",
+            "title": "同名虚构曲",
+            "expectedRevision": revision,
+            "idempotencyKey": "stale-candidate-item"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "stale_current");
+    let (status, body) = post_json(
+        &app,
+        "/lyrics/current/resolve",
+        json!({
+            "sessionId": "other-session",
+            "itemId": item_id,
+            "candidateSongId": "s2",
+            "title": "同名虚构曲",
+            "expectedRevision": revision,
+            "idempotencyKey": "stale-candidate-session"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "stale_current");
+    assert!(app.provider.queries.lock().await.is_empty());
+    let (_, state) = get_json(&app, "/state").await;
+    assert_eq!(state["state"]["current"]["songId"], Value::Null);
+    assert_eq!(state["state"]["queue"][0]["songId"], Value::Null);
+    assert_eq!(state["revision"], json!(revision));
+    assert_eq!(state["libraryRevision"], json!(library_revision));
+    {
+        let runtime = app.runtime.lock().await;
+        assert!(runtime
+            .library()
+            .songs
+            .iter()
+            .all(|song| { song.id != "s1" && song.id != "s2" || song.duration_ms().is_none() }));
+    }
+
+    let gate = Arc::new(LookupGate::new());
+    *app.provider.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let router = app.router.clone();
+    let request_body = json!({
+        "sessionId": session_id,
+        "itemId": item_id,
+        "songId": Value::Null,
+        "candidateSongId": "s2",
+        "title": "同名虚构曲",
+        "expectedRevision": revision,
+        "idempotencyKey": "race-candidate-item-a"
+    })
+    .to_string();
+    let pending = tokio::spawn(async move {
+        let response = router
+            .oneshot(request(
+                Method::POST,
+                "/lyrics/current/resolve",
+                request_body,
+            ))
+            .await
+            .unwrap();
+        response_json(response).await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), gate.entered.notified())
+        .await
+        .expect("candidate provider lookup should start");
+    let (status, _) = post_json(
+        &app,
+        "/action",
+        json!({"name": "removeItem", "args": {"itemId": item_id}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (next_item, revision_after_switch, library_after_switch) = current_snapshot(&app).await;
+    assert_ne!(next_item, item_id);
+    let (_, state_after_switch) = get_json(&app, "/state").await;
+    gate.release.notify_one();
+    let (status, body) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "stale_current");
+    assert_eq!(body["revision"], json!(revision_after_switch));
+
+    let (_, state) = get_json(&app, "/state").await;
+    assert_eq!(state["state"]["current"]["itemId"], next_item);
+    assert_eq!(state["state"]["current"]["title"], "另一虚构曲");
+    assert_eq!(
+        state["state"]["current"]["songId"],
+        state_after_switch["state"]["current"]["songId"]
+    );
+    assert_eq!(
+        state["state"]["queue"],
+        state_after_switch["state"]["queue"]
+    );
+    assert_eq!(state["revision"], state_after_switch["revision"]);
+    assert_eq!(
+        state["libraryRevision"],
+        state_after_switch["libraryRevision"]
+    );
+    assert!(state["state"]["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["songId"] != "s2"));
+    let runtime = app.runtime.lock().await;
+    assert_eq!(runtime.revision(), revision_after_switch);
+    assert_eq!(runtime.library_revision(), library_after_switch);
+    assert!(runtime
+        .library()
+        .songs
+        .iter()
+        .all(|song| { song.id != "s1" && song.id != "s2" || song.duration_ms().is_none() }));
+}
+
+#[tokio::test]
+async fn local_lyrics_are_scoped_per_session_ignore_legacy_entries_and_survive_restart() {
+    let data = tempfile::tempdir().unwrap();
+    let mut runtime_a =
+        CoreRuntime::fresh(json!({}), synthetic_same_title_library(), 1_800_000_000_000);
+    let outcome = runtime_a
+        .perform_action("addSong", json!({"value": "同名虚构曲"}), 1_800_000_000_000)
+        .unwrap();
+    assert!(outcome.ok, "{:?}", outcome.body);
+    let item_a = runtime_a
+        .state()
+        .current
+        .as_ref()
+        .expect("song should be queued")
+        .item_id
+        .clone();
+    let legacy = json!({
+        "version": 2,
+        "revision": 1,
+        "entries": [{
+            "itemId": item_a,
+            "songId": null,
+            "title": "同名虚构曲",
+            "artist": null,
+            "filename": "legacy-v2.lrc",
+            "importedAtMs": 1_000,
+            "revision": 1,
+            "document": {
+                "provider": "local-import",
+                "sourceUrl": "",
+                "trackId": "",
+                "format": "lrc",
+                "wordSynced": false,
+                "lines": [{
+                    "startMs": 0,
+                    "endMs": 1_000,
+                    "text": "旧版未分场次歌词",
+                    "translation": null,
+                    "roman": null,
+                    "words": [],
+                    "agent": null
+                }],
+                "metadata": {}
+            }
+        }]
+    });
+    std::fs::write(
+        data.path().join("local-lyrics.json"),
+        serde_json::to_vec_pretty(&legacy).unwrap(),
+    )
+    .unwrap();
+
+    let app_a = app_with_data_and_runtime(data.path(), runtime_a, MockLyricsMode::Fixed);
+    let (item_a, _, _) = current_snapshot(&app_a).await;
+    let session_a = current_session(&app_a).await;
+    let (_, legacy_miss) = get_json(&app_a, "/lyrics/current?localOnly=1").await;
+    assert_eq!(legacy_miss["source"]["kind"], "ambiguous");
+    assert!(legacy_miss["lookup"]["lyrics"].is_null());
+    assert_eq!(legacy_miss["lyricsRevision"], 0);
+    let (_, state_a) = get_json(&app_a, "/state").await;
+    assert_eq!(state_a["lyricsRevision"], 0);
+
+    let (status, imported_a) = post_json(
+        &app_a,
+        "/lyrics/import",
+        json!({
+            "sessionId": session_a,
+            "itemId": item_a,
+            "title": "同名虚构曲",
+            "text": "[00:01.00]A 场次原创歌词\n"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported_a}");
+    assert_eq!(imported_a["lyricsRevision"], 2);
+    assert_eq!(imported_a["song"]["sessionId"], session_a);
+    let (_, hit_a) = get_json(&app_a, "/lyrics/current?localOnly=1").await;
+    assert_eq!(
+        hit_a["lookup"]["lyrics"]["lines"][0]["text"],
+        "A 场次原创歌词"
+    );
+    assert_eq!(hit_a["song"]["sessionId"], session_a);
+
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(data.path().join("local-lyrics.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["version"], 3);
+    assert_eq!(saved["entries"].as_array().unwrap().len(), 2);
+    assert!(saved["entries"][0].get("sessionId").is_none());
+    assert_eq!(saved["entries"][1]["sessionId"], session_a);
+
+    let runtime_b =
+        CoreRuntime::fresh(json!({}), synthetic_same_title_library(), 1_800_000_005_000);
+    let app_b = app_with_data_and_runtime(data.path(), runtime_b, MockLyricsMode::Fixed);
+    assert_eq!(add_song(&app_b, "同名虚构曲").await.0, StatusCode::OK);
+    let (item_b, _, _) = current_snapshot(&app_b).await;
+    assert_eq!(item_b, item_a, "new session reuses the same q_N item id");
+    let session_b = current_session(&app_b).await;
+    assert_ne!(session_b, session_a);
+    let (_, miss_b) = get_json(&app_b, "/lyrics/current?localOnly=1").await;
+    assert_eq!(miss_b["source"]["kind"], "ambiguous");
+    assert!(miss_b["lookup"]["lyrics"].is_null());
+    assert_eq!(miss_b["lyricsRevision"], 0);
+    let (_, state_b) = get_json(&app_b, "/state").await;
+    assert_eq!(state_b["lyricsRevision"], 0);
+    assert_eq!(state_b["sessionId"], session_b);
+
+    let (status, imported_b) = post_json(
+        &app_b,
+        "/lyrics/import",
+        json!({
+            "sessionId": session_b,
+            "itemId": item_b,
+            "title": "同名虚构曲",
+            "text": "[00:01.00]B 场次原创歌词\n"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported_b}");
+    assert_eq!(imported_b["lyricsRevision"], 3);
+    let (_, hit_b) = get_json(&app_b, "/lyrics/current?localOnly=1").await;
+    assert_eq!(
+        hit_b["lookup"]["lyrics"]["lines"][0]["text"],
+        "B 场次原创歌词"
+    );
+    let (_, still_a) = get_json(&app_a, "/lyrics/current?localOnly=1").await;
+    assert_eq!(
+        still_a["lookup"]["lyrics"]["lines"][0]["text"],
+        "A 场次原创歌词"
+    );
+    assert_eq!(still_a["lyricsRevision"], 2);
+
+    let (events_a, library_a) = {
+        let runtime = app_a.runtime.lock().await;
+        (runtime.events().to_vec(), runtime.library().clone())
+    };
+    drop(app_a);
+    let restarted_a = CoreRuntime::from_parts(
+        json!({}),
+        json!({}),
+        library_a,
+        events_a,
+        session_a.clone(),
+        None,
+        Box::new(SystemRandom),
+        None,
+    );
+    let app_a_restarted =
+        app_with_data_and_runtime(data.path(), restarted_a, MockLyricsMode::Fixed);
+    let (_, restarted_hit) = get_json(&app_a_restarted, "/lyrics/current?localOnly=1").await;
+    assert_eq!(restarted_hit["song"]["sessionId"], session_a);
+    assert_eq!(restarted_hit["song"]["itemId"], item_a);
+    assert_eq!(
+        restarted_hit["lookup"]["lyrics"]["lines"][0]["text"],
+        "A 场次原创歌词"
+    );
+    assert_eq!(restarted_hit["lyricsRevision"], 2);
 }
 
 #[tokio::test]
@@ -1814,6 +2461,7 @@ async fn local_import_prioritizes_over_ambiguous_block_and_notifies_revision() {
     let app = test_app_with_library(synthetic_same_title_library());
     let (status, added) = add_song(&app, "同名虚构曲").await;
     assert_eq!(status, StatusCode::OK, "{added}");
+    let session_id = current_session(&app).await;
     let (item_id, _, _) = current_snapshot(&app).await;
     let mut receiver = app.runtime.lock().await.subscribe();
 
@@ -1821,6 +2469,7 @@ async fn local_import_prioritizes_over_ambiguous_block_and_notifies_revision() {
         &app,
         "/lyrics/import",
         json!({
+            "sessionId": session_id,
             "itemId": item_id,
             "title": "同名虚构曲",
             "text": "[00:01.00]虚构本地第一版\n[00:05.00]虚构本地第二行\n"
@@ -1854,6 +2503,7 @@ async fn local_import_prioritizes_over_ambiguous_block_and_notifies_revision() {
         &app,
         "/lyrics/import",
         json!({
+            "sessionId": session_id,
             "itemId": item_id,
             "title": "同名虚构曲",
             "text": "[00:01.00]虚构本地替换版\n[00:05.00]替换第二行\n"
@@ -1949,6 +2599,7 @@ async fn import_completes_while_provider_lookup_is_in_flight() {
     *app.provider.mode.lock().unwrap() = MockLyricsMode::Echo;
     let (status, added) = add_song(&app, "并发虚构曲").await;
     assert_eq!(status, StatusCode::OK, "{added}");
+    let session_id = current_session(&app).await;
     let (item_id, _, _) = current_snapshot(&app).await;
     let gate = Arc::new(LookupGate::new());
     *app.provider.gate.lock().unwrap() = Some(Arc::clone(&gate));
@@ -1970,6 +2621,7 @@ async fn import_completes_while_provider_lookup_is_in_flight() {
         &app,
         "/lyrics/import",
         json!({
+            "sessionId": session_id,
             "itemId": item_id,
             "title": "并发虚构曲",
             "text": "[00:01.00]并发导入虚构歌词\n"
@@ -1997,4 +2649,146 @@ async fn import_completes_while_provider_lookup_is_in_flight() {
             "{uri}"
         );
     }
+}
+
+fn take_sse_frame(pending: &mut String) -> Option<(String, Value)> {
+    while let Some(index) = pending.find("\n\n") {
+        let frame: String = pending.drain(..index + 2).collect();
+        let event = frame.lines().find_map(|line| {
+            line.strip_prefix("event:")
+                .map(|value| value.trim().to_string())
+        });
+        let data = frame
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:").map(str::trim))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let (Some(event), Ok(value)) = (event, serde_json::from_str::<Value>(&data)) {
+            return Some((event, value));
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn real_serialized_view_and_sse_frames_match_overlay_js_contract() {
+    let app = test_app_with_library(synthetic_same_title_library());
+    assert_eq!(add_song(&app, "同名虚构曲").await.0, StatusCode::OK);
+    let session_id = current_session(&app).await;
+    let (item_id, _, _) = current_snapshot(&app).await;
+
+    let (status, http_initial_state) = get_json(&app, "/state").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(http_initial_state["sessionId"], session_id);
+    assert_eq!(http_initial_state["lyricsRevision"], 0);
+    assert!(http_initial_state["state"].get("lyricsRevision").is_none());
+
+    let (status, old_lookup) = get_json(&app, "/lyrics/current?localOnly=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(old_lookup["lyricsRevision"], 0);
+    assert!(old_lookup["lookup"]["lyrics"].is_null());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app.router.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.get(format!("http://{address}/events")).send(),
+    )
+    .await
+    .expect("SSE connect should return")
+    .expect("SSE connect should succeed");
+    let mut stream = response.bytes_stream();
+    let mut pending = String::new();
+    let mut initial_state = None;
+    while initial_state.is_none() {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("initial SSE state frame should arrive")
+            .expect("SSE stream should stay open")
+            .expect("SSE chunk should be readable");
+        pending.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
+        while let Some((event, value)) = take_sse_frame(&mut pending) {
+            if event == "state" {
+                initial_state = Some(value);
+                break;
+            }
+        }
+    }
+    let initial_state = initial_state.unwrap();
+    assert_eq!(initial_state["sessionId"], session_id);
+    assert_eq!(initial_state["lyricsRevision"], 0);
+    assert!(initial_state["state"].get("lyricsRevision").is_none());
+
+    let (status, imported) = post_json(
+        &app,
+        "/lyrics/import",
+        json!({
+            "sessionId": session_id,
+            "itemId": item_id,
+            "title": "同名虚构曲",
+            "text": "[00:01.00]契约测试原创虚构歌词\n"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(imported["lyricsRevision"], 1);
+
+    let mut lyrics_event = None;
+    while lyrics_event.is_none() {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("lyrics SSE event should arrive")
+            .expect("SSE stream should stay open")
+            .expect("SSE chunk should be readable");
+        pending.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
+        while let Some((event, value)) = take_sse_frame(&mut pending) {
+            if event == "lyrics" {
+                lyrics_event = Some(value);
+                break;
+            }
+        }
+    }
+    let lyrics_event = lyrics_event.unwrap();
+    assert_eq!(lyrics_event["sessionId"], session_id);
+    assert_eq!(lyrics_event["itemId"], item_id);
+    assert_eq!(lyrics_event["lyricsRevision"], 1);
+
+    let (status, final_state) = get_json(&app, "/state").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(final_state["lyricsRevision"], 1);
+    let (status, new_lookup) = get_json(&app, "/lyrics/current?localOnly=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(new_lookup["lyricsRevision"], 1);
+    assert_eq!(new_lookup["source"]["kind"], "local-import");
+    server.abort();
+
+    let bundle = json!({
+        "initialState": initial_state,
+        "httpInitialState": http_initial_state,
+        "finalState": final_state,
+        "lyricsEvent": lyrics_event,
+        "oldLookup": old_lookup,
+        "newLookup": new_lookup,
+    });
+    let staging = tempfile::tempdir().unwrap();
+    let bundle_path = staging.path().join("real-view-contract.json");
+    std::fs::write(&bundle_path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/lyrics-overlay/real-view-contract.mjs");
+    let output = std::process::Command::new("node")
+        .arg(&script)
+        .arg(&bundle_path)
+        .output()
+        .expect("node is required for the real View-to-JS overlay contract test");
+    assert!(
+        output.status.success(),
+        "real View-to-JS contract failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

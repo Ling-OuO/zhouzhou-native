@@ -2,7 +2,7 @@ use crate::backend::{ActionReceipt, ConsoleBackend, LibrarySongInput, SettingsIn
 use crate::error::ConsoleError;
 use crate::lyrics::{
     LyricsCatalogData, LyricsImportInput, LyricsImportReceipt, LyricsPanelData, LyricsPreviewMode,
-    LyricsSnapshot,
+    LyricsResolveRequest, LyricsSnapshot,
 };
 use crate::model::ConsoleSnapshot;
 
@@ -96,7 +96,7 @@ pub trait ConsoleBridge: Send + Sync + 'static {
 
     fn resolve_lyrics_candidate(
         &self,
-        _candidate_song_id: &str,
+        _request: &LyricsResolveRequest,
         _now_ms: i64,
     ) -> Result<LyricsSnapshot, ConsoleError> {
         Err(ConsoleError::new(
@@ -238,10 +238,10 @@ impl ConsoleBridge for ConsoleBackend {
 
     fn resolve_lyrics_candidate(
         &self,
-        candidate_song_id: &str,
+        request: &LyricsResolveRequest,
         now_ms: i64,
     ) -> Result<LyricsSnapshot, ConsoleError> {
-        ConsoleBackend::resolve_lyrics_candidate(self, candidate_song_id, now_ms)
+        ConsoleBackend::resolve_lyrics_candidate(self, request, now_ms)
     }
 
     fn import_lyrics(

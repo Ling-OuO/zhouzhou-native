@@ -51,6 +51,8 @@ struct LocalLyricsFile {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LocalLyricsEntry {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    session_id: String,
     item_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     song_id: Option<String>,
@@ -107,6 +109,7 @@ struct LocalLyricsLoad {
 #[derive(Debug)]
 enum LocalSaveError {
     LimitExceeded { bytes: u64 },
+    Unscoped,
     Unreadable(String),
     Io(String),
 }
@@ -115,6 +118,7 @@ impl LocalSaveError {
     fn code(&self) -> &'static str {
         match self {
             Self::LimitExceeded { .. } => "local_lyrics_limit_exceeded",
+            Self::Unscoped => "session_id_required",
             Self::Unreadable(_) => "local_lyrics_store_unreadable",
             Self::Io(_) => "local_lyrics_save_failed",
         }
@@ -126,6 +130,7 @@ impl LocalSaveError {
                 "本地歌词存储将超过 {} MiB 上限（序列化后 {bytes} 字节），已拒绝写入并保留原文件",
                 LOCAL_LYRICS_MAX_FILE_BYTES / (1024 * 1024)
             ),
+            Self::Unscoped => "本地歌词必须携带场次 sessionId，已拒绝写入".to_string(),
             Self::Unreadable(detail) => {
                 format!("本地歌词存储文件损坏或不可读（{detail}），已拒绝覆盖以保护已保存内容")
             }
@@ -247,7 +252,7 @@ impl LocalLyricsStore {
             LocalFileRead::Missing => match Self::read_path(&self.backup_path()) {
                 LocalFileRead::Ok(file) => Ok(file),
                 LocalFileRead::Missing => Ok(LocalLyricsFile {
-                    version: 2,
+                    version: 3,
                     revision: 0,
                     entries: Vec::new(),
                 }),
@@ -290,32 +295,87 @@ impl LocalLyricsStore {
     }
 
     fn find(&self, current: &CurrentSongQuery) -> Option<LocalLyricsEntry> {
+        let session_id = current
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|session_id| !session_id.is_empty())?;
         let item_id = current.item_id.as_deref()?;
         self.load().entries.into_iter().find(|entry| {
-            entry.item_id == item_id
+            entry.session_id == session_id
+                && entry.item_id == item_id
                 && crate::normalize_title(&entry.title)
                     == crate::normalize_title(&current.query.title)
                 && match (&current.bound_song_id, &entry.song_id) {
                     (Some(current_song), Some(saved_song)) => current_song == saved_song,
                     (None, Some(_)) => false,
-                    (_, None) => true,
+                    (Some(_), None) => {
+                        current.raw_song_id.is_none() && current.binding == "selected_candidate"
+                    }
+                    (None, None) => true,
                 }
         })
     }
 
     fn save(&self, entry: LocalLyricsEntry) -> Result<u64, LocalSaveError> {
+        if entry.session_id.trim().is_empty() {
+            return Err(LocalSaveError::Unscoped);
+        }
         let _guard = self
             .lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut file = self.load_for_write().map_err(LocalSaveError::Unreadable)?;
-        file.entries
-            .retain(|existing| existing.item_id != entry.item_id);
-        file.entries.push(entry);
-        if file.entries.len() > LOCAL_LYRICS_MAX_ENTRIES {
-            let excess = file.entries.len() - LOCAL_LYRICS_MAX_ENTRIES;
-            file.entries.drain(0..excess);
+        let file = self.load_for_write().map_err(LocalSaveError::Unreadable)?;
+        self.save_unlocked(file, entry)
+    }
+
+    fn migrate_unbound_to_song(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        title: &str,
+        song_id: &str,
+    ) -> Result<bool, LocalSaveError> {
+        let session_id = session_id.trim();
+        let item_id = item_id.trim();
+        let song_id = song_id.trim();
+        if session_id.is_empty() || item_id.is_empty() || song_id.is_empty() {
+            return Ok(false);
         }
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let file = self.load_for_write().map_err(LocalSaveError::Unreadable)?;
+        let Some(mut entry) = file
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.session_id == session_id
+                    && entry.item_id == item_id
+                    && entry.song_id.is_none()
+                    && crate::normalize_title(&entry.title) == crate::normalize_title(title)
+            })
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        entry.song_id = Some(song_id.to_string());
+        self.save_unlocked(file, entry)?;
+        Ok(true)
+    }
+
+    fn save_unlocked(
+        &self,
+        mut file: LocalLyricsFile,
+        mut entry: LocalLyricsEntry,
+    ) -> Result<u64, LocalSaveError> {
+        if entry.session_id.trim().is_empty() {
+            return Err(LocalSaveError::Unscoped);
+        }
+        file.entries.retain(|existing| {
+            !(existing.session_id == entry.session_id && existing.item_id == entry.item_id)
+        });
         let max_revision = file
             .entries
             .iter()
@@ -324,10 +384,26 @@ impl LocalLyricsStore {
             .unwrap_or(0);
         let next_revision = file.revision.max(max_revision).saturating_add(1);
         file.revision = next_revision;
-        if let Some(last) = file.entries.last_mut() {
-            last.revision = next_revision;
+        entry.revision = next_revision;
+        file.entries.push(entry);
+        if file.entries.len() > LOCAL_LYRICS_MAX_ENTRIES {
+            let excess = file.entries.len() - LOCAL_LYRICS_MAX_ENTRIES;
+            let mut remaining = excess;
+            let mut index = 0;
+            while remaining > 0 && index < file.entries.len() {
+                if !file.entries[index].session_id.is_empty() {
+                    file.entries.remove(index);
+                    remaining -= 1;
+                } else {
+                    index += 1;
+                }
+            }
+            while remaining > 0 {
+                file.entries.remove(0);
+                remaining -= 1;
+            }
         }
-        file.version = 2;
+        file.version = 3;
         let payload = serde_json::to_vec_pretty(&file).map_err(|error| {
             LocalSaveError::Io(format!("serialize local lyrics failed: {error}"))
         })?;
@@ -340,14 +416,17 @@ impl LocalLyricsStore {
         Ok(next_revision)
     }
 
-    pub(crate) fn item_revision(&self, item_id: Option<&str>) -> u64 {
+    pub(crate) fn item_revision(&self, session_id: Option<&str>, item_id: Option<&str>) -> u64 {
+        let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) else {
+            return 0;
+        };
         let Some(item_id) = item_id else {
             return 0;
         };
         self.load()
             .entries
             .into_iter()
-            .find(|entry| entry.item_id == item_id)
+            .find(|entry| entry.session_id == session_id && entry.item_id == item_id)
             .map(|entry| entry.revision)
             .unwrap_or(0)
     }
@@ -463,6 +542,7 @@ pub(crate) struct LyricsQuery {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ResolveRequest {
+    session_id: Option<String>,
     item_id: Option<String>,
     song_id: Option<String>,
     candidate_song_id: Option<String>,
@@ -474,7 +554,8 @@ pub(crate) struct ResolveRequest {
 
 impl ResolveRequest {
     fn has_explicit_identity(&self) -> bool {
-        self.item_id.is_some()
+        self.session_id.is_some()
+            || self.item_id.is_some()
             || self.song_id.is_some()
             || self.candidate_song_id.is_some()
             || self.title.is_some()
@@ -506,6 +587,7 @@ fn normalize_resolve_key(value: Option<&str>) -> Result<Option<String>, &'static
 
 struct CurrentSongQuery {
     query: SongQuery,
+    session_id: Option<String>,
     item_id: Option<String>,
     raw_song_id: Option<String>,
     credit_artist: Option<String>,
@@ -558,6 +640,7 @@ impl CurrentSongQuery {
     fn empty() -> Self {
         Self {
             query: SongQuery::default(),
+            session_id: None,
             item_id: None,
             raw_song_id: None,
             credit_artist: None,
@@ -633,11 +716,18 @@ fn artist_matches(credit_artist: &str, candidate_artist: &str) -> bool {
 }
 
 fn build_current_query(runtime: &CoreRuntime, state: &Value) -> CurrentSongQuery {
+    let session_id = Some(runtime.session_id().to_string());
     let Some(current) = state.get("current").filter(|value| !value.is_null()) else {
-        return CurrentSongQuery::empty();
+        return CurrentSongQuery {
+            session_id,
+            ..CurrentSongQuery::empty()
+        };
     };
     if current.get("kind").and_then(Value::as_str) != Some("song") {
-        return CurrentSongQuery::empty();
+        return CurrentSongQuery {
+            session_id,
+            ..CurrentSongQuery::empty()
+        };
     }
     let item_id = current
         .get("itemId")
@@ -675,6 +765,7 @@ fn build_current_query(runtime: &CoreRuntime, state: &Value) -> CurrentSongQuery
             let query = bound_query(song, title, None);
             return CurrentSongQuery {
                 query,
+                session_id: session_id.clone(),
                 item_id,
                 raw_song_id: Some(song_id),
                 credit_artist,
@@ -693,6 +784,7 @@ fn build_current_query(runtime: &CoreRuntime, state: &Value) -> CurrentSongQuery
                 artist: credit_artist.clone(),
                 ..SongQuery::default()
             },
+            session_id: session_id.clone(),
             item_id,
             raw_song_id: Some(song_id),
             credit_artist,
@@ -722,6 +814,7 @@ fn build_current_query(runtime: &CoreRuntime, state: &Value) -> CurrentSongQuery
                 artist: credit_artist.clone(),
                 ..SongQuery::default()
             },
+            session_id: session_id.clone(),
             item_id,
             raw_song_id: None,
             credit_artist,
@@ -751,6 +844,7 @@ fn build_current_query(runtime: &CoreRuntime, state: &Value) -> CurrentSongQuery
                 let query = bound_query(song, current_title, Some(credit.to_string()));
                 return CurrentSongQuery {
                     query,
+                    session_id: session_id.clone(),
                     item_id,
                     raw_song_id: None,
                     credit_artist,
@@ -770,6 +864,7 @@ fn build_current_query(runtime: &CoreRuntime, state: &Value) -> CurrentSongQuery
                 artist: credit_artist.clone(),
                 ..SongQuery::default()
             },
+            session_id: session_id.clone(),
             item_id,
             raw_song_id: None,
             credit_artist,
@@ -787,6 +882,7 @@ fn build_current_query(runtime: &CoreRuntime, state: &Value) -> CurrentSongQuery
     if song_artist(song).is_some() {
         return CurrentSongQuery {
             query: bound_query(song, current_title, None),
+            session_id: session_id.clone(),
             item_id,
             raw_song_id: None,
             credit_artist,
@@ -802,6 +898,7 @@ fn build_current_query(runtime: &CoreRuntime, state: &Value) -> CurrentSongQuery
     if let Some(credit) = credit_artist.clone() {
         return CurrentSongQuery {
             query: bound_query(song, current_title, Some(credit)),
+            session_id: session_id.clone(),
             item_id,
             raw_song_id: None,
             credit_artist,
@@ -816,6 +913,7 @@ fn build_current_query(runtime: &CoreRuntime, state: &Value) -> CurrentSongQuery
     }
     CurrentSongQuery {
         query: bound_query(song, current_title, None),
+        session_id,
         item_id,
         raw_song_id: None,
         credit_artist,
@@ -854,6 +952,7 @@ fn apply_candidate_selection(
         .collect::<Vec<_>>();
     Ok(CurrentSongQuery {
         query: bound_query(song, current.query.title, current.credit_artist.clone()),
+        session_id: current.session_id,
         item_id: current.item_id,
         raw_song_id: None,
         credit_artist: current.credit_artist,
@@ -917,6 +1016,7 @@ fn binding_json(current: &CurrentSongQuery) -> Value {
         .collect::<Vec<_>>();
     json!({
         "status": current.binding,
+        "sessionId": current.session_id.clone(),
         "rawSongId": current.raw_song_id.clone(),
         "songId": current.bound_song_id.clone(),
         "inferred": current.inferred,
@@ -1102,11 +1202,17 @@ fn source_json(current: &CurrentSongQuery, lookup: &LyricsLookup) -> Value {
     })
 }
 
+#[derive(Default)]
+struct CurrentResponseWriteback {
+    binding_saved: bool,
+    metadata_saved: bool,
+    metadata_warning: Option<String>,
+}
+
 fn current_response(
     current: &CurrentSongQuery,
     lookup: LyricsLookup,
-    metadata_saved: bool,
-    metadata_warning: Option<String>,
+    writeback: CurrentResponseWriteback,
     revision: u64,
     library_revision: u64,
     lyrics_revision: u64,
@@ -1115,12 +1221,14 @@ fn current_response(
     let mut body = json!({
         "ok": true,
         "lookup": lookup,
-        "metadataSaved": metadata_saved,
+        "bindingSaved": writeback.binding_saved,
+        "metadataSaved": writeback.metadata_saved,
         "binding": binding_json(current),
         "source": source,
         "fixture": false,
         "preview": false,
         "song": {
+            "sessionId": current.session_id.clone(),
             "itemId": current.item_id.clone(),
             "songId": current.bound_song_id.clone(),
             "rawSongId": current.raw_song_id.clone(),
@@ -1133,7 +1241,7 @@ fn current_response(
         "libraryRevision": library_revision,
         "lyricsRevision": lyrics_revision,
     });
-    if let Some(warning) = metadata_warning {
+    if let Some(warning) = writeback.metadata_warning {
         if let Some(object) = body.as_object_mut() {
             object.insert("metadataWarning".to_string(), Value::String(warning));
         }
@@ -1246,6 +1354,15 @@ fn validate_resolve_request(
             ));
         }
     }
+    if let Some(session_id) = trimmed_option(request.session_id.as_deref()) {
+        if snapshot.current.session_id.as_deref() != Some(session_id) {
+            return Err(ResolveError::new(
+                StatusCode::CONFLICT,
+                "stale_current",
+                "the current session has changed",
+            ));
+        }
+    }
     if let Some(song_id) = trimmed_option(request.song_id.as_deref()) {
         if snapshot.current.bound_song_id.as_deref() != Some(song_id) {
             return Err(ResolveError::new(
@@ -1289,6 +1406,7 @@ fn validate_resolve_request(
 
 fn resolve_fingerprint(request: &ResolveRequest, legacy: bool) -> String {
     let canonical = json!([
+        trimmed_option(request.session_id.as_deref()),
         trimmed_option(request.item_id.as_deref()),
         trimmed_option(request.song_id.as_deref()),
         trimmed_option(request.candidate_song_id.as_deref()),
@@ -1370,13 +1488,17 @@ async fn execute_resolve(
             ),
         );
     }
+    let candidate_song_id =
+        trimmed_option(request.candidate_song_id.as_deref()).map(str::to_string);
     if snapshot.current.query.title.trim().is_empty() {
-        let lyrics_revision = context
-            .local_lyrics
-            .item_revision(snapshot.current.item_id.as_deref());
+        let lyrics_revision = context.local_lyrics.item_revision(
+            snapshot.current.session_id.as_deref(),
+            snapshot.current.item_id.as_deref(),
+        );
         let mut body = json!({
             "ok": true,
             "lookup": null,
+            "bindingSaved": false,
             "metadataSaved": false,
             "binding": binding_json(&snapshot.current),
             "song": null,
@@ -1393,8 +1515,19 @@ async fn execute_resolve(
     let now = now_ms();
     let mut runtime = context.runtime.lock().await;
     let parts = runtime.view_parts(now);
+    if snapshot.current.session_id.as_deref() != Some(runtime.session_id()) {
+        return ResolveOutcome::new(
+            StatusCode::CONFLICT,
+            error_body(
+                "stale_current",
+                Some("the current session changed during provider lookup".to_string()),
+                parts.revision,
+                parts.library_revision,
+            ),
+        );
+    }
     let latest = build_current_query(&runtime, &parts.state);
-    let latest = match trimmed_option(request.candidate_song_id.as_deref()) {
+    let latest = match candidate_song_id.as_deref() {
         Some(candidate) => match apply_candidate_selection(&runtime, latest, candidate) {
             Ok(selected) => selected,
             Err(_) => {
@@ -1411,7 +1544,8 @@ async fn execute_resolve(
         },
         None => latest,
     };
-    if latest.item_id != snapshot.current.item_id
+    if latest.session_id != snapshot.current.session_id
+        || latest.item_id != snapshot.current.item_id
         || latest.raw_song_id != snapshot.current.raw_song_id
         || latest.bound_song_id != snapshot.current.bound_song_id
     {
@@ -1437,20 +1571,86 @@ async fn execute_resolve(
         );
     }
 
+    let mut binding_saved = false;
+    if let Some(candidate) = candidate_song_id.as_deref() {
+        match runtime.bind_queue_item_song(
+            zhouzhou_application::QueueBindingResolution {
+                session_id: snapshot.current.session_id.as_deref().unwrap_or(""),
+                item_id: snapshot.current.item_id.as_deref().unwrap_or(""),
+                song_id: candidate,
+                expected_revision: Some(snapshot.revision),
+            },
+            now,
+        ) {
+            Ok(changed) => binding_saved = changed,
+            Err(error) => {
+                let (status, code, message) = match error.as_str() {
+                    "stale-session" | "stale-item" => (
+                        StatusCode::CONFLICT,
+                        "stale_current",
+                        "the current queue item or session changed before binding".to_string(),
+                    ),
+                    "stale-revision" => (
+                        StatusCode::CONFLICT,
+                        "stale_revision",
+                        "state changed before binding".to_string(),
+                    ),
+                    "explicit-song-id" => (
+                        StatusCode::CONFLICT,
+                        "stale_current",
+                        "the queue item already has an explicit songId".to_string(),
+                    ),
+                    "candidate-not-found" | "invalid-binding" | "no-current-song" => (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "candidate_not_found",
+                        "the selected candidate is no longer available".to_string(),
+                    ),
+                    _ => (StatusCode::SERVICE_UNAVAILABLE, "persistence_failed", error),
+                };
+                let revision = runtime.revision();
+                let library_revision = runtime.library_revision();
+                drop(runtime);
+                return ResolveOutcome::new(
+                    status,
+                    error_body(code, Some(message), revision, library_revision),
+                );
+            }
+        }
+    }
+
+    let mut metadata_warning: Option<String> = None;
+    if let Some(candidate) = candidate_song_id.as_deref() {
+        if snapshot.current.raw_song_id.is_none() {
+            if let Err(error) = context.local_lyrics.migrate_unbound_to_song(
+                snapshot.current.session_id.as_deref().unwrap_or(""),
+                snapshot.current.item_id.as_deref().unwrap_or(""),
+                &snapshot.current.query.title,
+                candidate,
+            ) {
+                metadata_warning = Some(format!("local-lyrics-rebind-failed: {}", error.message()));
+            }
+        }
+    }
+
     let mut failure: Option<(StatusCode, &'static str, String)> = None;
-    let (metadata_saved, metadata_warning) = if let Some(reason) = latest.writeback_block {
-        (false, Some(reason.to_string()))
+    let metadata_saved = if let Some(reason) = latest.writeback_block {
+        metadata_warning = Some(match metadata_warning.take() {
+            Some(existing) => format!("{existing}; {reason}"),
+            None => reason.to_string(),
+        });
+        false
     } else if !writeback.has_metadata {
-        (false, None)
+        false
     } else {
         let transaction = runtime.library_tx_snapshot();
+        let expected_metadata_revision = runtime.revision();
         match runtime.apply_metadata_resolution(
             zhouzhou_application::MetadataResolution {
-                song_id: snapshot.current.bound_song_id.as_deref(),
-                item_id: snapshot.current.item_id.as_deref(),
-                expected_revision: Some(snapshot.revision),
+                song_id: latest.bound_song_id.as_deref(),
+                item_id: latest.item_id.as_deref(),
+                expected_revision: Some(expected_metadata_revision),
                 title: &snapshot.current.query.title,
-                expected_artist: snapshot.current.query.artist.as_deref(),
+                expected_artist: latest.query.artist.as_deref(),
                 artist: writeback.artist.as_deref(),
                 duration_ms: writeback.duration_ms,
                 duration_source: Some(writeback.duration_source.as_str()),
@@ -1459,20 +1659,30 @@ async fn execute_resolve(
             },
             now,
         ) {
-            Ok(changed) => (changed, None),
+            Ok(changed) => changed,
             Err(error) => {
                 runtime.library_tx_restore(transaction);
-                failure = Some(match error.as_str() {
-                    "stale-revision" => (StatusCode::CONFLICT, "stale_revision", error),
-                    "stale-item" => (StatusCode::CONFLICT, "stale_current", error),
-                    _ => (StatusCode::SERVICE_UNAVAILABLE, "persistence_failed", error),
-                });
-                (false, None)
+                if binding_saved {
+                    metadata_warning = Some(format!("metadata-writeback-failed: {error}"));
+                } else {
+                    failure = Some(match error.as_str() {
+                        "stale-revision" => (StatusCode::CONFLICT, "stale_revision", error),
+                        "stale-item" => (StatusCode::CONFLICT, "stale_current", error),
+                        _ => (StatusCode::SERVICE_UNAVAILABLE, "persistence_failed", error),
+                    });
+                }
+                false
             }
         }
     };
-    let revision = runtime.revision();
-    let library_revision = runtime.library_revision();
+    let final_parts = runtime.view_parts(now);
+    let response_current = if candidate_song_id.is_some() {
+        build_current_query(&runtime, &final_parts.state)
+    } else {
+        latest
+    };
+    let revision = final_parts.revision;
+    let library_revision = final_parts.library_revision;
     drop(runtime);
 
     if let Some((status, code, message)) = failure {
@@ -1481,14 +1691,34 @@ async fn execute_resolve(
             error_body(code, Some(message), revision, library_revision),
         );
     }
-    let lyrics_revision = context
-        .local_lyrics
-        .item_revision(snapshot.current.item_id.as_deref());
+    let lookup = if binding_saved {
+        match context.local_lyrics.find(&response_current) {
+            Some(entry) => local_lookup(&response_current, &entry),
+            None if candidate_song_id.is_none()
+                && lookup
+                    .lyrics
+                    .as_ref()
+                    .is_some_and(|document| document.provider == "local-import") =>
+            {
+                lookup_for_current(context, &response_current).await
+            }
+            None => lookup,
+        }
+    } else {
+        lookup
+    };
+    let lyrics_revision = context.local_lyrics.item_revision(
+        response_current.session_id.as_deref(),
+        response_current.item_id.as_deref(),
+    );
     let mut body = current_response(
-        &snapshot.current,
+        &response_current,
         lookup,
-        metadata_saved,
-        metadata_warning,
+        CurrentResponseWriteback {
+            binding_saved,
+            metadata_saved,
+            metadata_warning,
+        },
         revision,
         library_revision,
         lyrics_revision,
@@ -1546,13 +1776,15 @@ pub(crate) async fn lyrics_current(
         Ok(snapshot) => snapshot,
         Err((status, code, message)) => return reject(&context, status, code, message).await,
     };
-    let mut lyrics_revision = context
-        .local_lyrics
-        .item_revision(snapshot.current.item_id.as_deref());
+    let mut lyrics_revision = context.local_lyrics.item_revision(
+        snapshot.current.session_id.as_deref(),
+        snapshot.current.item_id.as_deref(),
+    );
     if snapshot.current.query.title.trim().is_empty() {
         return Json(json!({
             "ok": true,
             "lookup": null,
+            "bindingSaved": false,
             "metadataSaved": false,
             "binding": binding_json(&snapshot.current),
             "source": {
@@ -1593,7 +1825,8 @@ pub(crate) async fn lyrics_current(
                 .await
             }
         };
-        if latest.current.item_id != snapshot.current.item_id
+        if latest.current.session_id != snapshot.current.session_id
+            || latest.current.item_id != snapshot.current.item_id
             || latest.current.raw_song_id != snapshot.current.raw_song_id
             || latest.current.bound_song_id != snapshot.current.bound_song_id
         {
@@ -1609,9 +1842,10 @@ pub(crate) async fn lyrics_current(
         // flight. The local user import always wins over a stale provider
         // result, and the response must carry the newest revision so OBS can
         // refresh without waiting for another state change.
-        let latest_lyrics_revision = context
-            .local_lyrics
-            .item_revision(snapshot.current.item_id.as_deref());
+        let latest_lyrics_revision = context.local_lyrics.item_revision(
+            snapshot.current.session_id.as_deref(),
+            snapshot.current.item_id.as_deref(),
+        );
         if latest_lyrics_revision != lyrics_revision {
             if let Some(entry) = context.local_lyrics.find(&snapshot.current) {
                 lookup = local_lookup(&snapshot.current, &entry);
@@ -1622,8 +1856,7 @@ pub(crate) async fn lyrics_current(
     Json(current_response(
         &snapshot.current,
         lookup,
-        false,
-        None,
+        CurrentResponseWriteback::default(),
         snapshot.revision,
         snapshot.library_revision,
         lyrics_revision,
@@ -1704,6 +1937,48 @@ pub(crate) async fn lyrics_current_resolve(
             "explicit resolve requests require idempotencyKey or Idempotency-Key",
         )
         .await;
+    }
+    if !legacy {
+        if trimmed_option(request.session_id.as_deref()).is_none() {
+            return reject(
+                &context,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "session_id_required",
+                "explicit resolve requests require the captured sessionId",
+            )
+            .await;
+        }
+        if trimmed_option(request.item_id.as_deref()).is_none() {
+            return reject(
+                &context,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "item_id_required",
+                "explicit resolve requests require the captured itemId",
+            )
+            .await;
+        }
+        if request.expected_revision.is_none() {
+            return reject(
+                &context,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "expected_revision_required",
+                "explicit resolve requests require the captured expectedRevision",
+            )
+            .await;
+        }
+        if request
+            .candidate_song_id
+            .as_deref()
+            .is_some_and(|candidate| candidate.trim().is_empty())
+        {
+            return reject(
+                &context,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "candidate_not_found",
+                "candidateSongId must not be empty",
+            )
+            .await;
+        }
     }
 
     let Some(key) = key else {
@@ -1817,6 +2092,7 @@ pub(crate) async fn lyrics_sources() -> Response {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LyricsImportRequest {
+    session_id: Option<String>,
     item_id: Option<String>,
     song_id: Option<String>,
     title: Option<String>,
@@ -1940,6 +2216,23 @@ fn validate_import_identity(
             "没有可绑定歌词的当前歌曲",
         ));
     }
+    match trimmed_option(request.session_id.as_deref()) {
+        Some(requested) if current.session_id.as_deref() == Some(requested) => {}
+        Some(_) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "stale_current",
+                "当前场次已切换，请刷新后再导入",
+            ))
+        }
+        None => {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "session_id_required",
+                "导入歌词必须携带当前场次的 sessionId",
+            ))
+        }
+    }
     if let Some(item_id) = current.item_id.as_deref() {
         match trimmed_option(request.item_id.as_deref()) {
             Some(requested) if requested == item_id => {}
@@ -2053,6 +2346,7 @@ pub(crate) async fn lyrics_import(State(context): State<ServerContext>, body: By
     };
     let filename = sanitized_filename(request.filename.as_deref());
     let entry = LocalLyricsEntry {
+        session_id: current.session_id.clone().unwrap_or_default(),
         item_id: current.item_id.clone().unwrap_or_default(),
         song_id: current.bound_song_id.clone(),
         title: current.query.title.clone(),
@@ -2077,7 +2371,8 @@ pub(crate) async fn lyrics_import(State(context): State<ServerContext>, body: By
         let runtime = context.runtime.lock().await;
         let latest_parts = runtime.view_parts(now_ms());
         let latest = build_current_query(&runtime, &latest_parts.state);
-        if latest.item_id != current.item_id
+        if latest.session_id != current.session_id
+            || latest.item_id != current.item_id
             || latest.raw_song_id != current.raw_song_id
             || latest_parts.revision != parts_revision
         {
@@ -2100,6 +2395,7 @@ pub(crate) async fn lyrics_import(State(context): State<ServerContext>, body: By
             Ok(Err(error)) => {
                 let status = match error {
                     LocalSaveError::LimitExceeded { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+                    LocalSaveError::Unscoped => StatusCode::UNPROCESSABLE_ENTITY,
                     LocalSaveError::Unreadable(_) => StatusCode::SERVICE_UNAVAILABLE,
                     LocalSaveError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 };
@@ -2132,7 +2428,9 @@ pub(crate) async fn lyrics_import(State(context): State<ServerContext>, body: By
         (
             latest_parts.revision,
             latest_parts.library_revision,
-            latest.item_id != current.item_id || latest.raw_song_id != current.raw_song_id,
+            latest.session_id != current.session_id
+                || latest.item_id != current.item_id
+                || latest.raw_song_id != current.raw_song_id,
         )
     };
     if current_changed {
@@ -2166,6 +2464,7 @@ pub(crate) async fn lyrics_import(State(context): State<ServerContext>, body: By
             "timed": timed,
             "filename": filename,
             "song": {
+                "sessionId": current.session_id,
                 "itemId": current.item_id,
                 "songId": current.bound_song_id,
                 "rawSongId": current.raw_song_id,
@@ -2325,6 +2624,7 @@ fn preview_response(
 ) -> Value {
     let current = CurrentSongQuery {
         query: lookup.query.clone(),
+        session_id: None,
         item_id: Some(format!("preview-{mode}")),
         raw_song_id: None,
         credit_artist: None,
@@ -2347,6 +2647,7 @@ fn preview_response(
         "preview": true,
         "previewMode": mode,
         "song": {
+            "sessionId": null,
             "itemId": format!("preview-{mode}"),
             "songId": null,
             "rawSongId": null,
@@ -2487,6 +2788,7 @@ mod tests {
 
     fn store_entry(item_id: &str, text: &str) -> LocalLyricsEntry {
         LocalLyricsEntry {
+            session_id: "sess-1".to_string(),
             item_id: item_id.to_string(),
             song_id: None,
             title: format!("虚构存储曲-{item_id}"),
@@ -2520,7 +2822,7 @@ mod tests {
         let store = LocalLyricsStore::new(dir.path());
         let large_text = "虚".repeat(86_000);
         let initial = LocalLyricsFile {
-            version: 2,
+            version: 3,
             revision: 32,
             entries: (0..32)
                 .map(|index| {
@@ -2569,7 +2871,10 @@ mod tests {
             .find(|entry| entry.item_id == "new-item")
             .unwrap();
         assert_eq!(newest.revision, 33);
-        assert_eq!(restarted.item_revision(Some("new-item")), 33);
+        assert_eq!(
+            restarted.item_revision(Some("sess-1"), Some("new-item")),
+            33
+        );
         assert_eq!(restarted.global_revision(), 33);
     }
 
@@ -2613,5 +2918,197 @@ mod tests {
         let backup_only = store.load();
         assert_eq!(backup_only.status, "backup");
         assert_eq!(backup_only.entries.len(), 1);
+    }
+
+    fn current_query(
+        session_id: &str,
+        item_id: &str,
+        title: &str,
+        bound_song_id: Option<&str>,
+    ) -> CurrentSongQuery {
+        CurrentSongQuery {
+            query: SongQuery {
+                title: title.to_string(),
+                ..SongQuery::default()
+            },
+            session_id: Some(session_id.to_string()),
+            item_id: Some(item_id.to_string()),
+            raw_song_id: None,
+            credit_artist: None,
+            bound_song_id: bound_song_id.map(str::to_string),
+            binding: "unbound",
+            inferred: false,
+            selected_candidate: None,
+            candidates: Vec::new(),
+            blocked_lookup: None,
+            writeback_block: None,
+        }
+    }
+
+    fn stored_line_text(entry: &LocalLyricsEntry) -> &str {
+        entry.document.lines[0].text.as_str()
+    }
+
+    #[test]
+    fn local_store_scopes_q1_per_session_and_never_attaches_legacy_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalLyricsStore::new(dir.path());
+        let legacy = json!({
+            "version": 2,
+            "revision": 1,
+            "entries": [{
+                "itemId": "q_1",
+                "songId": null,
+                "title": "同名虚构曲",
+                "artist": "虚构歌手",
+                "filename": "legacy.lrc",
+                "importedAtMs": 1000,
+                "revision": 1,
+                "document": {
+                    "provider": "local-import",
+                    "sourceUrl": "",
+                    "trackId": "",
+                    "format": "lrc",
+                    "wordSynced": false,
+                    "lines": [{
+                        "startMs": 0,
+                        "endMs": 1000,
+                        "text": "旧版歌词",
+                        "translation": null,
+                        "roman": null,
+                        "words": [],
+                        "agent": null
+                    }],
+                    "metadata": {}
+                }
+            }]
+        });
+        fs::write(store.path(), serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let loaded = store.load();
+        assert_eq!(loaded.status, "ok");
+        assert_eq!(loaded.entries.len(), 1);
+        assert!(loaded.entries[0].session_id.is_empty());
+        assert!(store
+            .find(&current_query("sess-A", "q_1", "同名虚构曲", None))
+            .is_none());
+        assert_eq!(
+            store.item_revision(Some("sess-A"), Some("q_1")),
+            0,
+            "legacy entries without a session must not count for a new session"
+        );
+
+        let mut a_entry = store_entry("q_1", "A 场次歌词");
+        a_entry.session_id = "sess-A".to_string();
+        a_entry.title = "同名虚构曲".to_string();
+        assert_eq!(store.save(a_entry).unwrap(), 2);
+        let found_a = store
+            .find(&current_query("sess-A", "q_1", "同名虚构曲", None))
+            .expect("session A should find its own q_1");
+        assert_eq!(stored_line_text(&found_a), "A 场次歌词");
+        assert!(store
+            .find(&current_query("sess-B", "q_1", "同名虚构曲", None))
+            .is_none());
+
+        let mut b_entry = store_entry("q_1", "B 场次歌词");
+        b_entry.session_id = "sess-B".to_string();
+        b_entry.title = "同名虚构曲".to_string();
+        assert_eq!(store.save(b_entry).unwrap(), 3);
+
+        let restarted = LocalLyricsStore::new(dir.path());
+        let found_a = restarted
+            .find(&current_query("sess-A", "q_1", "同名虚构曲", None))
+            .expect("session A must survive session B and restart");
+        let found_b = restarted
+            .find(&current_query("sess-B", "q_1", "同名虚构曲", None))
+            .expect("session B must find its own q_1");
+        assert_eq!(stored_line_text(&found_a), "A 场次歌词");
+        assert_eq!(stored_line_text(&found_b), "B 场次歌词");
+        assert_eq!(restarted.item_revision(Some("sess-A"), Some("q_1")), 2);
+        assert_eq!(restarted.item_revision(Some("sess-B"), Some("q_1")), 3);
+        assert_eq!(restarted.item_revision(None, Some("q_1")), 0);
+
+        let after = restarted.load();
+        assert_eq!(after.entries.len(), 3);
+        let legacy_after = after
+            .entries
+            .iter()
+            .find(|entry| entry.session_id.is_empty())
+            .expect("legacy entry must be preserved without auto-attachment");
+        assert_eq!(stored_line_text(legacy_after), "旧版歌词");
+    }
+
+    #[test]
+    fn local_store_does_not_attach_unbound_import_to_explicitly_bound_song() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalLyricsStore::new(dir.path());
+        let mut entry = store_entry("q_1", "未绑定导入");
+        entry.session_id = "sess-A".to_string();
+        entry.title = "同名虚构曲".to_string();
+        entry.song_id = None;
+        store.save(entry).unwrap();
+
+        assert!(store
+            .find(&current_query("sess-A", "q_1", "同名虚构曲", None))
+            .is_some());
+        assert!(
+            store
+                .find(&current_query("sess-A", "q_1", "同名虚构曲", Some("lib-A")))
+                .is_none(),
+            "an import saved without a songId must not silently attach after explicit binding"
+        );
+    }
+
+    #[test]
+    fn local_store_candidate_preview_reads_unbound_import_and_binding_migrates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalLyricsStore::new(dir.path());
+        let mut entry = store_entry("q_1", "候选绑定前原创歌词");
+        entry.session_id = "sess-A".to_string();
+        entry.title = "同名虚构曲".to_string();
+        entry.song_id = None;
+        store.save(entry).unwrap();
+
+        let mut preview = current_query("sess-A", "q_1", "同名虚构曲", Some("lib-B"));
+        preview.binding = "selected_candidate";
+        preview.selected_candidate = Some("lib-B".to_string());
+        assert!(store.find(&preview).is_some());
+        assert_eq!(
+            store.load().entries[0].song_id,
+            None,
+            "candidate preview must stay read-only"
+        );
+        assert!(store
+            .find(&current_query("sess-A", "q_1", "同名虚构曲", Some("lib-B")))
+            .is_none());
+
+        assert!(!store
+            .migrate_unbound_to_song("sess-B", "q_1", "同名虚构曲", "lib-B")
+            .unwrap());
+        assert_eq!(store.load().entries[0].song_id, None);
+        assert!(store
+            .migrate_unbound_to_song("sess-A", "q_1", "同名虚构曲", "lib-B")
+            .unwrap());
+        assert!(store
+            .find(&current_query("sess-A", "q_1", "同名虚构曲", Some("lib-A")))
+            .is_none());
+        assert!(store
+            .find(&current_query("sess-A", "q_1", "同名虚构曲", Some("lib-B")))
+            .is_some());
+        assert_eq!(store.load().entries[0].song_id.as_deref(), Some("lib-B"));
+        assert_eq!(store.item_revision(Some("sess-A"), Some("q_1")), 2);
+        assert!(!store
+            .migrate_unbound_to_song("sess-A", "q_1", "同名虚构曲", "lib-A")
+            .unwrap());
+    }
+
+    #[test]
+    fn local_store_rejects_entries_without_session_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalLyricsStore::new(dir.path());
+        let mut entry = store_entry("q_1", "无场次");
+        entry.session_id.clear();
+        assert!(matches!(store.save(entry), Err(LocalSaveError::Unscoped)));
+        assert_eq!(store.global_revision(), 0);
     }
 }

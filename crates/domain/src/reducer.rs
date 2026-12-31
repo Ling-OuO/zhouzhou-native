@@ -462,6 +462,19 @@ pub fn apply_event(state: &mut State, event: &StoredEvent) {
                 state.queue.insert(target, item);
             }
         }
+        "queue_bind_song" => {
+            let item_id = js::string(field(p, "itemId"));
+            if let Some(song_id) = normalized_song_id(field(p, "songId")) {
+                if let Some(item) = state
+                    .queue
+                    .iter_mut()
+                    .chain(state.suspended.iter_mut())
+                    .find(|item| item.item_id == item_id)
+                {
+                    item.song_id = Some(song_id);
+                }
+            }
+        }
         "song_start" => {
             if state.status != Status::Break
                 && state.status != Status::Singing

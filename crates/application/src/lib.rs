@@ -15,7 +15,9 @@ use zhouzhou_domain::{
 
 mod metadata;
 mod playback;
+mod queue_binding;
 pub use metadata::MetadataResolution;
+pub use queue_binding::QueueBindingResolution;
 pub mod library_tx;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -120,6 +122,7 @@ pub struct ServerEvent {
 
 #[derive(Clone)]
 pub struct ViewParts {
+    pub session_id: String,
     pub state: Arc<Value>,
     pub timers: Value,
     pub playback: Value,
@@ -143,6 +146,7 @@ struct ViewRef<'a> {
     render: ViewRenderRef<'a>,
     revision: u64,
     server_time: i64,
+    session_id: &'a str,
     state: &'a Value,
     state_revision: u64,
     timers: &'a Value,
@@ -1685,6 +1689,12 @@ impl CoreRuntime {
     }
 
     pub fn emit_lyrics_update(&self, data: Value) {
+        let mut data = data;
+        if let Some(object) = data.as_object_mut() {
+            object
+                .entry("sessionId".to_string())
+                .or_insert_with(|| Value::String(self.session_id.clone()));
+        }
         self.emit("lyrics", data);
     }
 
@@ -1989,6 +1999,7 @@ impl CoreRuntime {
         let walkman = self.walkman_scene_arc(layout, &state_value);
         let workflow = self.workflow_value_arc(now);
         ViewParts {
+            session_id: self.session_id.clone(),
             state: state_value,
             timers,
             playback,
@@ -2018,6 +2029,7 @@ impl CoreRuntime {
         view.insert("revision".to_string(), json!(parts.revision));
         view.insert("libraryRevision".to_string(), json!(parts.library_revision));
         view.insert("serverTime".to_string(), json!(parts.server_time));
+        view.insert("sessionId".to_string(), Value::String(parts.session_id));
         view.insert("stateRevision".to_string(), json!(parts.state_revision));
         Value::Object(view)
     }
@@ -2034,6 +2046,7 @@ impl CoreRuntime {
             },
             revision: parts.revision,
             server_time: parts.server_time,
+            session_id: &parts.session_id,
             state: &parts.state,
             state_revision: parts.state_revision,
             timers: &parts.timers,

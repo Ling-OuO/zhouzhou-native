@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use reqwest::header::{ACCEPT, REFERER};
+use reqwest::header::{HeaderMap, ACCEPT, REFERER, RETRY_AFTER};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -62,6 +62,7 @@ pub struct ProviderConfig {
     pub retry_max_attempts: usize,
     pub retry_base_delay: Duration,
     pub retry_max_delay: Duration,
+    pub retry_jitter: Duration,
     pub cache_ttl: Duration,
     pub miss_cache_ttl: Duration,
     pub cache_capacity: usize,
@@ -83,6 +84,7 @@ impl Default for ProviderConfig {
             retry_max_attempts: 3,
             retry_base_delay: Duration::from_millis(200),
             retry_max_delay: Duration::from_secs(2),
+            retry_jitter: Duration::from_millis(100),
             cache_ttl: Duration::from_secs(6 * 60 * 60),
             miss_cache_ttl: Duration::from_secs(30 * 60),
             cache_capacity: 256,
@@ -157,7 +159,9 @@ impl ProviderError {
     fn is_retryable(&self) -> bool {
         match self {
             Self::Timeout | Self::RateLimited | Self::Unavailable(_) => true,
-            Self::Http(code) => *code == 408 || *code == 429 || (500..=599).contains(code),
+            Self::Http(code) => {
+                *code == 408 || *code == 425 || *code == 429 || (500..=599).contains(code)
+            }
             Self::NotFound | Self::Invalid(_) => false,
         }
     }
@@ -277,6 +281,11 @@ struct FetchOptions<'a> {
     deadline: Instant,
     stage: &'a str,
     provider: &'a str,
+}
+
+struct FetchFailure {
+    error: ProviderError,
+    retry_after: Option<Duration>,
 }
 
 pub struct ResolvedLyricsProvider {
@@ -869,12 +878,23 @@ impl ResolvedLyricsProvider {
                 .await
             {
                 Ok(bytes) => return Ok(bytes),
-                Err(error) => {
-                    let delay = retry_delay(
-                        self.config.retry_base_delay,
-                        self.config.retry_max_delay,
-                        attempt_number,
-                    );
+                Err(failure) => {
+                    let error = failure.error;
+                    let delay = if let Some(retry_after) = failure.retry_after {
+                        retry_after.min(
+                            self.config
+                                .retry_max_delay
+                                .max(self.config.retry_base_delay),
+                        )
+                    } else {
+                        retry_delay_with_jitter(
+                            self.config.retry_base_delay,
+                            self.config.retry_max_delay,
+                            attempt_number,
+                            self.config.retry_jitter,
+                            retry_seed(url, attempt_number),
+                        )
+                    };
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if error.is_retryable() && attempt_number < max_attempts && remaining > delay {
                         attempts.push(attempt(
@@ -906,7 +926,7 @@ impl ResolvedLyricsProvider {
         accept_json: bool,
         referer: Option<&str>,
         timeout: Duration,
-    ) -> Result<Vec<u8>, ProviderError> {
+    ) -> Result<Vec<u8>, FetchFailure> {
         let mut request = self.client.get(url).timeout(timeout).header(
             ACCEPT,
             if accept_json {
@@ -918,29 +938,54 @@ impl ResolvedLyricsProvider {
         if let Some(referer) = referer {
             request = request.header(REFERER, referer);
         }
-        let response = request.send().await.map_err(map_reqwest_error)?;
+        let response = request.send().await.map_err(|error| FetchFailure {
+            error: map_reqwest_error(error),
+            retry_after: None,
+        })?;
         let status = response.status();
+        let retry_after = parse_retry_after(response.headers());
         if status == StatusCode::NOT_FOUND {
-            return Err(ProviderError::NotFound);
+            return Err(FetchFailure {
+                error: ProviderError::NotFound,
+                retry_after: None,
+            });
         }
         if status == StatusCode::TOO_MANY_REQUESTS {
-            return Err(ProviderError::RateLimited);
+            return Err(FetchFailure {
+                error: ProviderError::RateLimited,
+                retry_after,
+            });
         }
         if status == StatusCode::REQUEST_TIMEOUT {
-            return Err(ProviderError::Timeout);
+            return Err(FetchFailure {
+                error: ProviderError::Timeout,
+                retry_after,
+            });
         }
         if !status.is_success() {
-            return Err(ProviderError::Http(status.as_u16()));
+            return Err(FetchFailure {
+                error: ProviderError::Http(status.as_u16()),
+                retry_after,
+            });
         }
         if response
             .content_length()
             .is_some_and(|length| length > self.config.max_response_bytes as u64)
         {
-            return Err(ProviderError::Invalid("响应体超过大小限制".to_string()));
+            return Err(FetchFailure {
+                error: ProviderError::Invalid("响应体超过大小限制".to_string()),
+                retry_after: None,
+            });
         }
-        let bytes = response.bytes().await.map_err(map_reqwest_error)?;
+        let bytes = response.bytes().await.map_err(|error| FetchFailure {
+            error: map_reqwest_error(error),
+            retry_after: None,
+        })?;
         if bytes.len() > self.config.max_response_bytes {
-            return Err(ProviderError::Invalid("响应体超过大小限制".to_string()));
+            return Err(FetchFailure {
+                error: ProviderError::Invalid("响应体超过大小限制".to_string()),
+                retry_after: None,
+            });
         }
         Ok(bytes.to_vec())
     }
@@ -1279,6 +1324,42 @@ fn retry_delay(base: Duration, max: Duration, failed_attempt: usize) -> Duration
     Duration::from_millis(base_ms.saturating_mul(multiplier).min(cap_ms))
 }
 
+fn retry_delay_with_jitter(
+    base: Duration,
+    max: Duration,
+    failed_attempt: usize,
+    jitter: Duration,
+    seed: u64,
+) -> Duration {
+    let delay = retry_delay(base, max, failed_attempt);
+    if jitter.is_zero() {
+        return delay;
+    }
+    let base_ms = base.as_millis().min(u64::MAX as u128) as u64;
+    let cap_ms = (max.as_millis().min(u64::MAX as u128) as u64).max(base_ms);
+    let delay_ms = delay.as_millis().min(u64::MAX as u128) as u64;
+    let jitter_ms = jitter.as_millis().min(u64::MAX as u128) as u64;
+    let extra_ms = seed % jitter_ms.saturating_add(1);
+    Duration::from_millis(delay_ms.saturating_add(extra_ms).min(cap_ms))
+}
+
+fn retry_seed(url: &str, failed_attempt: usize) -> u64 {
+    let url_hash = url.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let time_bits = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::from(duration.subsec_nanos()))
+        .unwrap_or(0);
+    url_hash ^ (failed_attempt as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ time_bits
+}
+
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    let seconds = value.parse::<u64>().ok()?;
+    Some(Duration::from_secs(seconds))
+}
+
 fn map_reqwest_error(error: reqwest::Error) -> ProviderError {
     if error.is_timeout() {
         ProviderError::Timeout
@@ -1329,14 +1410,41 @@ mod tests {
     }
 
     #[test]
+    fn retry_jitter_stays_bounded_and_retry_after_is_capped_by_caller() {
+        let base = Duration::from_millis(100);
+        let max = Duration::from_millis(250);
+        let jitter = Duration::from_millis(50);
+        assert_eq!(
+            retry_delay_with_jitter(base, max, 1, Duration::ZERO, 99),
+            Duration::from_millis(100)
+        );
+        let jittered = retry_delay_with_jitter(base, max, 2, jitter, 100);
+        assert!(jittered >= Duration::from_millis(200));
+        assert!(jittered <= max);
+        let capped = retry_delay_with_jitter(base, max, 10, jitter, 100);
+        assert_eq!(capped, max);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, reqwest::header::HeaderValue::from_static("3"));
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(3)));
+        headers.insert(
+            RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("not-a-number"),
+        );
+        assert_eq!(parse_retry_after(&headers), None);
+    }
+
+    #[test]
     fn retryable_errors_are_limited_to_transient_failures() {
         assert!(ProviderError::Timeout.is_retryable());
         assert!(ProviderError::RateLimited.is_retryable());
         assert!(ProviderError::Unavailable("network".to_string()).is_retryable());
         assert!(ProviderError::Http(503).is_retryable());
         assert!(ProviderError::Http(429).is_retryable());
+        assert!(ProviderError::Http(425).is_retryable());
         assert!(!ProviderError::NotFound.is_retryable());
         assert!(!ProviderError::Invalid("bad payload".to_string()).is_retryable());
         assert!(!ProviderError::Http(400).is_retryable());
+        assert!(!ProviderError::Http(422).is_retryable());
     }
 }

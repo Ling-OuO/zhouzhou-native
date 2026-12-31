@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -244,8 +245,11 @@ struct BuiltSession {
 }
 
 struct LibraryIndex {
+    by_id: HashMap<String, usize>,
     by_title: HashMap<String, usize>,
     by_alias: HashMap<String, usize>,
+    ambiguous_titles: HashSet<String>,
+    ambiguous_aliases: HashSet<String>,
 }
 
 struct CachedLibraryIndex {
@@ -1420,23 +1424,49 @@ fn normalize_title(value: &str) -> String {
 }
 
 fn build_library_index(library: &SongLibrary) -> LibraryIndex {
+    let mut by_id = HashMap::new();
     let mut by_title = HashMap::new();
     let mut by_alias = HashMap::new();
+    let mut ambiguous_titles = HashSet::new();
+    let mut ambiguous_aliases = HashSet::new();
     for (index, song) in library.songs.iter().enumerate() {
+        if !song.id.trim().is_empty() {
+            by_id.entry(song.id.clone()).or_insert(index);
+        }
         let title_key = normalize_title(&song.title);
         if !title_key.is_empty() {
-            by_title.entry(title_key).or_insert(index);
+            match by_title.entry(title_key) {
+                Entry::Occupied(entry) => {
+                    ambiguous_titles.insert(entry.key().clone());
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(index);
+                }
+            }
         }
         if !song.title.trim().is_empty() {
             for alias in song.aliases() {
                 let alias_key = normalize_title(alias);
                 if !alias_key.is_empty() {
-                    by_alias.entry(alias_key).or_insert(index);
+                    match by_alias.entry(alias_key) {
+                        Entry::Occupied(entry) => {
+                            ambiguous_aliases.insert(entry.key().clone());
+                        }
+                        Entry::Vacant(entry) => {
+                            entry.insert(index);
+                        }
+                    }
                 }
             }
         }
     }
-    LibraryIndex { by_title, by_alias }
+    LibraryIndex {
+        by_id,
+        by_title,
+        by_alias,
+        ambiguous_titles,
+        ambiguous_aliases,
+    }
 }
 
 fn local_midnight_ms(date: chrono::NaiveDate) -> Result<i64, String> {
@@ -2109,31 +2139,69 @@ impl CoreRuntime {
         if target.get("kind").and_then(Value::as_str) != Some("song") {
             return;
         }
-        let title = target
+        let has_song_id = target
+            .get("songId")
+            .and_then(Value::as_str)
+            .is_some_and(|song_id| !song_id.trim().is_empty());
+        let has_title = target
             .get("title")
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if title.is_empty() {
+            .is_some_and(|title| !title.trim().is_empty());
+        if !has_song_id && !has_title {
             return;
         }
         let index = self.library_index();
         self.inject_credit_with_index(target, &index);
     }
 
-    fn inject_credit_with_index(&self, target: &mut Value, index: &LibraryIndex) {
+    fn inject_credit_with_index(&self, target: &mut Value, library_index: &LibraryIndex) {
         if target.get("kind").and_then(Value::as_str) != Some("song") {
             return;
         }
+        let song_id = target
+            .get("songId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|song_id| !song_id.is_empty())
+            .map(str::to_string);
         let title = target
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or("")
+            .trim()
             .to_string();
-        if title.is_empty() {
+        if song_id.is_none() && title.is_empty() {
             return;
         }
-        let Some(song) = self.library_song_with_index(index, &title) else {
+        let song = if let Some(song_id) = song_id.as_deref() {
+            library_index
+                .by_id
+                .get(song_id)
+                .and_then(|index| self.library.songs.get(*index))
+        } else {
+            let normalized = normalize_title(&title);
+            if normalized.is_empty() {
+                return;
+            }
+            let (index, ambiguous) = if let Some(index) = library_index.by_title.get(&normalized) {
+                (
+                    Some(*index),
+                    library_index.ambiguous_titles.contains(&normalized),
+                )
+            } else if let Some(index) = library_index.by_alias.get(&normalized) {
+                (
+                    Some(*index),
+                    library_index.ambiguous_aliases.contains(&normalized),
+                )
+            } else {
+                (None, false)
+            };
+            if ambiguous {
+                return;
+            }
+            index.and_then(|index| self.library.songs.get(index))
+        };
+        let Some(song) = song else {
             return;
         };
         let artist = song
@@ -3873,6 +3941,33 @@ mod tests {
         assert_eq!(runtime.state().queue[0].title, "晴天");
         runtime.new_session(5_000).unwrap();
         assert!(runtime.state().queue.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_same_title_does_not_inject_first_song_credit() {
+        let mut runtime = runtime_with_library(SongLibrary {
+            songs: vec![
+                Song {
+                    id: "s1".to_string(),
+                    title: "晴天".to_string(),
+                    tags: Vec::new(),
+                    extra: json!({"artist": "周杰伦"}).as_object().unwrap().clone(),
+                },
+                Song {
+                    id: "s2".to_string(),
+                    title: "晴天".to_string(),
+                    tags: Vec::new(),
+                    extra: json!({"artist": "RyaVocal"}).as_object().unwrap().clone(),
+                },
+            ],
+            extra: Map::new(),
+        });
+        runtime
+            .perform_action("addSong", json!({"value": "晴天"}), 2_000)
+            .unwrap();
+        let view = runtime.view(2_500);
+        assert!(view["state"]["current"].get("credit").is_none());
+        assert!(view["state"]["queue"][0].get("credit").is_none());
     }
 
     #[test]

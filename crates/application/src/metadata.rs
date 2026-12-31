@@ -171,6 +171,23 @@ impl CoreRuntime {
                 .filter(|song| song.id == song_id)
                 .collect();
         }
+        self.matching_song_indices(title, expected_artist)
+            .into_iter()
+            .filter_map(|index| self.library.songs.get(index))
+            .collect()
+    }
+
+    fn title_candidate_indices(&self, normalized: &str) -> Vec<usize> {
+        self.library
+            .songs
+            .iter()
+            .enumerate()
+            .filter(|(_, song)| title_matches(song, normalized))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn matching_song_indices(&self, title: &str, expected_artist: Option<&str>) -> Vec<usize> {
         let normalized = normalize_title(title);
         if normalized.is_empty() {
             return Vec::new();
@@ -181,15 +198,20 @@ impl CoreRuntime {
         else {
             return Vec::new();
         };
-        self.library
-            .songs
-            .iter()
-            .filter(|song| {
-                if !title_matches(song, &normalized) {
-                    return false;
-                }
-                let candidate_artist = song_artist(song);
-                candidate_artist.is_empty() || artist_matches(expected_artist, candidate_artist)
+        let title_indices = self.title_candidate_indices(&normalized);
+        if title_indices.len() == 1 {
+            let index = title_indices[0];
+            let candidate_artist = song_artist(&self.library.songs[index]);
+            if candidate_artist.is_empty() || artist_matches(expected_artist, candidate_artist) {
+                return vec![index];
+            }
+            return Vec::new();
+        }
+        title_indices
+            .into_iter()
+            .filter(|&index| {
+                let candidate_artist = song_artist(&self.library.songs[index]);
+                !candidate_artist.is_empty() && artist_matches(expected_artist, candidate_artist)
             })
             .collect()
     }
@@ -209,23 +231,11 @@ impl CoreRuntime {
             let first = matches.next()?;
             return matches.next().is_none().then_some(first.0);
         }
-        let normalized = normalize_title(resolution.title);
-        if normalized.is_empty() {
-            return None;
-        }
-        let expected_artist = resolution
-            .expected_artist
-            .map(str::trim)
-            .filter(|artist| !artist.is_empty())?;
-        let mut matches = self.library.songs.iter().enumerate().filter(|(_, song)| {
-            if !title_matches(song, &normalized) {
-                return false;
-            }
-            let candidate_artist = song_artist(song);
-            candidate_artist.is_empty() || artist_matches(expected_artist, candidate_artist)
-        });
+        let mut matches = self
+            .matching_song_indices(resolution.title, resolution.expected_artist)
+            .into_iter();
         let first = matches.next()?;
-        matches.next().is_none().then_some(first.0)
+        matches.next().is_none().then_some(first)
     }
 
     pub fn apply_metadata_resolution(
@@ -550,5 +560,62 @@ mod tests {
             .songs
             .iter()
             .all(|song| song.duration_ms().is_none()));
+    }
+
+    #[test]
+    fn blank_artist_is_not_a_wildcard_among_duplicate_titles() {
+        let mut runtime = CoreRuntime::fresh(
+            json!({}),
+            SongLibrary {
+                songs: vec![
+                    Song {
+                        id: "s1".to_string(),
+                        title: "晴天".to_string(),
+                        tags: Vec::new(),
+                        extra: Map::new(),
+                    },
+                    Song {
+                        id: "s2".to_string(),
+                        title: "晴天".to_string(),
+                        tags: Vec::new(),
+                        extra: json!({"artist": "RyaVocal"}).as_object().unwrap().clone(),
+                    },
+                ],
+                extra: Map::new(),
+            },
+            1_000,
+        );
+
+        assert!(!runtime
+            .apply_metadata_resolution(
+                MetadataResolution {
+                    song_id: None,
+                    title: "晴天",
+                    expected_artist: Some("周杰伦"),
+                    artist: Some("周杰伦"),
+                    duration_ms: Some(269_000),
+                    duration_source: Some("netease"),
+                    metadata_provider: Some("netease"),
+                    track_id: Some("186016"),
+                },
+                1_000,
+            )
+            .unwrap());
+        assert!(runtime
+            .library()
+            .songs
+            .iter()
+            .all(|song| song.duration_ms().is_none()));
+        assert!(runtime
+            .library_song_candidates(None, "晴天", Some("周杰伦"))
+            .is_empty());
+        assert_eq!(
+            runtime
+                .library_song_candidates(None, "晴天", Some("RyaVocal"))
+                .iter()
+                .map(|song| song.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s2"]
+        );
     }
 }

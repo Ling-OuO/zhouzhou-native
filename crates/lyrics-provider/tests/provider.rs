@@ -13,6 +13,7 @@ struct MockResponse {
     status: u16,
     content_type: &'static str,
     body: String,
+    retry_after: Option<&'static str>,
 }
 
 impl MockResponse {
@@ -21,6 +22,7 @@ impl MockResponse {
             status: 200,
             content_type: "application/json",
             body: body.to_string(),
+            retry_after: None,
         }
     }
 
@@ -29,6 +31,7 @@ impl MockResponse {
             status: 200,
             content_type: "application/ttml+xml",
             body: body.to_string(),
+            retry_after: None,
         }
     }
 
@@ -37,7 +40,13 @@ impl MockResponse {
             status,
             content_type: "text/plain",
             body: String::new(),
+            retry_after: None,
         }
+    }
+
+    fn with_retry_after(mut self, value: &'static str) -> Self {
+        self.retry_after = Some(value);
+        self
     }
 }
 
@@ -72,11 +81,16 @@ async fn spawn_mock(
                     .unwrap_or("/");
                 count.fetch_add(1, Ordering::SeqCst);
                 let response = handler(path);
+                let retry_after = response
+                    .retry_after
+                    .map(|value| format!("Retry-After: {value}\r\n"))
+                    .unwrap_or_default();
                 let header = format!(
-                    "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
                     response.status,
                     response.content_type,
-                    response.body.len()
+                    response.body.len(),
+                    retry_after
                 );
                 let _ = stream.write_all(header.as_bytes()).await;
                 let _ = stream.write_all(response.body.as_bytes()).await;
@@ -94,6 +108,7 @@ fn test_config(base: &str) -> ProviderConfig {
         retry_max_attempts: 3,
         retry_base_delay: Duration::from_millis(5),
         retry_max_delay: Duration::from_millis(20),
+        retry_jitter: Duration::ZERO,
         cache_ttl: Duration::from_secs(3600),
         miss_cache_ttl: Duration::from_secs(60),
         cache_capacity: 16,
@@ -342,6 +357,47 @@ async fn retries_transient_5xx_with_exponential_backoff_and_attempt_log() {
         .attempts
         .iter()
         .any(|attempt| attempt.provider == "netease-search" && attempt.status == "ok"));
+}
+
+#[tokio::test]
+async fn retry_after_is_honored_and_capped_by_retry_budget() {
+    let search_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&search_calls);
+    let (base, _) = spawn_mock(move |path| {
+        if path.starts_with("/search") {
+            let call = counter.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                MockResponse::status(429).with_retry_after("1")
+            } else {
+                MockResponse::json(
+                    r#"{"result":{"songs":[{"id":186016,"name":"晴天","duration":270738,"artists":[{"name":"周杰伦"}],"album":{"name":"叶惠美"}}]}}"#,
+                )
+            }
+        } else if path.starts_with("/amll/186016.ttml") {
+            MockResponse::xml(TTML)
+        } else {
+            MockResponse::status(404)
+        }
+    })
+    .await;
+    let provider = ResolvedLyricsProvider::new(test_config(&base)).unwrap();
+    let lookup = provider
+        .lookup(&SongQuery::new("晴天", Some("周杰伦".to_string())))
+        .await;
+    assert_eq!(search_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(lookup.lyrics_status, LyricsStatus::Found);
+    let retry = lookup
+        .attempts
+        .iter()
+        .find(|attempt| {
+            attempt.provider == "netease-search"
+                && attempt
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("重试"))
+        })
+        .expect("429 retry should be logged");
+    assert!(retry.detail.as_deref().unwrap().contains("20ms"));
 }
 
 #[tokio::test]

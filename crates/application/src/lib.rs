@@ -2110,6 +2110,7 @@ impl CoreRuntime {
         index
     }
 
+    #[cfg(test)]
     fn library_song_with_index<'a>(
         &'a self,
         index: &LibraryIndex,
@@ -2127,6 +2128,7 @@ impl CoreRuntime {
         self.library.songs.get(song_index)
     }
 
+    #[cfg(test)]
     fn library_song(&self, title: &str) -> Option<&Song> {
         let index = self.library_index();
         self.library_song_with_index(&index, title)
@@ -2932,14 +2934,21 @@ impl CoreRuntime {
             self.reset(now, true)?;
             state = self.state_arc();
         }
-        if name == "addSong" {
-            if let Some(song) = args
-                .get("value")
-                .and_then(Value::as_str)
-                .and_then(|title| self.library_song(title))
-            {
-                args["value"] = Value::String(song.title.clone());
-            }
+        let add_song_match = if name == "addSong" {
+            args.get("value").and_then(Value::as_str).and_then(|title| {
+                let candidates = self.library_song_candidates_by_title(title);
+                (candidates.len() == 1).then(|| {
+                    (
+                        candidates[0].title.clone(),
+                        candidates[0].id.trim().to_string(),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+        if let Some((title, _)) = &add_song_match {
+            args["value"] = Value::String(title.clone());
         }
         let outcome = {
             let rng = std::cell::RefCell::new(&mut *self.random);
@@ -2953,7 +2962,7 @@ impl CoreRuntime {
             };
             apply_action(&state, name, &args, &context)
         };
-        let pending = match outcome {
+        let mut pending = match outcome {
             ActionOutcome::Ok { events } => events,
             ActionOutcome::Err { error, name } => {
                 let mut body = json!({"ok": false, "error": error});
@@ -2963,6 +2972,28 @@ impl CoreRuntime {
                 return Ok(ActionResponse { ok: false, body });
             }
         };
+        if let Some((_, song_id)) = &add_song_match {
+            if !song_id.is_empty() {
+                for event in &mut pending {
+                    if event.kind != "queue_add"
+                        || event.p.get("kind").and_then(Value::as_str) != Some("song")
+                    {
+                        continue;
+                    }
+                    let has_song_id = event
+                        .p
+                        .get("songId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|current| !current.trim().is_empty());
+                    if has_song_id {
+                        continue;
+                    }
+                    if let Some(object) = event.p.as_object_mut() {
+                        object.insert("songId".to_string(), Value::String(song_id.clone()));
+                    }
+                }
+            }
+        }
         let meta = if pending.is_empty() {
             None
         } else {
@@ -3209,21 +3240,72 @@ impl CoreRuntime {
         let state = self.state_arc();
         // Resolve aliases before the router checks duplicate requests. The short
         // song prefix also handles titles ending in 盲盒 without changing their kind.
-        let canonical_input = zhouzhou_domain::parse_command(&input.text)
+        let matched_command_song = zhouzhou_domain::parse_command(&input.text)
             .filter(|command| command.kind == zhouzhou_domain::danmaku::ItemKindWire::Song)
             .and_then(|command| {
-                let song = self.library_song(&command.value)?;
-                (song.title != command.value).then(|| DanmakuInput {
-                    text: format!("排 {}", song.title),
-                    ..input.clone()
-                })
+                let candidates = self.library_song_candidates_by_title(&command.value);
+                if candidates.len() != 1 {
+                    return None;
+                }
+                Some((
+                    command.value.clone(),
+                    candidates[0].title.clone(),
+                    candidates[0].id.trim().to_string(),
+                ))
             });
-        let result = self.router.route(
+        let canonical_input = matched_command_song
+            .as_ref()
+            .filter(|(raw, title, _)| raw != title)
+            .map(|(_, title, _)| DanmakuInput {
+                text: format!("排 {}", title),
+                ..input.clone()
+            });
+        let mut result = self.router.route(
             canonical_input.as_ref().unwrap_or(input),
             &self.settings,
             &state,
             now,
         );
+        for event in &mut result.events {
+            if !matches!(
+                event.kind.as_str(),
+                "queue_add" | "request_in" | "request_auto"
+            ) {
+                continue;
+            }
+            if event.p.get("kind").and_then(Value::as_str) != Some("song") {
+                continue;
+            }
+            let has_song_id = event
+                .p
+                .get("songId")
+                .and_then(Value::as_str)
+                .is_some_and(|song_id| !song_id.trim().is_empty());
+            if has_song_id {
+                continue;
+            }
+            let matched_song_id = event
+                .p
+                .get("value")
+                .and_then(Value::as_str)
+                .and_then(|value| {
+                    let candidates = self.library_song_candidates_by_title(value);
+                    (candidates.len() == 1)
+                        .then(|| candidates[0].id.trim().to_string())
+                        .filter(|song_id| !song_id.is_empty())
+                })
+                .or_else(|| {
+                    matched_command_song
+                        .as_ref()
+                        .map(|(_, _, song_id)| song_id.clone())
+                        .filter(|song_id| !song_id.is_empty())
+                });
+            if let Some(song_id) = matched_song_id {
+                if let Some(object) = event.p.as_object_mut() {
+                    object.insert("songId".to_string(), Value::String(song_id));
+                }
+            }
+        }
         let decision = serde_json::to_value(result.decision).unwrap_or(Value::Null);
         self.danmaku_stats
             .insert("lastDecision".to_string(), decision.clone());
@@ -3965,6 +4047,102 @@ mod tests {
         let view = runtime.view(2_500);
         assert!(view["state"]["current"].get("credit").is_none());
         assert!(view["state"]["queue"][0].get("credit").is_none());
+    }
+
+    #[test]
+    fn unique_alias_binds_song_id_even_when_canonical_title_is_ambiguous() {
+        let mut runtime = runtime_with_library(SongLibrary {
+            songs: vec![
+                Song {
+                    id: "s1".to_string(),
+                    title: "晴天".to_string(),
+                    tags: Vec::new(),
+                    extra: json!({"artist": "周杰伦", "aliases": ["Sunny"]})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                },
+                Song {
+                    id: "s2".to_string(),
+                    title: "晴天".to_string(),
+                    tags: Vec::new(),
+                    extra: json!({"artist": "RyaVocal"}).as_object().unwrap().clone(),
+                },
+            ],
+            extra: Map::new(),
+        });
+        runtime.settings["reviewEnabled"] = json!(true);
+
+        let added = runtime
+            .perform_action("addSong", json!({"value": "sunny"}), 2_000)
+            .unwrap();
+        assert!(added.ok);
+        assert_eq!(runtime.state().queue[0].title, "晴天");
+        assert_eq!(runtime.state().queue[0].song_id.as_deref(), Some("s1"));
+        assert_eq!(runtime.events().last().unwrap().p["songId"], json!("s1"));
+
+        let request = DanmakuInput {
+            nick: Some("小舟".into()),
+            text: "排队 sunny".into(),
+            ..Default::default()
+        };
+        let response = runtime.ingest_danmaku("dyhub", &request, 5_000).unwrap();
+        assert_eq!(response["decision"], "pending");
+        let request_event = runtime.events().last().unwrap().clone();
+        assert_eq!(request_event.kind, "request_in");
+        assert_eq!(request_event.p["value"], json!("晴天"));
+        assert_eq!(request_event.p["songId"], json!("s1"));
+
+        let approved = runtime.perform_action("approve", json!({}), 6_000).unwrap();
+        assert!(approved.ok);
+        let state = runtime.state();
+        assert_eq!(state.queue.last().unwrap().title, "晴天");
+        assert_eq!(state.queue.last().unwrap().song_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn ambiguous_alias_does_not_rewrite_or_bind_first_match() {
+        let mut runtime = runtime_with_library(SongLibrary {
+            songs: vec![
+                Song {
+                    id: "s1".to_string(),
+                    title: "晴天".to_string(),
+                    tags: Vec::new(),
+                    extra: json!({"artist": "周杰伦", "aliases": ["Sunny"]})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                },
+                Song {
+                    id: "s2".to_string(),
+                    title: "晴天".to_string(),
+                    tags: Vec::new(),
+                    extra: json!({"artist": "RyaVocal", "aliases": ["Sunny"]})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                },
+            ],
+            extra: Map::new(),
+        });
+        runtime.settings["reviewEnabled"] = json!(false);
+
+        runtime
+            .perform_action("addSong", json!({"value": "sunny"}), 2_000)
+            .unwrap();
+        assert_eq!(runtime.state().queue[0].title, "sunny");
+        assert_eq!(runtime.state().queue[0].song_id, None);
+        assert!(runtime.events().last().unwrap().p.get("songId").is_none());
+
+        let request = DanmakuInput {
+            nick: Some("小舟".into()),
+            text: "排队 sunny".into(),
+            ..Default::default()
+        };
+        runtime.ingest_danmaku("dyhub", &request, 5_000).unwrap();
+        let queued = runtime.state().queue.last().unwrap().clone();
+        assert_eq!(queued.title, "sunny");
+        assert_eq!(queued.song_id, None);
     }
 
     #[test]

@@ -6,6 +6,8 @@ use crate::{normalize_title, CoreRuntime};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MetadataResolution<'a> {
     pub song_id: Option<&'a str>,
+    pub item_id: Option<&'a str>,
+    pub expected_revision: Option<u64>,
     pub title: &'a str,
     pub expected_artist: Option<&'a str>,
     pub artist: Option<&'a str>,
@@ -163,7 +165,11 @@ impl CoreRuntime {
         title: &str,
         expected_artist: Option<&str>,
     ) -> Vec<&Song> {
-        if let Some(song_id) = song_id.map(str::trim).filter(|id| !id.is_empty()) {
+        if let Some(song_id) = song_id {
+            let song_id = song_id.trim();
+            if song_id.is_empty() {
+                return Vec::new();
+            }
             return self
                 .library
                 .songs
@@ -199,14 +205,6 @@ impl CoreRuntime {
             return Vec::new();
         };
         let title_indices = self.title_candidate_indices(&normalized);
-        if title_indices.len() == 1 {
-            let index = title_indices[0];
-            let candidate_artist = song_artist(&self.library.songs[index]);
-            if candidate_artist.is_empty() || artist_matches(expected_artist, candidate_artist) {
-                return vec![index];
-            }
-            return Vec::new();
-        }
         title_indices
             .into_iter()
             .filter(|&index| {
@@ -217,11 +215,11 @@ impl CoreRuntime {
     }
 
     fn metadata_target_index(&self, resolution: &MetadataResolution<'_>) -> Option<usize> {
-        if let Some(song_id) = resolution
-            .song_id
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-        {
+        if let Some(song_id) = resolution.song_id {
+            let song_id = song_id.trim();
+            if song_id.is_empty() {
+                return None;
+            }
             let mut matches = self
                 .library
                 .songs
@@ -243,6 +241,21 @@ impl CoreRuntime {
         resolution: MetadataResolution<'_>,
         now: i64,
     ) -> Result<bool, String> {
+        if let Some(expected_revision) = resolution.expected_revision {
+            if expected_revision != self.revision {
+                return Err("stale-revision".to_string());
+            }
+        }
+        if let Some(item_id) = resolution.item_id {
+            let state = self.state_arc();
+            let matches = state
+                .current
+                .as_ref()
+                .is_some_and(|current| current.item_id == item_id);
+            if !matches {
+                return Err("stale-item".to_string());
+            }
+        }
         let Some(index) = self.metadata_target_index(&resolution) else {
             return Ok(false);
         };
@@ -254,9 +267,10 @@ impl CoreRuntime {
             track_id,
             ..
         } = resolution;
+        let mut next = self.library.clone();
         let mut changed = false;
         {
-            let song = &mut self.library.songs[index];
+            let song = &mut next.songs[index];
             let has_duration = song
                 .extra
                 .get("durationMs")
@@ -352,8 +366,13 @@ impl CoreRuntime {
         if !changed {
             return Ok(false);
         }
+        if let Some(persistence) = self.persistence.as_mut() {
+            persistence
+                .save_library(&next)
+                .map_err(|error| format!("persistence-failed: {error}"))?;
+        }
+        self.library = next;
         self.mark_dirty(true);
-        self.persist_library()?;
         self.push(now);
         Ok(true)
     }
@@ -362,9 +381,71 @@ impl CoreRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CoreRuntime;
+    use crate::{CoreRuntime, LastSession, RuntimePersistence};
     use serde_json::json;
-    use zhouzhou_domain::{Song, SongLibrary};
+    use zhouzhou_domain::{Song, SongLibrary, StoredEvent};
+
+    fn song(id: &str, title: &str, artist: Option<&str>) -> Song {
+        let mut extra = Map::new();
+        if let Some(artist) = artist {
+            extra.insert("artist".to_string(), json!(artist));
+        }
+        Song {
+            id: id.to_string(),
+            title: title.to_string(),
+            tags: Vec::new(),
+            extra,
+        }
+    }
+
+    fn runtime_with_songs(songs: Vec<Song>) -> CoreRuntime {
+        CoreRuntime::fresh(
+            json!({}),
+            SongLibrary {
+                songs,
+                extra: Map::new(),
+            },
+            1_000,
+        )
+    }
+
+    struct FailingLibraryPersistence {
+        message: String,
+    }
+
+    impl RuntimePersistence for FailingLibraryPersistence {
+        fn append_events(
+            &mut self,
+            _session_id: &str,
+            _events: &[StoredEvent],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn replace_session(
+            &mut self,
+            _session_id: &str,
+            _events: &[StoredEvent],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn set_last(&mut self, _last: Option<&LastSession>) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn dismiss_last(&mut self, _session_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn save_settings(&mut self, _settings: &Value) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn save_library(&mut self, _library: &SongLibrary) -> Result<(), String> {
+            Err(self.message.clone())
+        }
+    }
 
     #[test]
     fn manual_metadata_accepts_precise_milliseconds_and_clears_stale_fields() {
@@ -383,23 +464,11 @@ mod tests {
 
     #[test]
     fn resolved_metadata_fills_only_missing_duration_and_artist() {
-        let mut runtime = CoreRuntime::fresh(
-            json!({}),
-            SongLibrary {
-                songs: vec![Song {
-                    id: "s1".to_string(),
-                    title: "晴天".to_string(),
-                    tags: Vec::new(),
-                    extra: Map::new(),
-                }],
-                extra: Map::new(),
-            },
-            1_000,
-        );
+        let mut runtime = runtime_with_songs(vec![song("s1", "晴天", None)]);
         let changed = runtime
             .apply_metadata_resolution(
                 MetadataResolution {
-                    song_id: None,
+                    song_id: Some("s1"),
                     title: "晴天",
                     expected_artist: Some("周杰伦"),
                     artist: Some("周杰伦"),
@@ -407,11 +476,13 @@ mod tests {
                     duration_source: Some("netease"),
                     metadata_provider: Some("netease"),
                     track_id: Some("186016"),
+                    ..MetadataResolution::default()
                 },
                 1_000,
             )
             .unwrap();
         assert!(changed);
+        assert_eq!(runtime.revision(), 1);
         let song = &runtime.library().songs[0];
         assert_eq!(song.duration_ms(), Some(269_000));
         assert_eq!(song.duration_source(), "netease");
@@ -420,7 +491,7 @@ mod tests {
         assert!(!runtime
             .apply_metadata_resolution(
                 MetadataResolution {
-                    song_id: None,
+                    song_id: Some("s1"),
                     title: "晴天",
                     expected_artist: Some("周杰伦"),
                     artist: Some("周杰伦"),
@@ -428,36 +499,21 @@ mod tests {
                     duration_source: Some("netease"),
                     metadata_provider: Some("netease"),
                     track_id: Some("999"),
+                    ..MetadataResolution::default()
                 },
                 2_000,
             )
             .unwrap());
         assert_eq!(runtime.library().songs[0].duration_ms(), Some(269_000));
+        assert_eq!(runtime.revision(), 1);
     }
 
     #[test]
     fn ambiguous_same_title_requires_unique_artist_match_and_supports_stable_song_id() {
-        let mut runtime = CoreRuntime::fresh(
-            json!({}),
-            SongLibrary {
-                songs: vec![
-                    Song {
-                        id: "s1".to_string(),
-                        title: "晴天".to_string(),
-                        tags: Vec::new(),
-                        extra: json!({"artist": "周杰伦"}).as_object().unwrap().clone(),
-                    },
-                    Song {
-                        id: "s2".to_string(),
-                        title: "晴天".to_string(),
-                        tags: Vec::new(),
-                        extra: json!({"artist": "RyaVocal"}).as_object().unwrap().clone(),
-                    },
-                ],
-                extra: Map::new(),
-            },
-            1_000,
-        );
+        let mut runtime = runtime_with_songs(vec![
+            song("s1", "晴天", Some("周杰伦")),
+            song("s2", "晴天", Some("RyaVocal")),
+        ]);
 
         assert!(!runtime
             .apply_metadata_resolution(
@@ -470,6 +526,7 @@ mod tests {
                     duration_source: Some("netease"),
                     metadata_provider: Some("netease"),
                     track_id: Some("186016"),
+                    ..MetadataResolution::default()
                 },
                 1_000,
             )
@@ -491,6 +548,7 @@ mod tests {
                     duration_source: Some("netease"),
                     metadata_provider: Some("netease"),
                     track_id: Some("186016"),
+                    ..MetadataResolution::default()
                 },
                 2_000,
             )
@@ -509,6 +567,7 @@ mod tests {
                     duration_source: Some("netease"),
                     metadata_provider: Some("netease"),
                     track_id: Some("999"),
+                    ..MetadataResolution::default()
                 },
                 3_000,
             )
@@ -519,27 +578,10 @@ mod tests {
 
     #[test]
     fn duplicate_same_title_and_artist_is_refused() {
-        let mut runtime = CoreRuntime::fresh(
-            json!({}),
-            SongLibrary {
-                songs: vec![
-                    Song {
-                        id: "s1".to_string(),
-                        title: "晴天".to_string(),
-                        tags: Vec::new(),
-                        extra: json!({"artist": "周杰伦"}).as_object().unwrap().clone(),
-                    },
-                    Song {
-                        id: "s2".to_string(),
-                        title: "晴天".to_string(),
-                        tags: Vec::new(),
-                        extra: json!({"artist": "周杰伦"}).as_object().unwrap().clone(),
-                    },
-                ],
-                extra: Map::new(),
-            },
-            1_000,
-        );
+        let mut runtime = runtime_with_songs(vec![
+            song("s1", "晴天", Some("周杰伦")),
+            song("s2", "晴天", Some("周杰伦")),
+        ]);
         assert!(!runtime
             .apply_metadata_resolution(
                 MetadataResolution {
@@ -551,6 +593,7 @@ mod tests {
                     duration_source: Some("netease"),
                     metadata_provider: Some("netease"),
                     track_id: Some("186016"),
+                    ..MetadataResolution::default()
                 },
                 1_000,
             )
@@ -564,27 +607,10 @@ mod tests {
 
     #[test]
     fn blank_artist_is_not_a_wildcard_among_duplicate_titles() {
-        let mut runtime = CoreRuntime::fresh(
-            json!({}),
-            SongLibrary {
-                songs: vec![
-                    Song {
-                        id: "s1".to_string(),
-                        title: "晴天".to_string(),
-                        tags: Vec::new(),
-                        extra: Map::new(),
-                    },
-                    Song {
-                        id: "s2".to_string(),
-                        title: "晴天".to_string(),
-                        tags: Vec::new(),
-                        extra: json!({"artist": "RyaVocal"}).as_object().unwrap().clone(),
-                    },
-                ],
-                extra: Map::new(),
-            },
-            1_000,
-        );
+        let mut runtime = runtime_with_songs(vec![
+            song("s1", "晴天", None),
+            song("s2", "晴天", Some("RyaVocal")),
+        ]);
 
         assert!(!runtime
             .apply_metadata_resolution(
@@ -597,6 +623,7 @@ mod tests {
                     duration_source: Some("netease"),
                     metadata_provider: Some("netease"),
                     track_id: Some("186016"),
+                    ..MetadataResolution::default()
                 },
                 1_000,
             )
@@ -617,5 +644,190 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["s2"]
         );
+    }
+
+    #[test]
+    fn single_title_with_blank_artist_is_not_written_back() {
+        let mut runtime = runtime_with_songs(vec![song("s1", "晴天", None)]);
+        let library_before = runtime.library().clone();
+        let revision_before = runtime.revision();
+
+        let changed = runtime
+            .apply_metadata_resolution(
+                MetadataResolution {
+                    song_id: None,
+                    title: "晴天",
+                    expected_artist: Some("周杰伦"),
+                    artist: Some("周杰伦"),
+                    duration_ms: Some(269_000),
+                    duration_source: Some("netease"),
+                    metadata_provider: Some("netease"),
+                    track_id: Some("186016"),
+                    ..MetadataResolution::default()
+                },
+                1_000,
+            )
+            .unwrap();
+
+        assert!(!changed);
+        assert_eq!(runtime.library(), &library_before);
+        assert_eq!(runtime.revision(), revision_before);
+        assert!(runtime
+            .library_song_candidates(None, "晴天", Some("周杰伦"))
+            .is_empty());
+    }
+
+    #[test]
+    fn song_id_not_found_does_not_fall_back_to_title() {
+        let mut runtime = runtime_with_songs(vec![song("s1", "晴天", Some("周杰伦"))]);
+        let library_before = runtime.library().clone();
+        let revision_before = runtime.revision();
+
+        for song_id in ["missing", "   "] {
+            let changed = runtime
+                .apply_metadata_resolution(
+                    MetadataResolution {
+                        song_id: Some(song_id),
+                        title: "晴天",
+                        expected_artist: Some("周杰伦"),
+                        artist: Some("周杰伦"),
+                        duration_ms: Some(269_000),
+                        duration_source: Some("netease"),
+                        metadata_provider: Some("netease"),
+                        track_id: Some("186016"),
+                        ..MetadataResolution::default()
+                    },
+                    1_000,
+                )
+                .unwrap();
+
+            assert!(!changed);
+            assert_eq!(runtime.library(), &library_before);
+            assert_eq!(runtime.revision(), revision_before);
+            assert!(runtime
+                .library_song_candidates(Some(song_id), "晴天", Some("周杰伦"))
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn stale_revision_is_rejected_without_mutation() {
+        let mut runtime = runtime_with_songs(vec![song("s1", "晴天", Some("周杰伦"))]);
+        let library_before = runtime.library().clone();
+        let revision_before = runtime.revision();
+        let library_revision_before = runtime.library_revision();
+        let mut notifications = runtime.subscribe();
+
+        let result = runtime.apply_metadata_resolution(
+            MetadataResolution {
+                song_id: Some("s1"),
+                title: "晴天",
+                expected_artist: Some("周杰伦"),
+                artist: Some("周杰伦"),
+                duration_ms: Some(269_000),
+                duration_source: Some("netease"),
+                metadata_provider: Some("netease"),
+                track_id: Some("186016"),
+                expected_revision: Some(revision_before + 1),
+                ..MetadataResolution::default()
+            },
+            2_000,
+        );
+
+        assert_eq!(result, Err("stale-revision".to_string()));
+        assert_eq!(runtime.library(), &library_before);
+        assert_eq!(runtime.revision(), revision_before);
+        assert_eq!(runtime.library_revision(), library_revision_before);
+        assert!(notifications.try_recv().is_err());
+    }
+
+    #[test]
+    fn stale_item_id_is_rejected() {
+        let mut runtime = runtime_with_songs(vec![song("s1", "晴天", Some("周杰伦"))]);
+        runtime
+            .perform_action("addSong", json!({"value": "晴天"}), 1_500)
+            .unwrap();
+        let current_item_id = runtime
+            .state()
+            .current
+            .expect("current item after addSong")
+            .item_id;
+        let library_before = runtime.library().clone();
+        let revision_before = runtime.revision();
+
+        let result = runtime.apply_metadata_resolution(
+            MetadataResolution {
+                song_id: Some("s1"),
+                item_id: Some("q_missing"),
+                title: "晴天",
+                expected_artist: Some("周杰伦"),
+                artist: Some("周杰伦"),
+                duration_ms: Some(269_000),
+                duration_source: Some("netease"),
+                metadata_provider: Some("netease"),
+                track_id: Some("186016"),
+                ..MetadataResolution::default()
+            },
+            2_000,
+        );
+
+        assert_eq!(result, Err("stale-item".to_string()));
+        assert_eq!(runtime.library(), &library_before);
+        assert_eq!(runtime.revision(), revision_before);
+
+        let changed = runtime
+            .apply_metadata_resolution(
+                MetadataResolution {
+                    song_id: Some("s1"),
+                    item_id: Some(&current_item_id),
+                    expected_revision: Some(revision_before),
+                    title: "晴天",
+                    expected_artist: Some("周杰伦"),
+                    artist: Some("周杰伦"),
+                    duration_ms: Some(269_000),
+                    duration_source: Some("netease"),
+                    metadata_provider: Some("netease"),
+                    track_id: Some("186016"),
+                },
+                2_500,
+            )
+            .unwrap();
+
+        assert!(changed);
+        assert_eq!(runtime.library().songs[0].duration_ms(), Some(269_000));
+        assert_eq!(runtime.revision(), revision_before + 1);
+    }
+
+    #[test]
+    fn persistence_failure_leaves_library_and_revision_unchanged() {
+        let mut runtime = runtime_with_songs(vec![song("s1", "晴天", Some("周杰伦"))]);
+        runtime.set_persistence(Box::new(FailingLibraryPersistence {
+            message: "disk full".to_string(),
+        }));
+        let library_before = runtime.library().clone();
+        let revision_before = runtime.revision();
+        let library_revision_before = runtime.library_revision();
+        let mut notifications = runtime.subscribe();
+
+        let result = runtime.apply_metadata_resolution(
+            MetadataResolution {
+                song_id: Some("s1"),
+                title: "晴天",
+                expected_artist: Some("周杰伦"),
+                artist: Some("周杰伦"),
+                duration_ms: Some(269_000),
+                duration_source: Some("netease"),
+                metadata_provider: Some("netease"),
+                track_id: Some("186016"),
+                ..MetadataResolution::default()
+            },
+            2_000,
+        );
+
+        assert_eq!(result, Err("persistence-failed: disk full".to_string()));
+        assert_eq!(runtime.library(), &library_before);
+        assert_eq!(runtime.revision(), revision_before);
+        assert_eq!(runtime.library_revision(), library_revision_before);
+        assert!(notifications.try_recv().is_err());
     }
 }

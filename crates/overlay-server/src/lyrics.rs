@@ -692,6 +692,8 @@ async fn execute_resolve(
         match runtime.apply_metadata_resolution(
             zhouzhou_application::MetadataResolution {
                 song_id: snapshot.current.bound_song_id.as_deref(),
+                item_id: snapshot.current.item_id.as_deref(),
+                expected_revision: Some(snapshot.revision),
                 title: &snapshot.current.query.title,
                 expected_artist: snapshot.current.query.artist.as_deref(),
                 artist: writeback.artist.as_deref(),

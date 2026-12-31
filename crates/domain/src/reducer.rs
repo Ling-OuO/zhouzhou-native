@@ -116,6 +116,14 @@ fn nullable_string(value: Option<&Value>) -> Option<String> {
     }
 }
 
+fn normalized_song_id(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|song_id| !song_id.is_empty())
+        .map(str::to_string)
+}
+
 fn parse_badge(value: Option<&Value>) -> Option<Badge> {
     let object = value?.as_object()?;
     let level = object.get("level")?.as_f64()?;
@@ -143,6 +151,7 @@ fn make_item(
     nick: Option<String>,
     source: &str,
     at: i64,
+    song_id: Option<String>,
 ) -> Item {
     let title = if kind == ItemKind::Song {
         value.clone()
@@ -157,12 +166,18 @@ fn make_item(
         nick,
         source: source.to_string(),
         at,
-        song_id: None,
+        song_id,
         suspended_at: None,
     }
 }
 
-fn approve(state: &mut State, request_id: &str, item_id: String, t: i64) -> bool {
+fn approve(
+    state: &mut State,
+    request_id: &str,
+    item_id: String,
+    t: i64,
+    song_id: Option<String>,
+) -> bool {
     let Some(index) = state
         .pending
         .iter()
@@ -178,6 +193,7 @@ fn approve(state: &mut State, request_id: &str, item_id: String, t: i64) -> bool
         request.nick,
         "danmaku",
         t,
+        song_id,
     ));
     state.n += 1;
     state.sync_current();
@@ -296,11 +312,23 @@ pub fn apply_event(state: &mut State, event: &StoredEvent) {
         "request_auto" => {
             state.pending.push(parse_request_payload(event, true));
             let request_id = js::string(field(p, "requestId"));
-            approve(state, &request_id, format!("q_{}", event.seq), t);
+            approve(
+                state,
+                &request_id,
+                format!("q_{}", event.seq),
+                t,
+                normalized_song_id(field(p, "songId")),
+            );
         }
         "request_approve" => {
             let request_id = js::string(field(p, "requestId"));
-            approve(state, &request_id, format!("q_{}", event.seq), t);
+            approve(
+                state,
+                &request_id,
+                format!("q_{}", event.seq),
+                t,
+                normalized_song_id(field(p, "songId")),
+            );
         }
         "request_reject" => {
             let request_id = field(p, "requestId").map(|value| js::string(Some(value)));
@@ -320,6 +348,7 @@ pub fn apply_event(state: &mut State, event: &StoredEvent) {
                 ItemKind::Song
             };
             let value = js::string(field(p, "value")).trim().to_string();
+            let song_id = normalized_song_id(field(p, "songId"));
             state.queue.push(make_item(
                 item_id,
                 kind,
@@ -327,6 +356,7 @@ pub fn apply_event(state: &mut State, event: &StoredEvent) {
                 nullable_string(field(p, "nick")),
                 "manual",
                 t,
+                song_id,
             ));
             state.n += 1;
         }
@@ -487,7 +517,7 @@ pub fn apply_event(state: &mut State, event: &StoredEvent) {
         }
         "blindbox_draw" => {
             let title = js::string(field(p, "title"));
-            let song_id = field(p, "songId").map(|value| js::string(Some(value)));
+            let song_id = normalized_song_id(field(p, "songId"));
             if state.current.is_some() {
                 if let Some(current) = state.queue.first_mut() {
                     current.title = title.clone();
@@ -645,6 +675,36 @@ fn find_request<'a>(state: &'a State, args: &Value) -> Option<&'a Request> {
     } else {
         state.pending.first()
     }
+}
+
+fn request_song_id(events: &[StoredEvent], request_id: &str) -> Option<String> {
+    events
+        .iter()
+        .rev()
+        .find(|event| {
+            event.kind == "request_in" && js::string(field(&event.p, "requestId")) == request_id
+        })
+        .and_then(|event| normalized_song_id(field(&event.p, "songId")))
+}
+
+fn unique_library_song_id(library: Option<&SongLibrary>, title: &str) -> Option<String> {
+    let library = library?;
+    let normalized = crate::stats::normalize_song_title(title);
+    if normalized.is_empty() {
+        return None;
+    }
+    let mut matches = library.songs.iter().filter(|song| {
+        crate::stats::normalize_song_title(&song.title) == normalized
+            || song
+                .aliases()
+                .any(|alias| crate::stats::normalize_song_title(alias) == normalized)
+    });
+    let song = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let song_id = song.id.trim();
+    (!song_id.is_empty()).then(|| song_id.to_string())
 }
 
 pub fn apply_action(
@@ -872,9 +932,17 @@ pub fn apply_action(
             let Some(request) = find_request(state, args) else {
                 return err("no-pending");
             };
+            let mut payload = Map::new();
+            payload.insert(
+                "requestId".to_string(),
+                Value::String(request.request_id.clone()),
+            );
+            if let Some(song_id) = request_song_id(context.events, &request.request_id) {
+                payload.insert("songId".to_string(), Value::String(song_id));
+            }
             ok(vec![PendingEvent::new(
                 "request_approve",
-                json!({"requestId": request.request_id}),
+                Value::Object(payload),
             )])
         }
         "F7" | "reject" => {
@@ -891,13 +959,28 @@ pub fn apply_action(
             if value.is_empty() {
                 return err("empty");
             }
-            ok(vec![PendingEvent::new(
-                "queue_add",
-                json!({
-                    "kind": if name == "addBlindbox" { "blindbox" } else { "song" },
-                    "value": js::slice_utf16(&value, 40)
-                }),
-            )])
+            let mut payload = Map::new();
+            payload.insert(
+                "kind".to_string(),
+                Value::String(
+                    if name == "addBlindbox" {
+                        "blindbox"
+                    } else {
+                        "song"
+                    }
+                    .to_string(),
+                ),
+            );
+            payload.insert(
+                "value".to_string(),
+                Value::String(js::slice_utf16(&value, 40)),
+            );
+            if name == "addSong" {
+                if let Some(song_id) = unique_library_song_id(context.library, &value) {
+                    payload.insert("songId".to_string(), Value::String(song_id));
+                }
+            }
+            ok(vec![PendingEvent::new("queue_add", Value::Object(payload))])
         }
         "removeItem" => {
             let mut payload = Map::new();
@@ -956,6 +1039,7 @@ pub fn draw_from_random<R: RandomSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Song;
 
     fn event(seq: i64, t: i64, kind: &str, p: Value) -> StoredEvent {
         StoredEvent {
@@ -1525,5 +1609,188 @@ mod tests {
         assert_eq!(state.song, SongTimer::default());
         assert_eq!(state.x, 0);
         assert_eq!(state.current.as_ref().unwrap().item_id, "q_1");
+    }
+
+    #[test]
+    fn queue_add_song_id_round_trips_through_replay() {
+        let events = vec![
+            event(
+                1,
+                1_000,
+                "queue_add",
+                json!({"kind":"song","value":"晴天","songId":"  s1  "}),
+            ),
+            event(2, 2_000, "queue_add", json!({"kind":"song","value":"稻香"})),
+            event(
+                3,
+                3_000,
+                "queue_add",
+                json!({"kind":"song","value":"夜曲","songId":"   "}),
+            ),
+        ];
+
+        let first = fold(&events, json!({}), None);
+        let second = fold(&events, json!({}), None);
+        assert_eq!(first, second);
+        assert_eq!(first.queue[0].song_id.as_deref(), Some("s1"));
+        assert_eq!(first.queue[1].song_id, None);
+        assert_eq!(first.queue[2].song_id, None);
+
+        let mut replayed = State::initial(json!({}));
+        for event in &events {
+            apply_event(&mut replayed, event);
+        }
+        assert_eq!(replayed.queue[0].song_id.as_deref(), Some("s1"));
+        assert_eq!(replayed.queue[1].song_id, None);
+        assert_eq!(replayed.queue[2].song_id, None);
+    }
+
+    #[test]
+    fn add_song_attaches_song_id_only_for_unique_library_match() {
+        let library = SongLibrary {
+            songs: vec![
+                Song {
+                    id: "s1".to_string(),
+                    title: "晴天".to_string(),
+                    tags: Vec::new(),
+                    extra: json!({"aliases": ["Sunny"]}).as_object().unwrap().clone(),
+                },
+                Song {
+                    id: "s2".to_string(),
+                    title: "稻香".to_string(),
+                    tags: Vec::new(),
+                    extra: Map::new(),
+                },
+                Song {
+                    id: "s3".to_string(),
+                    title: "稻香".to_string(),
+                    tags: Vec::new(),
+                    extra: Map::new(),
+                },
+            ],
+            extra: Map::new(),
+        };
+        let events = Vec::new();
+        let state = State::initial(json!({}));
+        let context = ActionContext {
+            events: &events,
+            library: Some(&library),
+            draw: None,
+        };
+
+        for value in ["晴 天", "sunny", "SUNNY"] {
+            let ActionOutcome::Ok { events: pending } =
+                apply_action(&state, "addSong", &json!({"value": value}), &context)
+            else {
+                panic!("addSong failed for {value}");
+            };
+            assert_eq!(pending[0].kind, "queue_add");
+            assert_eq!(pending[0].p["kind"], json!("song"));
+            assert_eq!(pending[0].p["songId"], json!("s1"));
+        }
+
+        for value in ["稻香", "不存在"] {
+            let ActionOutcome::Ok { events: pending } =
+                apply_action(&state, "addSong", &json!({"value": value}), &context)
+            else {
+                panic!("addSong failed for {value}");
+            };
+            assert!(pending[0].p.get("songId").is_none());
+        }
+
+        let ActionOutcome::Ok { events: pending } =
+            apply_action(&state, "addBlindbox", &json!({"value": "晴天"}), &context)
+        else {
+            panic!("addBlindbox failed");
+        };
+        assert_eq!(pending[0].p["kind"], json!("blindbox"));
+        assert!(pending[0].p.get("songId").is_none());
+    }
+
+    #[test]
+    fn request_approve_preserves_song_id_from_request_in() {
+        for action in ["F6", "approve"] {
+            let mut events = vec![event(
+                1,
+                1_000,
+                "request_in",
+                json!({
+                    "requestId":"r1",
+                    "kind":"song",
+                    "value":"晴天",
+                    "songId":"  s1  "
+                }),
+            )];
+            let state = fold(&events, json!({}), None);
+            let args = if action == "F6" {
+                json!({})
+            } else {
+                json!({"requestId":"r1"})
+            };
+            let outcome = apply_action(&state, action, &args, &ActionContext::new(&events));
+            let ActionOutcome::Ok { events: pending } = outcome else {
+                panic!("{action} failed");
+            };
+            assert_eq!(pending[0].kind, "request_approve");
+            assert_eq!(pending[0].p["requestId"], json!("r1"));
+            assert_eq!(pending[0].p["songId"], json!("s1"));
+
+            events.push(event(2, 2_000, &pending[0].kind, pending[0].p.clone()));
+            let after = fold(&events, json!({}), None);
+            assert_eq!(after.queue[0].song_id.as_deref(), Some("s1"));
+        }
+
+        let legacy_events = vec![
+            event(
+                1,
+                1_000,
+                "request_in",
+                json!({"requestId":"r1","kind":"song","value":"晴天"}),
+            ),
+            event(2, 2_000, "request_approve", json!({"requestId":"r1"})),
+        ];
+        let state = fold(&legacy_events, json!({}), None);
+        assert_eq!(state.queue[0].song_id, None);
+    }
+
+    #[test]
+    fn request_auto_and_request_approve_events_read_song_id() {
+        let events = vec![
+            event(
+                1,
+                1_000,
+                "request_auto",
+                json!({
+                    "requestId":"r1",
+                    "kind":"song",
+                    "value":"晴天",
+                    "songId":" s1 "
+                }),
+            ),
+            event(
+                2,
+                2_000,
+                "request_in",
+                json!({"requestId":"r2","kind":"song","value":"稻香"}),
+            ),
+            event(
+                3,
+                3_000,
+                "request_approve",
+                json!({"requestId":"r2","songId":"s2"}),
+            ),
+            event(
+                4,
+                4_000,
+                "request_in",
+                json!({"requestId":"r3","kind":"song","value":"夜曲"}),
+            ),
+            event(5, 5_000, "request_approve", json!({"requestId":"r3"})),
+        ];
+        let state = fold(&events, json!({}), None);
+        assert_eq!(state.queue.len(), 3);
+        assert_eq!(state.queue[0].song_id.as_deref(), Some("s1"));
+        assert_eq!(state.queue[1].song_id.as_deref(), Some("s2"));
+        assert_eq!(state.queue[2].song_id, None);
     }
 }

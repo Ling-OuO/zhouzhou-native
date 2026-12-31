@@ -719,6 +719,10 @@ async fn lyrics_overlay_presets_config_and_assets_contract() {
     assert!(js.contains("dataset.amllRole"));
     assert!(js.contains("fitLines"));
     assert!(js.contains("lineProgress"));
+    assert!(js.contains("planLyricsRetry("));
+    assert!(js.contains("nextReconnectDelay("));
+    assert!(js.contains("shouldRetryLyrics("));
+    assert!(!js.contains("setTimeout(connect, 2000)"));
     assert!(js.contains("时长未知"));
     assert!(!js.contains("240000"));
 

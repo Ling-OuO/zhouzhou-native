@@ -7,9 +7,12 @@ import {
   fitLineScale,
   formatMs,
   lineProgress,
+  nextReconnectDelay,
   parseOverlayOptions,
+  planLyricsRetry,
   resolveDuration,
   resolvePresetConfig,
+  shouldRetryLyrics,
   songTitle,
   wordProgress,
 } from './overlay-presets.js';
@@ -61,6 +64,11 @@ let scrolledLine = -2;
 let rafId = 0;
 let lastPaintAt = 0;
 let requestKey = '';
+let activeRequestKey = '';
+let lyricsRetryTimer = 0;
+let lyricsFailedAttempts = 0;
+let reconnectTimer = 0;
+let reconnectAttempt = 0;
 let lastCoverUrl = null;
 
 const SOURCE_LABELS = {
@@ -257,6 +265,8 @@ function emptyMessage(status, hasCurrent, duration) {
     timeout: '歌词服务响应超时',
     rate_limited: '歌词服务繁忙，请稍后重试',
     unavailable: '歌词服务暂不可用',
+    http_5xx: '歌词服务暂不可用',
+    http_4xx: '歌词服务暂不可用',
     invalid: '歌词来源返回了无法解析的内容',
   };
   let title = map[status] || (hasCurrent ? '正在查找歌词…' : '等待点歌');
@@ -267,7 +277,13 @@ function emptyMessage(status, hasCurrent, duration) {
     detail = '歌曲时长尚未获取，暂不显示总进度；当前歌词仍可继续使用';
   } else if (status === 'not_found') {
     detail = '当前歌曲会继续显示；可稍后重试，或在曲库中补充歌手信息以提高匹配准确度。';
-  } else if (status === 'timeout' || status === 'rate_limited' || status === 'unavailable') {
+  } else if (
+    status === 'timeout' ||
+    status === 'rate_limited' ||
+    status === 'unavailable' ||
+    status === 'http_5xx' ||
+    status === 'http_4xx'
+  ) {
     detail = '已自动尝试网易云与 AMLL TTML DB 回退；当前歌曲信息不受影响。';
   } else {
     detail = '歌词为空或缺少可用的时间轴，无法进行同步高亮。';
@@ -479,12 +495,50 @@ function scheduleFrame() {
   rafId = requestAnimationFrame(tick);
 }
 
-async function requestLyrics(force = false) {
+function clearLyricsRetry() {
+  if (!lyricsRetryTimer) return;
+  clearTimeout(lyricsRetryTimer);
+  lyricsRetryTimer = 0;
+}
+
+function resetLyricsRetry() {
+  clearLyricsRetry();
+  lyricsFailedAttempts = 0;
+}
+
+function lyricsStatusFromHttp(status) {
+  if (status === 408) return 'timeout';
+  if (status === 429) return 'rate_limited';
+  if (status >= 500) return 'http_5xx';
+  if (status >= 400 && status < 500) return 'http_4xx';
+  return 'unavailable';
+}
+
+function scheduleLyricsRetry(status, key) {
+  if (!shouldRetryLyrics(status)) {
+    resetLyricsRetry();
+    return;
+  }
+  const nextAttempt = lyricsFailedAttempts + 1;
+  const delay = planLyricsRetry(status, nextAttempt);
+  clearLyricsRetry();
+  lyricsFailedAttempts = nextAttempt;
+  if (delay == null) return;
+  lyricsRetryTimer = setTimeout(() => {
+    lyricsRetryTimer = 0;
+    if (key !== currentSongKey(view?.state)) return;
+    requestLyrics(true, true);
+  }, delay);
+}
+
+async function requestLyrics(force = false, auto = false) {
   const key = currentSongKey(view?.state);
   if (!key) {
+    resetLyricsRetry();
     lookup = null;
     lookupKey = '';
     requestKey = '';
+    activeRequestKey = '';
     renderSongCard(view?.state);
     renderLyrics();
     scheduleFrame();
@@ -495,24 +549,46 @@ async function requestLyrics(force = false) {
     return;
   }
   if (!force && key === requestKey) return;
+  if (auto && activeRequestKey === key) return;
+  const keyChanged = key !== lookupKey;
+  if (keyChanged || (force && !auto)) resetLyricsRetry();
   requestKey = key;
-  lookupKey = key;
-  lookup = null;
-  renderLyrics();
+  if (!auto && (keyChanged || force)) {
+    lookupKey = key;
+    lookup = null;
+    renderLyrics();
+  } else {
+    lookupKey = key;
+  }
   const sequence = ++lookupSequence;
+  activeRequestKey = key;
   try {
     const response = await fetch('/lyrics/current', { cache: 'no-store' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) {
+      const error = new Error(`HTTP ${response.status}`);
+      error.lyricsStatus = lyricsStatusFromHttp(response.status);
+      throw error;
+    }
     const payload = await response.json();
     if (sequence !== lookupSequence || key !== currentSongKey(view?.state)) return;
     lookup = payload.lookup || payload;
+    const status = lookup?.lyricsStatus || '';
+    if (lookup?.lyrics || status === 'found') {
+      resetLyricsRetry();
+    } else {
+      scheduleLyricsRetry(status, key);
+    }
   } catch (error) {
     if (sequence !== lookupSequence || key !== currentSongKey(view?.state)) return;
+    const status = error?.lyricsStatus || 'unavailable';
     lookup = {
       lyrics: null,
-      lyricsStatus: 'unavailable',
+      lyricsStatus: status,
       duration: { durationMs: null, source: 'unknown', status: 'unknown', note: String(error?.message || error) },
     };
+    scheduleLyricsRetry(status, key);
+  } finally {
+    if (sequence === lookupSequence) activeRequestKey = '';
   }
   renderLyrics();
   renderSongCard(view?.state);
@@ -570,8 +646,16 @@ async function fallbackState() {
 }
 
 function connect() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = 0;
+  }
   const events = new EventSource('/events');
+  events.addEventListener('open', () => {
+    reconnectAttempt = 0;
+  });
   events.addEventListener('state', (event) => {
+    reconnectAttempt = 0;
     try {
       updateView(JSON.parse(event.data));
     } catch {
@@ -579,7 +663,14 @@ function connect() {
     }
   });
   events.addEventListener('error', () => {
-    if (events.readyState === EventSource.CLOSED) setTimeout(connect, 2000);
+    if (events.readyState !== EventSource.CLOSED) return;
+    events.close();
+    if (reconnectTimer) return;
+    const delay = nextReconnectDelay(++reconnectAttempt);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = 0;
+      connect();
+    }, delay);
   });
 }
 

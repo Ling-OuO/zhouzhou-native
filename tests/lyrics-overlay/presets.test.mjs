@@ -104,6 +104,10 @@ function testHtmlAndScriptContract() {
   assert.ok(script.includes('fitLines()'));
   assert.ok(script.includes('lineProgress('));
   assert.ok(script.includes('wordProgress('));
+  assert.ok(script.includes('planLyricsRetry('), 'transient lyrics failures need bounded retry');
+  assert.ok(script.includes('nextReconnectDelay('), 'SSE reconnect needs bounded backoff');
+  assert.ok(script.includes('shouldRetryLyrics('), 'retry status classification must be shared');
+  assert.ok(!script.includes('setTimeout(connect, 2000)'), 'SSE reconnect must not use a fixed delay');
   assert.ok(script.includes('时长未知'));
   assert.ok(script.includes('/lyrics/current'));
   assert.ok(!script.includes('240000') && !script.includes('240_000'), 'must not fabricate a 4:00 default duration');

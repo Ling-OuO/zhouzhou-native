@@ -1939,11 +1939,20 @@ impl CoreRuntime {
             .unwrap_or(Value::Null)
     }
 
+    fn playback_value(state: &State, state_value: &Value, now: i64) -> Value {
+        let duration_ms = state_value
+            .get("current")
+            .and_then(|current| current.get("durationMs"))
+            .and_then(Value::as_u64)
+            .filter(|duration| *duration > 0);
+        serde_json::to_value(state.playback_clock(now, duration_ms)).unwrap_or(Value::Null)
+    }
+
     pub fn view_parts(&self, now: i64) -> ViewParts {
         let state = self.state_arc();
         let timers = serde_json::to_value(derive_timers(&state, now)).unwrap_or(Value::Null);
-        let playback = serde_json::to_value(state.playback_confirmation()).unwrap_or(Value::Null);
         let state_value = self.view_state_value_arc();
+        let playback = Self::playback_value(&state, &state_value, now);
         let empty_layout = json!({});
         let layout = state.settings.get("layout").unwrap_or(&empty_layout);
         let walkman = self.walkman_scene_arc(layout, &state_value);
@@ -2005,9 +2014,9 @@ impl CoreRuntime {
     pub fn render_view(&self, now: i64) -> Value {
         let state = self.state_arc();
         let timers = serde_json::to_value(derive_timers(&state, now)).unwrap_or(Value::Null);
-        let playback = serde_json::to_value(state.playback_confirmation()).unwrap_or(Value::Null);
         let mut state_value = (*self.state_value_arc()).clone();
         self.inject_current_credit(&mut state_value);
+        let playback = Self::playback_value(&state, &state_value, now);
         let mut view = Map::with_capacity(3);
         view.insert("state".to_string(), state_value);
         view.insert("timers".to_string(), timers);
@@ -3273,6 +3282,125 @@ mod tests {
         assert_eq!(view["state"]["status"], "singing");
         assert_eq!(view["timers"]["wallMs"], 7_000);
         assert_eq!(view["timers"]["songMs"], 7_000);
+    }
+
+    fn runtime_with_library(library: SongLibrary) -> CoreRuntime {
+        let mut runtime = CoreRuntime::fresh(json!({"autoApproveLevel":5}), library, 1_000);
+        runtime.random = Box::new(SequenceRandom::new(vec![0, 0, 0, 0]));
+        runtime
+    }
+
+    fn library_with_songs(songs: &[(&str, Option<u64>)]) -> SongLibrary {
+        SongLibrary {
+            songs: songs
+                .iter()
+                .enumerate()
+                .map(|(index, (title, duration_ms))| {
+                    let mut extra = Map::new();
+                    extra.insert("artist".to_string(), json!("测试歌手"));
+                    if let Some(duration_ms) = duration_ms {
+                        extra.insert("durationMs".to_string(), json!(duration_ms));
+                        extra.insert("durationSource".to_string(), json!("netease"));
+                    }
+                    Song {
+                        id: format!("s{}", index + 1),
+                        title: (*title).to_string(),
+                        tags: Vec::new(),
+                        extra,
+                    }
+                })
+                .collect(),
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn playback_clock_exposes_canonical_position_pause_and_seek_boundary() {
+        let mut runtime = runtime_with_library(library_with_songs(&[("晴天", Some(269_000))]));
+        runtime
+            .perform_action("addSong", json!({"value":"晴天"}), 2_000)
+            .unwrap();
+        let queued = runtime.view(2_500);
+        assert_eq!(queued["playback"]["confirmed"], false);
+        assert_eq!(queued["playback"]["paused"], false);
+        assert_eq!(queued["playback"]["currentTimeMs"], 0);
+        assert_eq!(queued["playback"]["durationMs"], 269_000);
+        assert_eq!(queued["playback"]["positionSource"], "unknown");
+        assert_eq!(queued["playback"]["seekSupported"], false);
+        assert_eq!(
+            queued["playback"]["seekReason"],
+            "no-audio-player-integration"
+        );
+
+        runtime.perform_action("F1", json!({}), 3_000).unwrap();
+        let singing = runtime.view(8_000);
+        assert_eq!(singing["playback"]["confirmed"], true);
+        assert_eq!(singing["playback"]["paused"], false);
+        assert_eq!(singing["playback"]["currentTimeMs"], 5_000);
+        assert_eq!(singing["playback"]["durationMs"], 269_000);
+        assert_eq!(singing["playback"]["positionSource"], "host-clock");
+        assert_eq!(singing["playback"]["observedAtMs"], 8_000);
+        assert_eq!(singing["playback"]["seekSupported"], false);
+        assert_eq!(singing["timers"]["songMs"], 5_000);
+        let encoded: Value = serde_json::from_str(&runtime.view_json(8_000)).unwrap();
+        assert_eq!(encoded["playback"]["currentTimeMs"], 5_000);
+        assert_eq!(encoded["playback"]["positionSource"], "host-clock");
+        assert_eq!(encoded["playback"]["seekSupported"], false);
+
+        runtime.perform_action("F2", json!({}), 9_000).unwrap();
+        let paused = runtime.view(15_000);
+        assert_eq!(paused["playback"]["confirmed"], true);
+        assert_eq!(paused["playback"]["paused"], true);
+        assert_eq!(paused["playback"]["currentTimeMs"], 6_000);
+        assert_eq!(paused["playback"]["positionSource"], "host-clock");
+        assert_eq!(paused["timers"]["songMs"], 6_000);
+
+        runtime.perform_action("F2", json!({}), 16_000).unwrap();
+        let resumed = runtime.view(18_000);
+        assert_eq!(resumed["playback"]["confirmed"], true);
+        assert_eq!(resumed["playback"]["paused"], false);
+        assert_eq!(resumed["playback"]["currentTimeMs"], 8_000);
+        assert_eq!(resumed["timers"]["songMs"], 8_000);
+        let rendered = runtime.render_view(18_000);
+        assert_eq!(rendered["playback"]["currentTimeMs"], 8_000);
+        assert_eq!(rendered["playback"]["durationMs"], 269_000);
+        assert_eq!(rendered["playback"]["seekSupported"], false);
+
+        runtime
+            .perform_action("endStream", json!({}), 19_000)
+            .unwrap();
+        let ended = runtime.view(25_000);
+        assert_eq!(ended["playback"]["confirmed"], false);
+        assert_eq!(ended["playback"]["paused"], false);
+        assert_eq!(ended["playback"]["currentTimeMs"], 0);
+        assert_eq!(ended["playback"]["positionSource"], "unknown");
+    }
+
+    #[test]
+    fn playback_clock_keeps_unknown_duration_unknown_and_clamps_only_known_duration() {
+        let mut unknown = runtime_with_library(library_with_songs(&[("无时长", None)]));
+        unknown
+            .perform_action("addSong", json!({"value":"无时长"}), 2_000)
+            .unwrap();
+        unknown.perform_action("F1", json!({}), 3_000).unwrap();
+        let view = unknown.view(300_000);
+        assert_eq!(view["playback"]["durationMs"], Value::Null);
+        assert_eq!(view["playback"]["currentTimeMs"], 297_000);
+        assert_eq!(view["playback"]["positionSource"], "host-clock");
+        assert_eq!(
+            unknown.render_view(300_000)["playback"]["durationMs"],
+            Value::Null
+        );
+
+        let mut known = runtime_with_library(library_with_songs(&[("短歌", Some(6_000))]));
+        known
+            .perform_action("addSong", json!({"value":"短歌"}), 2_000)
+            .unwrap();
+        known.perform_action("F1", json!({}), 3_000).unwrap();
+        let view = known.view(20_000);
+        assert_eq!(view["playback"]["durationMs"], 6_000);
+        assert_eq!(view["playback"]["currentTimeMs"], 6_000);
+        assert_eq!(view["timers"]["songMs"], 17_000);
     }
 
     #[test]

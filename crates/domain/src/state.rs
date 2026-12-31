@@ -212,6 +212,22 @@ pub struct PlaybackConfirmation {
     pub started_at: Option<i64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackClock {
+    pub confirmed: bool,
+    pub state: Status,
+    pub item_id: Option<String>,
+    pub started_at: Option<i64>,
+    pub paused: bool,
+    pub current_time_ms: i64,
+    pub duration_ms: Option<u64>,
+    pub position_source: &'static str,
+    pub observed_at_ms: i64,
+    pub seek_supported: bool,
+    pub seek_reason: &'static str,
+}
+
 impl State {
     pub fn initial(settings: Value) -> Self {
         Self {
@@ -243,17 +259,59 @@ impl State {
         self.current = self.queue.first().cloned();
     }
 
-    pub fn playback_confirmation(&self) -> PlaybackConfirmation {
-        let active = match self.status {
+    fn playback_active(&self) -> bool {
+        if self.ended_at.is_some_and(|ended| ended != 0) {
+            return false;
+        }
+        match self.status {
             Status::Singing => true,
             Status::Break => self.break_state.resume_to == Status::Singing,
             Status::Idle => false,
-        };
+        }
+    }
+
+    pub fn playback_confirmation(&self) -> PlaybackConfirmation {
+        let active = self.playback_active();
         PlaybackConfirmation {
             confirmed: active && self.current.is_some() && self.song.started_at.is_some(),
             state: self.status,
             item_id: self.current.as_ref().map(|item| item.item_id.clone()),
             started_at: self.song.started_at,
+        }
+    }
+
+    pub fn playback_clock(&self, now: i64, duration_ms: Option<u64>) -> PlaybackClock {
+        let confirmation = self.playback_confirmation();
+        let paused = confirmation.confirmed && self.status == Status::Break;
+        let elapsed = if confirmation.confirmed {
+            let started_at = self.song.started_at.unwrap_or(now);
+            let end = self.song.pause_start.unwrap_or(now);
+            end.saturating_sub(started_at)
+                .saturating_sub(self.song.paused_acc)
+                .max(0)
+        } else {
+            0
+        };
+        let duration_ms = duration_ms.filter(|duration| *duration > 0);
+        let current_time_ms = duration_ms
+            .map(|duration| elapsed.min(i64::try_from(duration).unwrap_or(i64::MAX)))
+            .unwrap_or(elapsed);
+        PlaybackClock {
+            confirmed: confirmation.confirmed,
+            state: confirmation.state,
+            item_id: confirmation.item_id,
+            started_at: confirmation.started_at,
+            paused,
+            current_time_ms,
+            duration_ms,
+            position_source: if confirmation.confirmed {
+                "host-clock"
+            } else {
+                "unknown"
+            },
+            observed_at_ms: now,
+            seek_supported: false,
+            seek_reason: "no-audio-player-integration",
         }
     }
 }
@@ -276,4 +334,92 @@ pub struct SongLibrary {
     pub songs: Vec<Song>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn current_item() -> Item {
+        Item {
+            item_id: "q_1".to_string(),
+            kind: ItemKind::Song,
+            value: "晴天".to_string(),
+            title: "晴天".to_string(),
+            nick: None,
+            source: "test".to_string(),
+            at: 1_000,
+            song_id: None,
+            suspended_at: None,
+        }
+    }
+
+    fn state_with_current(status: Status) -> State {
+        let mut state = State::initial(json!({}));
+        state.status = status;
+        state.current = Some(current_item());
+        state.queue = vec![current_item()];
+        state
+    }
+
+    #[test]
+    fn playback_clock_is_not_confirmed_for_queued_or_ended_state() {
+        let mut state = state_with_current(Status::Idle);
+        let queued = state.playback_clock(5_000, Some(269_000));
+        assert!(!queued.confirmed);
+        assert_eq!(queued.current_time_ms, 0);
+        assert_eq!(queued.duration_ms, Some(269_000));
+        assert_eq!(queued.position_source, "unknown");
+        assert!(!queued.seek_supported);
+        assert_eq!(queued.seek_reason, "no-audio-player-integration");
+
+        state.status = Status::Singing;
+        state.song.started_at = Some(2_000);
+        state.ended_at = Some(4_000);
+        let ended = state.playback_clock(10_000, Some(269_000));
+        assert!(!ended.confirmed);
+        assert_eq!(ended.current_time_ms, 0);
+        assert!(!ended.paused);
+        assert_eq!(ended.position_source, "unknown");
+        assert!(!state.playback_confirmation().confirmed);
+    }
+
+    #[test]
+    fn playback_clock_tracks_play_pause_resume_and_duration_clamp() {
+        let mut state = state_with_current(Status::Singing);
+        state.song.started_at = Some(5_000);
+        state.song.paused_acc = 1_000;
+        let playing = state.playback_clock(10_000, Some(269_000));
+        assert!(playing.confirmed);
+        assert!(!playing.paused);
+        assert_eq!(playing.current_time_ms, 4_000);
+        assert_eq!(playing.duration_ms, Some(269_000));
+        assert_eq!(playing.position_source, "host-clock");
+        assert_eq!(playing.observed_at_ms, 10_000);
+
+        state.status = Status::Break;
+        state.break_state.resume_to = Status::Singing;
+        state.song.pause_start = Some(8_000);
+        state.song.paused_acc = 500;
+        let paused = state.playback_clock(20_000, Some(269_000));
+        assert!(paused.confirmed);
+        assert!(paused.paused);
+        assert_eq!(paused.current_time_ms, 2_500);
+        assert_eq!(paused.position_source, "host-clock");
+
+        state.status = Status::Singing;
+        state.song.pause_start = None;
+        state.song.paused_acc = 12_500;
+        let resumed = state.playback_clock(25_000, Some(269_000));
+        assert!(resumed.confirmed);
+        assert!(!resumed.paused);
+        assert_eq!(resumed.current_time_ms, 7_500);
+
+        let clamped = state.playback_clock(25_000, Some(6_000));
+        assert_eq!(clamped.current_time_ms, 6_000);
+        let unknown = state.playback_clock(25_000, None);
+        assert_eq!(unknown.current_time_ms, 7_500);
+        assert_eq!(unknown.duration_ms, None);
+    }
 }

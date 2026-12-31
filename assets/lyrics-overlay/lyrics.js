@@ -14,10 +14,16 @@ import {
   wordProgress,
 } from './overlay-presets.js';
 
-const $ = (id) => document.getElementById(id);
-const options = parseOverlayOptions(location.search);
-if (options.preview) document.body.classList.add('preview');
-document.body.dataset.preset = options.preset || DEFAULT_PRESET;
+const hasDom = typeof document !== 'undefined';
+const $ = (id) => (hasDom ? document.getElementById(id) : null);
+const options =
+  hasDom && typeof location !== 'undefined'
+    ? parseOverlayOptions(location.search)
+    : { preset: null, accent: null, preview: false };
+if (hasDom) {
+  if (options.preview) document.body.classList.add('preview');
+  document.body.dataset.preset = options.preset || DEFAULT_PRESET;
+}
 
 const els = {
   status: $('status-pill'),
@@ -73,6 +79,52 @@ function nowMs() {
   return Date.now() + clockOffset;
 }
 
+export function canonicalPlaybackFor(sourceView, now) {
+  const playback = sourceView?.playback;
+  if (
+    playback &&
+    typeof playback === 'object' &&
+    playback.currentTimeMs != null &&
+    playback.observedAtMs != null &&
+    Number.isFinite(Number(playback.currentTimeMs)) &&
+    Number.isFinite(Number(playback.observedAtMs))
+  ) {
+    const currentId = sourceView?.state?.current?.itemId;
+    const itemMatches =
+      !playback.itemId || !currentId || playback.itemId === currentId;
+    const confirmed = playback.confirmed === true && itemMatches;
+    const paused = confirmed && playback.paused === true;
+    const observedAt = Number(playback.observedAtMs);
+    const base = Math.max(0, Number(playback.currentTimeMs) || 0);
+    const elapsed = confirmed && !paused ? Math.max(0, now - observedAt) : 0;
+    const duration = Number(playback.durationMs);
+    let songMs = confirmed ? base + elapsed : 0;
+    if (confirmed && Number.isFinite(duration) && duration > 0) {
+      songMs = Math.min(songMs, duration);
+    }
+    return {
+      songMs,
+      singing: confirmed && !paused,
+      paused,
+      started: confirmed,
+      source: 'canonical',
+      positionSource:
+        confirmed && typeof playback.positionSource === 'string'
+          ? playback.positionSource
+          : 'unknown',
+    };
+  }
+  return {
+    ...derivePlayback(sourceView?.state, now),
+    source: 'fallback',
+    positionSource: 'unknown',
+  };
+}
+
+function canonicalPlayback(now) {
+  return canonicalPlaybackFor(view, now);
+}
+
 function sourceLabel(source) {
   if (!source) return '未知';
   return SOURCE_LABELS[source] || source;
@@ -88,8 +140,23 @@ function currentSongKey(state) {
   return `${current.itemId || ''}|${current.songId || ''}|${current.title || ''}|${current.value || ''}`;
 }
 
+export function resolveCanonicalDuration(lookupValue, current, playback) {
+  const resolved = resolveDuration(lookupValue, current);
+  if (resolved.ms) return resolved;
+  const canonical = Number(playback?.durationMs);
+  if (Number.isFinite(canonical) && canonical > 0) {
+    return {
+      ms: canonical,
+      source: current?.durationSource || 'library',
+      status: 'known',
+      note: '',
+    };
+  }
+  return resolved;
+}
+
 function resolvedDuration() {
-  return resolveDuration(lookup, currentItem());
+  return resolveCanonicalDuration(lookup, currentItem(), view?.playback);
 }
 
 function artistText(item) {
@@ -197,7 +264,7 @@ function emptyMessage(status, hasCurrent, duration) {
   if (!hasCurrent) {
     detail = '开唱或入队后，这里会显示当前歌曲与同步歌词。';
   } else if (!duration.ms) {
-    detail = '歌曲时长未知，不会使用默认 4:00 进度；当前歌曲信息仍会保留。';
+    detail = '歌曲时长尚未获取，暂不显示总进度；当前歌词仍可继续使用';
   } else if (status === 'not_found') {
     detail = '当前歌曲会继续显示；可稍后重试，或在曲库中补充歌手信息以提高匹配准确度。';
   } else if (status === 'timeout' || status === 'rate_limited' || status === 'unavailable') {
@@ -359,15 +426,18 @@ function updateWordClasses(lineIndex, songMs) {
 function paint(force = false) {
   if (!view?.state) return;
   const state = view.state;
-  const playback = derivePlayback(state, nowMs());
+  const playback = canonicalPlayback(nowMs());
   const duration = resolvedDuration();
+  const songMs = duration.ms ? Math.min(playback.songMs, duration.ms) : playback.songMs;
+  document.body.dataset.playbackSource = playback.source;
+  document.body.dataset.positionSource = playback.positionSource || 'unknown';
   renderSongCard(state);
-  const percent = duration.ms ? Math.max(0, Math.min(100, (playback.songMs / duration.ms) * 100)) : 0;
+  const percent = duration.ms ? Math.max(0, Math.min(100, (songMs / duration.ms) * 100)) : 0;
   els.progressFill.style.width = `${percent}%`;
-  els.timeCurrent.textContent = formatMs(playback.started ? playback.songMs : 0);
+  els.timeCurrent.textContent = formatMs(playback.started ? songMs : 0);
 
   if (!lines.length) return;
-  const nextActive = playback.started ? activeLineAt(playback.songMs) : -1;
+  const nextActive = playback.started ? activeLineAt(songMs) : -1;
   if (nextActive !== activeLine || force) {
     activeLine = nextActive;
     for (let index = 0; index < lineElements.length; index += 1) {
@@ -381,10 +451,10 @@ function paint(force = false) {
     scrollToLine(activeLine >= 0 ? activeLine : 0);
   }
   if (activeLine >= 0) {
-    updateWordClasses(activeLine, playback.songMs);
+    updateWordClasses(activeLine, songMs);
     const activeElement = lineElements[activeLine];
     if (activeElement) {
-      activeElement.style.setProperty('--ly-line-progress', `${lineProgress(lines[activeLine], playback.songMs).toFixed(1)}%`);
+      activeElement.style.setProperty('--ly-line-progress', `${lineProgress(lines[activeLine], songMs).toFixed(1)}%`);
     }
   }
 }
@@ -393,7 +463,7 @@ function scheduleFrame() {
   cancelAnimationFrame(rafId);
   rafId = 0;
   if (!view?.state || document.hidden) return;
-  const playback = derivePlayback(view.state, nowMs());
+  const playback = canonicalPlayback(nowMs());
   if (!playback.singing) return;
   const tick = (timestamp) => {
     if (!view?.state || document.hidden) {
@@ -452,7 +522,7 @@ async function requestLyrics(force = false) {
 function updateView(nextView) {
   if (!nextView || typeof nextView !== 'object') return;
   view = nextView;
-  const serverTime = Number(view.serverTime);
+  const serverTime = Number(view.serverTime ?? view.playback?.observedAtMs);
   if (Number.isFinite(serverTime) && serverTime > 0) clockOffset = serverTime - Date.now();
   document.body.classList.toggle('overlay-hidden', !!view.state?.hidden);
   const key = currentSongKey(view.state);
@@ -513,27 +583,29 @@ function connect() {
   });
 }
 
-els.retry.addEventListener('click', () => {
-  requestLyrics(true);
-});
+if (hasDom && typeof window !== 'undefined') {
+  els.retry.addEventListener('click', () => {
+    requestLyrics(true);
+  });
 
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) {
-    cancelAnimationFrame(rafId);
-    rafId = 0;
-  } else {
-    paint(true);
-    scheduleFrame();
-  }
-});
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    } else {
+      paint(true);
+      scheduleFrame();
+    }
+  });
 
-window.addEventListener('resize', () => {
-  fitLines();
-  scrollToLine(activeLine >= 0 ? activeLine : 0);
-});
+  window.addEventListener('resize', () => {
+    fitLines();
+    scrollToLine(activeLine >= 0 ? activeLine : 0);
+  });
 
-setupPreset();
-fallbackState();
-connect();
-renderSongCard(null);
-renderLyrics();
+  setupPreset();
+  fallbackState();
+  connect();
+  renderSongCard(null);
+  renderLyrics();
+}

@@ -96,6 +96,7 @@ pub struct ServerContext {
     pub shutdown: Option<watch::Sender<()>>,
     system_fonts: Arc<OnceLock<Vec<String>>>,
     cover: Arc<Mutex<Option<CachedCover>>>,
+    resolve_cache: Arc<lyrics::ResolveCache>,
 }
 
 struct CachedCover {
@@ -126,6 +127,7 @@ impl ServerContext {
             shutdown: None,
             system_fonts: Arc::new(OnceLock::new()),
             cover: Arc::new(Mutex::new(None)),
+            resolve_cache: Arc::new(lyrics::ResolveCache::new()),
         }
     }
 

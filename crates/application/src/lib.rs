@@ -16,6 +16,7 @@ use zhouzhou_domain::{
 mod metadata;
 mod playback;
 pub use metadata::MetadataResolution;
+pub mod library_tx;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

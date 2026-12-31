@@ -92,12 +92,40 @@ impl RequestToken {
             && self.title == current.title
     }
 
+    fn matches_resolve_result(&self, current: &CurrentRef, request: &LyricsResolveRequest) -> bool {
+        self.session_id == current.session_id
+            && self.item_id == current.item_id
+            && self.title == current.title
+            && (self.song_id == current.song_id
+                || current.song_id.as_deref() == Some(request.candidate_song_id.as_str()))
+            && current.revision >= request.expected_revision
+    }
+
     fn label(&self) -> String {
         if self.title.trim().is_empty() {
             self.item_id.clone()
         } else {
             self.title.clone()
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingResolve {
+    generation: u64,
+    token: RequestToken,
+    candidate_song_id: String,
+    expected_revision: u64,
+}
+
+impl PendingResolve {
+    fn matches_binding_ack(&self, previous: &CurrentRef, next: &CurrentRef) -> bool {
+        self.token.session_id == next.session_id
+            && self.token.item_id == next.item_id
+            && self.token.title == next.title
+            && self.token.song_id.as_deref() == previous.song_id.as_deref()
+            && next.song_id.as_deref() == Some(self.candidate_song_id.as_str())
+            && next.revision >= self.expected_revision
     }
 }
 
@@ -202,6 +230,7 @@ struct LyricsState {
     busy: bool,
     pending_jobs: usize,
     request_generation: u64,
+    pending_resolve: Option<PendingResolve>,
     bridge: Option<Arc<dyn ConsoleBridge>>,
     request_tx: Option<Sender<JobRequest>>,
     result_rx: Option<Receiver<JobMessage>>,
@@ -646,8 +675,13 @@ fn execute_job(bridge: &dyn ConsoleBridge, request: JobRequest) -> JobResult {
 }
 
 fn apply_job_result(ui: &ConsoleWindow, state: &mut LyricsState, message: JobMessage) -> bool {
-    let generation_ok = message.generation == state.request_generation;
-    if matches!(&message.result, JobResult::Panel { .. }) && !generation_ok {
+    let generation = message.generation;
+    let generation_ok = generation == state.request_generation;
+    if matches!(
+        &message.result,
+        JobResult::Panel { .. } | JobResult::Resolve { .. }
+    ) && !generation_ok
+    {
         return false;
     }
     match message.result {
@@ -852,7 +886,14 @@ fn apply_job_result(ui: &ConsoleWindow, state: &mut LyricsState, message: JobMes
             request,
             result,
         } => {
-            if !token.matches(&state.current) {
+            if state
+                .pending_resolve
+                .as_ref()
+                .is_some_and(|pending| pending.generation == generation)
+            {
+                state.pending_resolve = None;
+            }
+            if !token.matches_resolve_result(&state.current, &request) {
                 return false;
             }
             match result {
@@ -1890,13 +1931,20 @@ pub(super) fn install(
             current.request_generation = current.request_generation.wrapping_add(1);
             let generation = current.request_generation;
             let token = current.current.token();
+            let expected_revision = current.current.revision;
+            let pending = PendingResolve {
+                generation,
+                token: token.clone(),
+                candidate_song_id: candidate.clone(),
+                expected_revision,
+            };
             let request = LyricsResolveRequest {
                 session_id: current.current.session_id.clone(),
                 item_id: current.current.item_id.clone(),
                 song_id: current.current.song_id.clone(),
                 title: current.current.title.clone(),
                 artist: current.current.artist.clone(),
-                expected_revision: current.current.revision,
+                expected_revision,
                 candidate_song_id: candidate,
                 idempotency_key: format!(
                     "candidate-{}-{}-{}",
@@ -1905,6 +1953,7 @@ pub(super) fn install(
                     unix_time_ms()
                 ),
             };
+            current.pending_resolve = Some(pending);
             current.import_status = "正在后台绑定所选候选并补全缺失元数据…".to_string();
             dispatch(
                 &mut current,
@@ -1923,14 +1972,24 @@ pub(super) fn install(
 pub(super) fn sync(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot) {
     let state = state_handle();
     let mut current = state.borrow_mut();
+    let previous = current.current.clone();
     let next = CurrentRef::from_snapshot(snapshot);
     let identity_changed = next.session_id != current.current.session_id
         || next.item_id != current.current.item_id
         || next.song_id != current.current.song_id
         || next.title != current.current.title
         || next.artist != current.current.artist;
+    let binding_ack = identity_changed
+        && current.pending_resolve.as_ref().is_some_and(|pending| {
+            pending.generation == current.request_generation
+                && pending.matches_binding_ack(&previous, &next)
+        });
     current.current = next;
     if identity_changed {
+        if !binding_ack {
+            current.pending_resolve = None;
+            current.request_generation = current.request_generation.wrapping_add(1);
+        }
         // The current song changed: never keep lyrics that belong to the old song.
         current.current_panel = None;
         current.selected_candidate = None;
@@ -1938,7 +1997,6 @@ pub(super) fn sync(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot) {
         current.candidate_writeback_note.clear();
         current.preview_error = None;
         current.active_index = -1;
-        current.request_generation = current.request_generation.wrapping_add(1);
         current.lines_version = current.lines_version.wrapping_add(1);
         if current.preview_mode == LyricsPreviewMode::Current {
             current.panel = None;
@@ -3447,6 +3505,123 @@ mod tests {
             .get_lyrics_candidate_status()
             .as_str()
             .contains("已将当前队列歌曲绑定到"));
+    }
+
+    #[test]
+    fn resolve_result_reconciles_when_binding_ack_sync_arrives_before_worker_callback() {
+        let ui = test_window();
+        let (bridge, state) = fake_bridge();
+        install(&ui, bridge, false);
+        pump_jobs(&ui);
+        let draft = ui.global::<OverlayDraft>();
+        sync(
+            &ui,
+            &console_snapshot_in_session("sess-ACK", 40, "q_1", None, "晴天", 0, 0),
+        );
+        let mut ambiguous = ambiguous_snapshot();
+        let song = ambiguous.song.as_mut().unwrap();
+        song.session_id = "sess-ACK".into();
+        song.item_id = "q_1".into();
+        song.title = "晴天".into();
+        state.lock().unwrap().local_override = Some(ambiguous);
+        draft.invoke_set_lyrics_preview_mode("current".into());
+        pump_jobs(&ui);
+        {
+            let mut guard = state.lock().unwrap();
+            guard
+                .candidate_panels
+                .insert("lib-B".into(), candidate_snapshot("lib-B", "虚构歌手B"));
+            guard.delay_ms = 180;
+        }
+
+        draft.invoke_resolve_lyrics_candidate("lib-B".into());
+        assert!(draft.get_lyrics_busy());
+
+        // The native console can poll the runner and observe the committed
+        // queue binding before the worker callback is pumped.
+        sync(
+            &ui,
+            &console_snapshot_in_session("sess-ACK", 41, "q_1", Some("lib-B"), "晴天", 0, 0),
+        );
+        assert_eq!(draft.get_lyrics_current_song_id().as_str(), "lib-B");
+
+        pump_jobs(&ui);
+        assert_eq!(draft.get_lyrics_lines().row_count(), 2);
+        assert_eq!(draft.get_lyrics_current_song_id().as_str(), "lib-B");
+        assert!(draft
+            .get_lyrics_candidate_status()
+            .as_str()
+            .contains("已将当前队列歌曲绑定到"));
+        assert!(!draft.get_lyrics_busy());
+    }
+
+    #[test]
+    fn stale_resolve_result_is_rejected_after_switching_away_and_back() {
+        let ui = test_window();
+        let (bridge, state) = fake_bridge();
+        install(&ui, bridge, false);
+        pump_jobs(&ui);
+        let draft = ui.global::<OverlayDraft>();
+        sync(
+            &ui,
+            &console_snapshot_in_session(
+                "sess-Stale",
+                20,
+                "item-A",
+                None,
+                "同名虚构曲",
+                200_000,
+                0,
+            ),
+        );
+        let mut ambiguous = ambiguous_snapshot();
+        let song = ambiguous.song.as_mut().unwrap();
+        song.session_id = "sess-Stale".into();
+        song.item_id = "item-A".into();
+        song.title = "同名虚构曲".into();
+        state.lock().unwrap().local_override = Some(ambiguous);
+        draft.invoke_set_lyrics_preview_mode("current".into());
+        pump_jobs(&ui);
+        {
+            let mut guard = state.lock().unwrap();
+            guard
+                .candidate_panels
+                .insert("lib-B".into(), candidate_snapshot("lib-B", "虚构歌手B"));
+            guard.delay_ms = 180;
+        }
+
+        draft.invoke_resolve_lyrics_candidate("lib-B".into());
+        sync(
+            &ui,
+            &console_snapshot_in_session("sess-Stale", 21, "item-B", None, "另一首", 180_000, 0),
+        );
+        sync(
+            &ui,
+            &console_snapshot_in_session(
+                "sess-Stale",
+                22,
+                "item-A",
+                None,
+                "同名虚构曲",
+                200_000,
+                0,
+            ),
+        );
+        pump_jobs(&ui);
+
+        assert_eq!(draft.get_lyrics_current_title().as_str(), "同名虚构曲");
+        assert!(draft.get_lyrics_current_song_id().is_empty());
+        assert_eq!(draft.get_lyrics_lines().row_count(), 0);
+        assert!(!draft
+            .get_lyrics_candidate_status()
+            .as_str()
+            .contains("已将当前队列歌曲绑定到"));
+        assert!(!draft.get_lyrics_busy());
+        assert_eq!(state.lock().unwrap().resolve_requests.len(), 1);
+        assert_eq!(
+            state.lock().unwrap().resolve_requests[0].expected_revision,
+            20
+        );
     }
 
     #[test]

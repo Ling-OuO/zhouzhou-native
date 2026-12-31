@@ -8,6 +8,7 @@ pub mod blindbox;
 pub mod danmaku;
 pub mod js;
 pub mod overlay_scene;
+pub mod playback;
 pub mod recap;
 pub mod reducer;
 pub mod state;
@@ -25,6 +26,10 @@ pub use danmaku::{
     ParsedCommand,
 };
 pub use overlay_scene::{build_walkman_scene, SceneRect, WalkmanScene};
+pub use playback::{
+    PlaybackCapabilities, PlaybackPosition, PlaybackPositionState, PLAYBACK_CONTRACT_VERSION,
+    PLAYBACK_POSITION_TTL_MS, PLAYBACK_SEEK_TIMEOUT_MS,
+};
 pub use recap::recap_markdown;
 pub use reducer::{
     apply_action, derive_timers, fold, ActionContext, ActionOutcome, PendingEvent, StoredEvent,

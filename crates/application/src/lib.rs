@@ -14,6 +14,7 @@ use zhouzhou_domain::{
 };
 
 mod metadata;
+mod playback;
 pub use metadata::MetadataResolution;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1970,12 +1971,7 @@ impl CoreRuntime {
     }
 
     fn playback_value(state: &State, state_value: &Value, now: i64) -> Value {
-        let duration_ms = state_value
-            .get("current")
-            .and_then(|current| current.get("durationMs"))
-            .and_then(Value::as_u64)
-            .filter(|duration| *duration > 0);
-        serde_json::to_value(state.playback_clock(now, duration_ms)).unwrap_or(Value::Null)
+        crate::playback::playback_value(state, state_value, now)
     }
 
     pub fn view_parts(&self, now: i64) -> ViewParts {

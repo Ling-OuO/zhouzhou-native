@@ -540,9 +540,13 @@ pub fn apply_event(state: &mut State, event: &StoredEvent) {
                 }
             }
         }
+        "playback_position" | "playback_seek" => {
+            crate::playback::apply_event(state, event);
+        }
         _ => {}
     }
     state.sync_current();
+    state.sync_playback_position();
 }
 
 pub fn fold(events: &[StoredEvent], settings: Value, _library: Option<&SongLibrary>) -> State {

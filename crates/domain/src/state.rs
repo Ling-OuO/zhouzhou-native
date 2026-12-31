@@ -1,6 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::playback::{
+    clamp_time_ms, PlaybackCapabilities, PlaybackPosition, PlaybackPositionState,
+    PLAYBACK_CONTRACT_VERSION, PLAYBACK_POSITION_TTL_MS, PLAYBACK_SEEK_TIMEOUT_MS,
+};
+
 fn default_resume_to() -> Status {
     Status::Idle
 }
@@ -201,6 +206,8 @@ pub struct State {
     pub locked: bool,
     #[serde(default)]
     pub settings: Value,
+    #[serde(skip)]
+    pub playback: PlaybackPositionState,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -218,14 +225,20 @@ pub struct PlaybackClock {
     pub confirmed: bool,
     pub state: Status,
     pub item_id: Option<String>,
+    pub song_id: Option<String>,
     pub started_at: Option<i64>,
     pub paused: bool,
     pub current_time_ms: i64,
     pub duration_ms: Option<u64>,
     pub position_source: &'static str,
     pub observed_at_ms: i64,
+    pub seek_generation: u64,
+    pub stale: bool,
     pub seek_supported: bool,
     pub seek_reason: &'static str,
+    pub contract_version: u32,
+    pub capabilities: PlaybackCapabilities,
+    pub position: PlaybackPosition,
 }
 
 impl State {
@@ -252,6 +265,7 @@ impl State {
             undone: Vec::new(),
             locked: false,
             settings,
+            playback: PlaybackPositionState::default(),
         }
     }
 
@@ -280,40 +294,185 @@ impl State {
         }
     }
 
+    pub fn sync_playback_position(&mut self) {
+        let item_id = self.current.as_ref().map(|item| item.item_id.clone());
+        let active = self.playback_active() && self.current.is_some();
+        if self.playback.item_id == item_id && self.playback.active == active {
+            return;
+        }
+        self.playback.seek_generation = self.playback.seek_generation.saturating_add(1);
+        self.playback.item_id = item_id;
+        self.playback.active = active;
+        self.playback.current_time_ms = None;
+        self.playback.duration_ms = None;
+        self.playback.position_source = "unknown";
+        self.playback.observed_at_ms = None;
+        self.playback.pending_seek_target_ms = None;
+        self.playback.pending_seek_requested_at_ms = None;
+        self.playback.pending_seek_generation = None;
+    }
+
+    pub fn record_playback_position(
+        &mut self,
+        item_id: &str,
+        current_time_ms: i64,
+        duration_ms: Option<u64>,
+        position_source: &str,
+        observed_at_ms: i64,
+        seek_generation: Option<u64>,
+    ) -> Result<bool, &'static str> {
+        self.sync_playback_position();
+        let current_matches = self.current.as_ref().map(|item| item.item_id.as_str())
+            == Some(item_id)
+            && self.playback.item_id.as_deref() == Some(item_id);
+        if !current_matches {
+            return Err("stale-item");
+        }
+        if position_source != "audio-clock" {
+            return Err("invalid-position-source");
+        }
+        if !self.playback.active {
+            return Err("not-playing");
+        }
+        if seek_generation.is_some_and(|generation| generation != self.playback.seek_generation) {
+            return Ok(false);
+        }
+        let duration_ms = duration_ms.filter(|duration| *duration > 0);
+        let current_time_ms = clamp_time_ms(current_time_ms, duration_ms);
+        self.playback.item_id = Some(item_id.to_string());
+        self.playback.current_time_ms = Some(current_time_ms);
+        self.playback.duration_ms = duration_ms;
+        self.playback.position_source = "audio-clock";
+        self.playback.observed_at_ms = Some(observed_at_ms.max(0));
+        self.playback.pending_seek_target_ms = None;
+        self.playback.pending_seek_requested_at_ms = None;
+        self.playback.pending_seek_generation = None;
+        Ok(true)
+    }
+
+    pub fn request_playback_seek(
+        &mut self,
+        item_id: &str,
+        target_time_ms: i64,
+        requested_at_ms: i64,
+    ) -> Result<u64, &'static str> {
+        self.sync_playback_position();
+        let current_matches = self.current.as_ref().map(|item| item.item_id.as_str())
+            == Some(item_id)
+            && self.playback.item_id.as_deref() == Some(item_id);
+        if !current_matches {
+            return Err("stale-item");
+        }
+        if !self.playback.active || !self.playback_confirmation().confirmed {
+            return Err("not-playing");
+        }
+        let target_time_ms = clamp_time_ms(target_time_ms, self.playback.duration_ms);
+        let generation = self.playback.seek_generation.saturating_add(1);
+        self.playback.seek_generation = generation;
+        self.playback.pending_seek_target_ms =
+            Some(u64::try_from(target_time_ms).unwrap_or_default());
+        self.playback.pending_seek_requested_at_ms = Some(requested_at_ms.max(0));
+        self.playback.pending_seek_generation = Some(generation);
+        Ok(generation)
+    }
+
     pub fn playback_clock(&self, now: i64, duration_ms: Option<u64>) -> PlaybackClock {
         let confirmation = self.playback_confirmation();
         let paused = confirmation.confirmed && self.status == Status::Break;
-        let elapsed = if confirmation.confirmed {
-            let started_at = self.song.started_at.unwrap_or(now);
-            let end = self.song.pause_start.unwrap_or(now);
-            end.saturating_sub(started_at)
-                .saturating_sub(self.song.paused_acc)
-                .max(0)
-        } else {
-            0
-        };
         let duration_ms = duration_ms.filter(|duration| *duration > 0);
-        let current_time_ms = duration_ms
-            .map(|duration| elapsed.min(i64::try_from(duration).unwrap_or(i64::MAX)))
-            .unwrap_or(elapsed);
+        let song_id = self
+            .current
+            .as_ref()
+            .and_then(|item| item.song_id.clone())
+            .filter(|song_id| !song_id.is_empty());
+        let seek_generation = self.playback.seek_generation;
+        let audio_matches = confirmation.confirmed
+            && self.playback.active
+            && self.playback.item_id == confirmation.item_id
+            && self.playback.position_source == "audio-clock"
+            && self.playback.current_time_ms.is_some()
+            && self.playback.observed_at_ms.is_some();
+        let pending_seek_timed_out = self.playback.pending_seek_generation == Some(seek_generation)
+            && self
+                .playback
+                .pending_seek_requested_at_ms
+                .is_some_and(|requested_at| {
+                    now.saturating_sub(requested_at) >= PLAYBACK_SEEK_TIMEOUT_MS
+                });
+        let mut stale = false;
+        let (current_time_ms, position_source, position_time_ms, position_observed_at_ms) =
+            if audio_matches {
+                let base = self.playback.current_time_ms.unwrap_or(0).max(0);
+                let observed_at = self.playback.observed_at_ms.unwrap_or(now).max(0);
+                let expired = now.saturating_sub(observed_at) > PLAYBACK_POSITION_TTL_MS;
+                if pending_seek_timed_out || expired {
+                    stale = true;
+                    let value = clamp_time_ms(base, duration_ms);
+                    (value, "audio-clock", Some(value), observed_at)
+                } else if paused {
+                    let value = clamp_time_ms(base, duration_ms);
+                    (value, "audio-clock", Some(value), observed_at)
+                } else {
+                    let elapsed = now.saturating_sub(observed_at).max(0);
+                    let effective = clamp_time_ms(base.saturating_add(elapsed), duration_ms);
+                    let base = clamp_time_ms(base, duration_ms);
+                    (effective, "audio-clock", Some(base), observed_at)
+                }
+            } else if confirmation.confirmed {
+                if pending_seek_timed_out {
+                    stale = true;
+                    let frozen_at = self.playback.pending_seek_requested_at_ms.unwrap_or(now);
+                    let value = clamp_time_ms(host_elapsed_ms(self, frozen_at), duration_ms);
+                    (value, "host-clock", Some(value), now)
+                } else {
+                    let value = clamp_time_ms(host_elapsed_ms(self, now), duration_ms);
+                    (value, "host-clock", Some(value), now)
+                }
+            } else {
+                (0, "unknown", None, now)
+            };
+        let position = PlaybackPosition {
+            item_id: confirmation.item_id.clone(),
+            song_id: song_id.clone(),
+            current_time_ms: position_time_ms,
+            duration_ms,
+            position_source,
+            observed_at_ms: position_observed_at_ms,
+            seek_generation,
+            stale,
+            seek_supported: false,
+        };
         PlaybackClock {
             confirmed: confirmation.confirmed,
             state: confirmation.state,
             item_id: confirmation.item_id,
+            song_id,
             started_at: confirmation.started_at,
             paused,
             current_time_ms,
             duration_ms,
-            position_source: if confirmation.confirmed {
-                "host-clock"
-            } else {
-                "unknown"
-            },
+            position_source,
             observed_at_ms: now,
+            seek_generation,
+            stale,
             seek_supported: false,
             seek_reason: "no-audio-player-integration",
+            contract_version: PLAYBACK_CONTRACT_VERSION,
+            capabilities: PlaybackCapabilities::default(),
+            position,
         }
     }
+}
+
+fn host_elapsed_ms(state: &State, at: i64) -> i64 {
+    if !state.playback_confirmation().confirmed {
+        return 0;
+    }
+    let started_at = state.song.started_at.unwrap_or(at);
+    let end = state.song.pause_start.unwrap_or(at);
+    end.saturating_sub(started_at)
+        .saturating_sub(state.song.paused_acc)
+        .max(0)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]

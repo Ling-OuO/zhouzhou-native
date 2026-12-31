@@ -87,8 +87,74 @@ function nowMs() {
   return Date.now() + clockOffset;
 }
 
+function stateIndicatesStartedPlayback(state) {
+  if (!state || state.endedAt) return false;
+  const started = state.song?.startedAt != null;
+  if (state.status === 'singing') return started;
+  return state.status === 'break' && state.break?.resumeTo === 'singing' && started;
+}
+
+function nestedPlaybackPosition(playback) {
+  const position = playback?.position;
+  if (!position || typeof position !== 'object') return null;
+  if (!Object.prototype.hasOwnProperty.call(position, 'currentTimeMs')) return null;
+  if (!Object.prototype.hasOwnProperty.call(position, 'observedAtMs')) return null;
+  if (position.observedAtMs == null || !Number.isFinite(Number(position.observedAtMs))) {
+    return null;
+  }
+  if (
+    position.currentTimeMs != null &&
+    !Number.isFinite(Number(position.currentTimeMs))
+  ) {
+    return null;
+  }
+  return position;
+}
+
 export function canonicalPlaybackFor(sourceView, now) {
+  const state = sourceView?.state;
   const playback = sourceView?.playback;
+  const currentId = state?.current?.itemId;
+  const nested = nestedPlaybackPosition(playback);
+  if (nested) {
+    const itemMatches = !nested.itemId || !currentId || nested.itemId === currentId;
+    const hasCurrentTime =
+      nested.currentTimeMs !== null && nested.currentTimeMs !== undefined;
+    const confirmedFlag =
+      playback?.confirmed === true ||
+      (playback?.confirmed === undefined && stateIndicatesStartedPlayback(state));
+    const confirmed = confirmedFlag && itemMatches && hasCurrentTime;
+    const paused =
+      confirmed &&
+      (typeof playback?.paused === 'boolean'
+        ? playback.paused
+        : state?.status === 'break' && state?.break?.resumeTo === 'singing');
+    const stale = nested.stale === true;
+    const observedAt = Number(nested.observedAtMs);
+    const base = hasCurrentTime ? Math.max(0, Number(nested.currentTimeMs) || 0) : 0;
+    const elapsed = confirmed && !paused && !stale ? Math.max(0, now - observedAt) : 0;
+    const durationValue =
+      nested.durationMs !== undefined ? nested.durationMs : playback?.durationMs;
+    const duration = Number(durationValue);
+    let songMs = confirmed ? base + elapsed : 0;
+    if (confirmed && Number.isFinite(duration) && duration > 0) {
+      songMs = Math.min(songMs, duration);
+    }
+    const seekGeneration = Number(nested.seekGeneration);
+    return {
+      songMs,
+      singing: confirmed && !paused,
+      paused,
+      started: confirmed,
+      source: 'canonical',
+      positionSource:
+        confirmed && typeof nested.positionSource === 'string'
+          ? nested.positionSource
+          : 'unknown',
+      stale,
+      seekGeneration: Number.isFinite(seekGeneration) ? seekGeneration : null,
+    };
+  }
   if (
     playback &&
     typeof playback === 'object' &&
@@ -97,19 +163,20 @@ export function canonicalPlaybackFor(sourceView, now) {
     Number.isFinite(Number(playback.currentTimeMs)) &&
     Number.isFinite(Number(playback.observedAtMs))
   ) {
-    const currentId = sourceView?.state?.current?.itemId;
     const itemMatches =
       !playback.itemId || !currentId || playback.itemId === currentId;
     const confirmed = playback.confirmed === true && itemMatches;
     const paused = confirmed && playback.paused === true;
+    const stale = playback.stale === true;
     const observedAt = Number(playback.observedAtMs);
     const base = Math.max(0, Number(playback.currentTimeMs) || 0);
-    const elapsed = confirmed && !paused ? Math.max(0, now - observedAt) : 0;
+    const elapsed = confirmed && !paused && !stale ? Math.max(0, now - observedAt) : 0;
     const duration = Number(playback.durationMs);
     let songMs = confirmed ? base + elapsed : 0;
     if (confirmed && Number.isFinite(duration) && duration > 0) {
       songMs = Math.min(songMs, duration);
     }
+    const seekGeneration = Number(playback.seekGeneration);
     return {
       songMs,
       singing: confirmed && !paused,
@@ -120,12 +187,16 @@ export function canonicalPlaybackFor(sourceView, now) {
         confirmed && typeof playback.positionSource === 'string'
           ? playback.positionSource
           : 'unknown',
+      stale,
+      seekGeneration: Number.isFinite(seekGeneration) ? seekGeneration : null,
     };
   }
   return {
     ...derivePlayback(sourceView?.state, now),
     source: 'fallback',
     positionSource: 'unknown',
+    stale: false,
+    seekGeneration: null,
   };
 }
 
@@ -164,7 +235,15 @@ export function resolveCanonicalDuration(lookupValue, current, playback) {
 }
 
 function resolvedDuration() {
-  return resolveCanonicalDuration(lookup, currentItem(), view?.playback);
+  const playback = view?.playback;
+  const position = playback?.position;
+  const canonical =
+    position &&
+    typeof position === 'object' &&
+    Object.prototype.hasOwnProperty.call(position, 'durationMs')
+      ? position
+      : playback;
+  return resolveCanonicalDuration(lookup, currentItem(), canonical);
 }
 
 function artistText(item) {
@@ -447,6 +526,9 @@ function paint(force = false) {
   const songMs = duration.ms ? Math.min(playback.songMs, duration.ms) : playback.songMs;
   document.body.dataset.playbackSource = playback.source;
   document.body.dataset.positionSource = playback.positionSource || 'unknown';
+  document.body.dataset.positionStale = playback.stale === true ? 'true' : 'false';
+  document.body.dataset.seekGeneration =
+    playback.seekGeneration == null ? '0' : String(playback.seekGeneration);
   renderSongCard(state);
   const percent = duration.ms ? Math.max(0, Math.min(100, (songMs / duration.ms) * 100)) : 0;
   els.progressFill.style.width = `${percent}%`;
@@ -480,7 +562,7 @@ function scheduleFrame() {
   rafId = 0;
   if (!view?.state || document.hidden) return;
   const playback = canonicalPlayback(nowMs());
-  if (!playback.singing) return;
+  if (!playback.singing || playback.stale) return;
   const tick = (timestamp) => {
     if (!view?.state || document.hidden) {
       rafId = 0;

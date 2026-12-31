@@ -173,8 +173,156 @@ function testDurationResolutionAndSourceContract() {
   for (const token of ['currentTimeMs', 'observedAtMs', 'positionSource', 'durationMs', 'playbackSource']) {
     assert.ok(lyricsSource.includes(token), `lyrics.js must consume canonical ${token}`);
   }
+  assert.ok(lyricsSource.includes('positionStale'), 'lyrics.js must mark stale playback');
+  assert.ok(lyricsSource.includes('seekGeneration'), 'lyrics.js must expose seek generation');
+  assert.ok(
+    lyricsSource.includes('dataset.positionStale') &&
+      lyricsSource.includes('dataset.seekGeneration'),
+    'lyrics.js must write stale and seek generation datasets',
+  );
   assert.ok(!lyricsSource.includes('240000') && !lyricsSource.includes('240_000'));
   assert.ok(!lyricsSource.includes('audio-clock'), 'overlay must not claim an audio clock');
+}
+
+function testNestedPositionTakesPriority() {
+  const view = viewWith({
+    confirmed: true,
+    paused: false,
+    currentTimeMs: 0,
+    durationMs: 999_000,
+    positionSource: 'unknown',
+    observedAtMs: 1_000,
+    itemId: 'q_1',
+    position: {
+      itemId: 'q_1',
+      songId: 'library-1',
+      currentTimeMs: 5_000,
+      durationMs: 269_000,
+      positionSource: 'host-clock',
+      observedAtMs: 10_000,
+      seekGeneration: 4,
+      stale: false,
+      seekSupported: false,
+    },
+  });
+  const playback = canonicalPlaybackFor(view, 13_000);
+  assert.equal(playback.source, 'canonical');
+  assert.equal(playback.songMs, 8_000);
+  assert.equal(playback.positionSource, 'host-clock');
+  assert.equal(playback.seekGeneration, 4);
+  assert.equal(playback.stale, false);
+}
+
+function testNestedStaleDoesNotExtrapolate() {
+  const view = viewWith({
+    confirmed: true,
+    paused: false,
+    position: {
+      itemId: 'q_1',
+      currentTimeMs: 5_000,
+      durationMs: 269_000,
+      positionSource: 'host-clock',
+      observedAtMs: 10_000,
+      seekGeneration: 2,
+      stale: true,
+      seekSupported: false,
+    },
+  });
+  const playback = canonicalPlaybackFor(view, 30_000);
+  assert.equal(playback.source, 'canonical');
+  assert.equal(playback.songMs, 5_000);
+  assert.equal(playback.stale, true);
+  assert.equal(playback.started, true);
+  assert.equal(playback.singing, true);
+}
+
+function testNestedAudioClockPassesThrough() {
+  const view = viewWith({
+    confirmed: true,
+    paused: false,
+    position: {
+      itemId: 'q_1',
+      currentTimeMs: 18_342,
+      durationMs: 269_000,
+      positionSource: 'audio-clock',
+      observedAtMs: 10_000,
+      seekGeneration: 9,
+      stale: false,
+      seekSupported: false,
+    },
+  });
+  const playback = canonicalPlaybackFor(view, 12_000);
+  assert.equal(playback.songMs, 20_342);
+  assert.equal(playback.positionSource, 'audio-clock');
+  assert.equal(playback.seekGeneration, 9);
+  assert.equal(playback.stale, false);
+}
+
+function testNestedNullPositionIsNotPlayback() {
+  const view = viewWith({
+    confirmed: true,
+    paused: false,
+    currentTimeMs: 5_000,
+    observedAtMs: 10_000,
+    positionSource: 'host-clock',
+    itemId: 'q_1',
+    position: {
+      itemId: 'q_1',
+      currentTimeMs: null,
+      durationMs: null,
+      positionSource: 'unknown',
+      observedAtMs: 10_000,
+      seekGeneration: 3,
+      stale: false,
+      seekSupported: false,
+    },
+  });
+  const playback = canonicalPlaybackFor(view, 12_000);
+  assert.equal(playback.source, 'canonical');
+  assert.equal(playback.singing, false);
+  assert.equal(playback.started, false);
+  assert.equal(playback.songMs, 0);
+  assert.equal(playback.positionSource, 'unknown');
+}
+
+function testNestedItemMismatchIsRejected() {
+  const view = viewWith({
+    confirmed: true,
+    paused: false,
+    position: {
+      itemId: 'old-item',
+      currentTimeMs: 5_000,
+      durationMs: 269_000,
+      positionSource: 'host-clock',
+      observedAtMs: 10_000,
+      stale: false,
+    },
+  });
+  const playback = canonicalPlaybackFor(view, 12_000);
+  assert.equal(playback.singing, false);
+  assert.equal(playback.started, false);
+  assert.equal(playback.songMs, 0);
+  assert.equal(playback.positionSource, 'unknown');
+}
+
+function testNestedUnknownDurationIsNotClamped() {
+  const position = {
+    itemId: 'q_1',
+    currentTimeMs: 297_000,
+    durationMs: null,
+    positionSource: 'host-clock',
+    observedAtMs: 300_000,
+    stale: false,
+  };
+  const view = viewWith({
+    confirmed: true,
+    paused: false,
+    position,
+  });
+  const playback = canonicalPlaybackFor(view, 300_000);
+  assert.equal(playback.songMs, 297_000);
+  assert.ok(playback.songMs > 240_000, 'unknown duration must not clamp at 4:00');
+  assert.equal(resolveCanonicalDuration(null, {}, position).ms, null);
 }
 
 const tests = [
@@ -185,6 +333,12 @@ const tests = [
   ['unknown duration and clamp', testUnknownDurationAndKnownDurationClamp],
   ['legacy fallback', testLegacyFallbackStillWorks],
   ['duration resolution and source contract', testDurationResolutionAndSourceContract],
+  ['nested position takes priority', testNestedPositionTakesPriority],
+  ['nested stale does not extrapolate', testNestedStaleDoesNotExtrapolate],
+  ['nested audio clock passes through', testNestedAudioClockPassesThrough],
+  ['nested null position is not playback', testNestedNullPositionIsNotPlayback],
+  ['nested item mismatch is rejected', testNestedItemMismatchIsRejected],
+  ['nested unknown duration is not clamped', testNestedUnknownDurationIsNotClamped],
 ];
 
 for (const [name, test] of tests) {

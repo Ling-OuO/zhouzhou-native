@@ -114,19 +114,29 @@ OBS 不是本项目组件，需单独安装。当前工程不会安装、启动�
 （默认透明背景；普通浏览器可加 `?preview=1` 预览深色背景）。旧版 `/overlay`
 路由与视觉完全保留，两者可以同时使用。
 
-- 叠层监听 `/events` 与 `/state`，按真实播放计时（`song.startedAt`、
-  `pausedAcc`、`pauseStart`）逐词/逐行高亮；暂停时歌词冻结。只有状态为
-  `singing` 才高亮，仅“已入队”时显示“等待开唱”，不会把入队当作播放。
-- 歌词通过 `/lyrics/current` 查询：优先 AMLL TTML DB（`amll-dev/amll-ttml-db`，
-  逐词 TTML），缺失时回退网易云 LRC（逐行）。每次返回都会标明来源、缓存命中
-  与失败原因（未找到/超时/限流/不可用/无效）。
+- 叠层监听 `/events` 与 `/state`，优先消费服务端 canonical `playback`
+  （`currentTimeMs`、`observedAtMs`、`paused`、`durationMs`、`positionSource`），
+  旧服务端缺少字段时才回退 `song.startedAt` / `pausedAcc` / `pauseStart`。
+  当前 `positionSource=host-clock` 是宿主计时，不是音频解码时钟；`seekSupported=false`
+  明确表示当前没有播放器 seek 集成。暂停时歌词冻结；只有实际开唱
+  （`status=singing` 且已有 `startedAt`）才高亮，仅“已入队”时显示“等待开唱”，
+  不会把入队当作播放。
+- 歌词通过只读 `GET /lyrics/current` 查询：优先 AMLL TTML DB
+  （`amll-dev/amll-ttml-db`，逐词 TTML），缺失时回退网易云 LRC（逐行）。
+  每次返回都会标明来源、缓存命中与失败原因（未找到/超时/限流/不可用/无效）。
+  GET 不写曲库、不触发 SSE；需要显式持久化时由主程序或接口调用
+  `POST /lyrics/current/resolve`，仅在稳定 `songId` 或唯一规范化歌名+歌手匹配时
+  写回，同名多候选会拒绝写回。
 - 歌词查询带 4 秒单请求超时、9 秒总预算、按来源限速（网易云 250ms、AMLL
   200ms），命中缓存 6 小时、未命中缓存 30 分钟、最多 256 条，同一首歌并发查询
-  会合并。只读取歌曲信息、真实时长与歌词，不下载音频。
+  会合并。对超时/限流/网络错误/5xx 做最多 3 次有限指数退避（200ms 起、上限
+  2s，支持 `Retry-After` 秒数与抖动），受 9 秒总预算约束。只读取歌曲信息、真实
+  时长与歌词，不下载音频。
 - 时长优先使用歌曲 metadata 的真实毫秒值（`durationMs`，兼容旧 `durationSec`），
-  查不到就显示“时长未知”，不再用固定 4:00 冒充真实时长。若曲库缺失时长/歌手，
-  打开歌词叠层时会在匹配成功后写回真实 metadata。
-- 拿不到歌词时叠层会显示明确空态与“重试”按钮，同时仍显示当前歌曲。
+  查不到就显示“时长未知”，不再用固定 4:00 冒充真实时长。打开叠层只查询并显示
+  真实 metadata，不会自动写回曲库；需要保存时显式调用上面的 resolve 接口。
+- 拿不到歌词时叠层会显示明确空态与“重试”按钮，同时仍显示当前歌曲；瞬态失败
+  自动按 1s、2s 最多重试两次，SSE 断开按 1s 起指数退避至 10s，手动点击立即重试。
 
 #### 3.1.1 预设模板（默认 `amll_like`）
 

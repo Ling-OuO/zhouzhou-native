@@ -7,6 +7,8 @@ use crate::error::ConsoleError;
 pub struct ConsoleConfig {
     pub preview_url: String,
     pub editor_url: String,
+    pub lyrics_url: String,
+    pub lyrics_api_url: String,
     pub refresh_interval: Duration,
 }
 
@@ -15,6 +17,8 @@ impl Default for ConsoleConfig {
         Self {
             preview_url: "http://127.0.0.1:8787/overlay".to_string(),
             editor_url: "http://127.0.0.1:8787/overlay?edit=1".to_string(),
+            lyrics_url: "http://127.0.0.1:8787/lyrics-overlay".to_string(),
+            lyrics_api_url: "http://127.0.0.1:8787".to_string(),
             refresh_interval: Duration::from_millis(500),
         }
     }
@@ -24,6 +28,8 @@ impl ConsoleConfig {
     pub fn validate(&self) -> Result<(), ConsoleError> {
         validate_local_url("preview_url", &self.preview_url)?;
         validate_local_url("editor_url", &self.editor_url)?;
+        validate_local_url("lyrics_url", &self.lyrics_url)?;
+        validate_local_url("lyrics_api_url", &self.lyrics_api_url)?;
         if self.refresh_interval < Duration::from_millis(100) {
             return Err(ConsoleError::new(
                 "invalid-config",

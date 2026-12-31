@@ -1,5 +1,8 @@
 use crate::backend::{ActionReceipt, ConsoleBackend, LibrarySongInput, SettingsInput};
 use crate::error::ConsoleError;
+use crate::lyrics::{
+    LyricsCatalogData, LyricsImportInput, LyricsImportReceipt, LyricsPanelData, LyricsPreviewMode,
+};
 use crate::model::ConsoleSnapshot;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +58,48 @@ pub trait ConsoleBridge: Send + Sync + 'static {
 
     fn preview_url(&self) -> String {
         crate::ConsoleConfig::default().preview_url
+    }
+
+    fn lyrics_url(&self) -> String {
+        String::new()
+    }
+
+    fn lyrics_catalog(&self) -> Result<LyricsCatalogData, ConsoleError> {
+        Err(ConsoleError::new(
+            "lyrics-service-unavailable",
+            "未连接本地歌词服务：此控制台未注入歌词服务",
+        ))
+    }
+
+    fn lyrics_panel(
+        &self,
+        _mode: LyricsPreviewMode,
+        _local_only: bool,
+        _now_ms: i64,
+    ) -> Result<LyricsPanelData, ConsoleError> {
+        Err(ConsoleError::new(
+            "lyrics-service-unavailable",
+            "未连接本地歌词服务：此控制台未注入歌词服务",
+        ))
+    }
+
+    fn import_lyrics(
+        &self,
+        _input: LyricsImportInput,
+        _now_ms: i64,
+    ) -> Result<LyricsImportReceipt, ConsoleError> {
+        Err(ConsoleError::new(
+            "lyrics-service-unavailable",
+            "未连接本地歌词服务：此控制台未注入歌词服务",
+        ))
+    }
+
+    fn pick_lyrics_file(&self) -> Result<Option<std::path::PathBuf>, String> {
+        Err("此控制台不支持选择歌词文件".into())
+    }
+
+    fn read_lyrics_file(&self, path: &std::path::Path) -> Result<(String, String), String> {
+        crate::lyrics::read_lyrics_text_file(path)
     }
 
     fn hotkey_warning(&self) -> Option<String> {
@@ -134,6 +179,39 @@ impl ConsoleBridge for ConsoleBackend {
 
     fn preview_url(&self) -> String {
         self.config().preview_url
+    }
+
+    fn lyrics_url(&self) -> String {
+        ConsoleBackend::lyrics_url(self)
+    }
+
+    fn lyrics_catalog(&self) -> Result<LyricsCatalogData, ConsoleError> {
+        ConsoleBackend::lyrics_catalog(self)
+    }
+
+    fn lyrics_panel(
+        &self,
+        mode: LyricsPreviewMode,
+        local_only: bool,
+        now_ms: i64,
+    ) -> Result<LyricsPanelData, ConsoleError> {
+        ConsoleBackend::lyrics_panel(self, mode, local_only, now_ms)
+    }
+
+    fn import_lyrics(
+        &self,
+        input: LyricsImportInput,
+        now_ms: i64,
+    ) -> Result<LyricsImportReceipt, ConsoleError> {
+        ConsoleBackend::import_lyrics(self, input, now_ms)
+    }
+
+    fn pick_lyrics_file(&self) -> Result<Option<std::path::PathBuf>, String> {
+        ConsoleBackend::pick_lyrics_file(self)
+    }
+
+    fn read_lyrics_file(&self, path: &std::path::Path) -> Result<(String, String), String> {
+        ConsoleBackend::read_lyrics_file(self, path)
     }
 
     fn hotkey_warning(&self) -> Option<String> {

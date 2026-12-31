@@ -422,6 +422,8 @@ async fn run() -> Result<(), String> {
     )));
     let (shutdown_tx, shutdown_rx) = watch::channel(());
     let overlay_url = format!("http://127.0.0.1:{}/overlay", cli.port);
+    let lyrics_api_url = format!("http://127.0.0.1:{}", cli.port);
+    let lyrics_url = format!("http://127.0.0.1:{}/lyrics-overlay", cli.port);
     let host = Arc::new(NativeHost::from_runtime(
         tokio::runtime::Handle::current(),
         runtime.clone(),
@@ -514,6 +516,8 @@ async fn run() -> Result<(), String> {
                 let config = ConsoleConfig {
                     editor_url: format!("{overlay_url}?edit=1"),
                     preview_url: overlay_url,
+                    lyrics_url,
+                    lyrics_api_url: lyrics_api_url.clone(),
                     ..ConsoleConfig::default()
                 };
                 let bridge = Arc::new(
@@ -522,6 +526,10 @@ async fn run() -> Result<(), String> {
                         .with_data_dir(data_dir)
                         .with_host_warning(warning_rx)
                         .with_artwork(frame_dir, zhouzhou_platform_windows::choose_artwork)
+                        .with_lyrics(
+                            lyrics_api_url,
+                            zhouzhou_platform_windows::choose_lyrics_file,
+                        )
                         .with_export_dir(export_dir)
                         .with_config(config)
                         .expect("local preview URL"),

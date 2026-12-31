@@ -25,7 +25,7 @@ mod wide;
 
 pub use autostart::{AutoStart, AutoStartStatus};
 pub use credential::{protect_credential, unprotect_credential, CredentialProtector, DpapiScope};
-pub use dialogs::choose_artwork;
+pub use dialogs::{choose_artwork, choose_lyrics_file};
 pub use dpi::{current_thread_dpi_awareness, dpi_for_window, enable_per_monitor_v2, DpiAwareness};
 pub use error::PlatformError;
 pub use hotkey::{Hotkey, HotkeyError, HotkeyEvent, HotkeyId, HotkeyManager, HotkeyModifiers};

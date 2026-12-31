@@ -17,6 +17,11 @@ use crate::hotkeys::{
     action_for_key, is_supported_key, normalize_key, HotkeyBinding, HotkeyRegistration,
     HotkeyRegistry,
 };
+use crate::lyrics::{
+    parse_lyrics_config, parse_lyrics_import_receipt, parse_lyrics_snapshot, parse_lyrics_sources,
+    snapshot_matches_current, LyricsCatalogData, LyricsImportInput, LyricsImportReceipt,
+    LyricsPanelData, LyricsPreviewMode,
+};
 use crate::model::{
     build_library_items, build_snapshot_from_view, snapshot_sessions, snapshot_statistics,
     ConsoleSnapshot, LibraryItemData, SnapshotView,
@@ -156,6 +161,7 @@ impl SettingsInput {
 }
 
 type ArtworkPicker = fn() -> Result<Option<std::path::PathBuf>, String>;
+type LyricsFilePicker = fn() -> Result<Option<std::path::PathBuf>, String>;
 
 #[derive(Clone)]
 struct CachedLibrary {
@@ -171,6 +177,9 @@ pub struct ConsoleBackend {
     data_dir: Option<PathBuf>,
     reconnect_handler: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     picker: Option<ArtworkPicker>,
+    lyrics_picker: Option<LyricsFilePicker>,
+    lyrics_api_base: Option<String>,
+    lyrics_client: reqwest::Client,
     runtime: Arc<AsyncMutex<CoreRuntime>>,
     runtime_handle: Handle,
     config: Arc<RwLock<ConsoleConfig>>,
@@ -182,6 +191,11 @@ pub struct ConsoleBackend {
 
 impl ConsoleBackend {
     pub fn new(runtime: Arc<AsyncMutex<CoreRuntime>>, runtime_handle: Handle) -> Self {
+        let lyrics_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             runtime,
             runtime_handle,
@@ -194,6 +208,9 @@ impl ConsoleBackend {
             data_dir: None,
             reconnect_handler: None,
             picker: None,
+            lyrics_picker: None,
+            lyrics_api_base: None,
+            lyrics_client,
             library_cache: Arc::new(RwLock::new(None)),
         }
     }
@@ -278,6 +295,16 @@ impl ConsoleBackend {
         self
     }
 
+    pub fn with_lyrics(
+        mut self,
+        api_base_url: impl Into<String>,
+        picker: LyricsFilePicker,
+    ) -> Self {
+        self.lyrics_api_base = Some(api_base_url.into().trim_end_matches('/').to_string());
+        self.lyrics_picker = Some(picker);
+        self
+    }
+
     pub fn with_reconnect(
         mut self,
         handler: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
@@ -291,6 +318,214 @@ impl ConsoleBackend {
     }
     pub(crate) fn select_artwork(&self) -> Result<Option<std::path::PathBuf>, String> {
         (self.picker.ok_or("请通过完整控制台选择图片")?)()
+    }
+
+    pub fn pick_lyrics_file(&self) -> Result<Option<std::path::PathBuf>, String> {
+        (self.lyrics_picker.ok_or("此控制台不支持选择歌词文件")?)()
+    }
+
+    pub fn read_lyrics_file(&self, path: &std::path::Path) -> Result<(String, String), String> {
+        crate::lyrics::read_lyrics_text_file(path)
+    }
+
+    pub fn lyrics_url(&self) -> String {
+        self.config().lyrics_url
+    }
+
+    fn lyrics_api_base(&self) -> Result<String, ConsoleError> {
+        self.lyrics_api_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+            .map(|base| base.trim_end_matches('/').to_string())
+            .ok_or_else(|| {
+                ConsoleError::new(
+                    "lyrics-service-unavailable",
+                    "未连接本地歌词服务：此控制台未注入歌词 API 地址",
+                )
+            })
+    }
+
+    fn lyrics_get_json(&self, path: &str) -> Result<Value, ConsoleError> {
+        let base = self.lyrics_api_base()?;
+        let url = format!("{base}{path}");
+        let client = self.lyrics_client.clone();
+        let response = self
+            .runtime_handle
+            .block_on(async move { client.get(&url).send().await })
+            .map_err(|error| {
+                ConsoleError::new(
+                    "lyrics-service-unavailable",
+                    format!("未连接本地歌词服务：{error}"),
+                )
+            })?;
+        let status = response.status();
+        let bytes = self
+            .runtime_handle
+            .block_on(async move { response.bytes().await })
+            .map_err(|error| {
+                ConsoleError::new(
+                    "lyrics-invalid-response",
+                    format!("读取本地歌词服务响应失败：{error}"),
+                )
+            })?;
+        let value = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
+            ConsoleError::new("lyrics-invalid-response", "本地歌词服务返回了非 JSON 响应")
+        })?;
+        if !status.is_success() {
+            let code = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("lyrics-http-error");
+            let message = value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("本地歌词服务返回错误");
+            return Err(ConsoleError::new(code, message));
+        }
+        Ok(value)
+    }
+
+    fn lyrics_post_json(&self, path: &str, body: Value) -> Result<Value, ConsoleError> {
+        let base = self.lyrics_api_base()?;
+        let url = format!("{base}{path}");
+        let client = self.lyrics_client.clone();
+        let response = self
+            .runtime_handle
+            .block_on(async move { client.post(&url).json(&body).send().await })
+            .map_err(|error| {
+                ConsoleError::new(
+                    "lyrics-service-unavailable",
+                    format!("未连接本地歌词服务：{error}"),
+                )
+            })?;
+        let status = response.status();
+        let bytes = self
+            .runtime_handle
+            .block_on(async move { response.bytes().await })
+            .map_err(|error| {
+                ConsoleError::new(
+                    "lyrics-invalid-response",
+                    format!("读取本地歌词服务响应失败：{error}"),
+                )
+            })?;
+        let value = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
+            ConsoleError::new("lyrics-invalid-response", "本地歌词服务返回了非 JSON 响应")
+        })?;
+        if !status.is_success() {
+            let code = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("lyrics-http-error");
+            let message = value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("本地歌词服务返回错误");
+            return Err(ConsoleError::new(code, message));
+        }
+        Ok(value)
+    }
+
+    /// Reads only the local lyrics configuration and source descriptions.
+    /// Never queries the current song and never triggers a provider.
+    pub fn lyrics_catalog(&self) -> Result<LyricsCatalogData, ConsoleError> {
+        let config_value = self.lyrics_get_json("/lyrics/config")?;
+        let sources_value = self.lyrics_get_json("/lyrics/sources")?;
+        Ok(LyricsCatalogData {
+            presets: parse_lyrics_config(&config_value)?,
+            sources: parse_lyrics_sources(&sources_value)?,
+        })
+    }
+
+    /// `local_only` is honored for the `Current` mode: it hits
+    /// `/lyrics/current?localOnly=1`, which only consults local user imports and
+    /// never calls the external lyrics provider.
+    pub fn lyrics_panel(
+        &self,
+        mode: LyricsPreviewMode,
+        local_only: bool,
+        now_ms: i64,
+    ) -> Result<LyricsPanelData, ConsoleError> {
+        let config_value = self.lyrics_get_json("/lyrics/config")?;
+        let sources_value = self.lyrics_get_json("/lyrics/sources")?;
+        let snapshot_value = match mode {
+            LyricsPreviewMode::Current if local_only => {
+                self.lyrics_get_json("/lyrics/current?localOnly=1")?
+            }
+            LyricsPreviewMode::Current => self.lyrics_get_json("/lyrics/current")?,
+            LyricsPreviewMode::Fixture => self.lyrics_get_json("/lyrics/preview?mode=fixture")?,
+            LyricsPreviewMode::Empty => self.lyrics_get_json("/lyrics/preview?mode=empty")?,
+        };
+        let snapshot = parse_lyrics_snapshot(&snapshot_value)?;
+        if mode == LyricsPreviewMode::Current {
+            let current = self.snapshot_at(now_ms)?.current;
+            let item_id = current.as_ref().map(|item| item.id.as_str()).unwrap_or("");
+            let song_id = current.as_ref().and_then(|item| item.song_id.as_deref());
+            let title = current
+                .as_ref()
+                .map(|item| item.title.as_str())
+                .unwrap_or("");
+            if !snapshot_matches_current(&snapshot, item_id, song_id, title) {
+                return Err(ConsoleError::new(
+                    "stale_current",
+                    "当前曲目已切换，旧歌词已丢弃，请刷新",
+                ));
+            }
+        }
+        Ok(LyricsPanelData {
+            snapshot,
+            presets: parse_lyrics_config(&config_value)?,
+            sources: parse_lyrics_sources(&sources_value)?,
+        })
+    }
+
+    pub fn import_lyrics(
+        &self,
+        input: LyricsImportInput,
+        now_ms: i64,
+    ) -> Result<LyricsImportReceipt, ConsoleError> {
+        let current = self
+            .snapshot_at(now_ms)?
+            .current
+            .ok_or_else(|| ConsoleError::new("no_current_song", "当前没有歌曲，无法绑定歌词"))?;
+        let item_id = if input.item_id.trim().is_empty() {
+            current.id.clone()
+        } else {
+            input.item_id.trim().to_string()
+        };
+        let mut payload = json!({
+            "itemId": item_id,
+            "title": if input.title.trim().is_empty() { current.title.clone() } else { input.title.trim().to_string() },
+            "text": input.text,
+        });
+        if let Some(song_id) = input
+            .song_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|song_id| !song_id.is_empty())
+            .map(str::to_string)
+            .or_else(|| current.song_id.clone())
+        {
+            payload["songId"] = Value::String(song_id);
+        }
+        if let Some(artist) = input
+            .artist
+            .as_deref()
+            .map(str::trim)
+            .filter(|artist| !artist.is_empty())
+        {
+            payload["artist"] = Value::String(artist.to_string());
+        }
+        if let Some(filename) = input
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|filename| !filename.is_empty())
+        {
+            payload["filename"] = Value::String(filename.to_string());
+        }
+        let response = self.lyrics_post_json("/lyrics/import", payload)?;
+        parse_lyrics_import_receipt(&response)
     }
 
     pub fn with_host_warning(mut self, warning: tokio::sync::watch::Receiver<String>) -> Self {
@@ -1588,5 +1823,411 @@ mod tests {
             safe_session_filename("2026-12-29_190000"),
             "2026-12-29_190000"
         );
+    }
+}
+
+#[cfg(test)]
+mod lyrics_http_tests {
+    use super::*;
+    use crate::lyrics::{LyricsImportInput, LyricsPreviewMode};
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex as StdMutex,
+        },
+        thread::JoinHandle,
+        time::Duration,
+    };
+    use zhouzhou_application::CoreRuntime;
+    use zhouzhou_domain::SongLibrary;
+
+    #[derive(Clone, Debug)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        body: String,
+    }
+
+    #[derive(Default)]
+    struct ServerState {
+        requests: Vec<RecordedRequest>,
+        current: Option<(String, Option<String>, String)>,
+    }
+
+    struct TestLyricsServer {
+        base_url: String,
+        state: Arc<StdMutex<ServerState>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl TestLyricsServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let state = Arc::new(StdMutex::new(ServerState::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let shared_state = Arc::clone(&state);
+            let stopping = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stopping.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            if let Some(request) = read_request(&mut stream) {
+                                let (status, body) = {
+                                    let guard = shared_state.lock().unwrap();
+                                    respond(&request, &guard)
+                                };
+                                let _ = write_response(&mut stream, status, &body);
+                                shared_state.lock().unwrap().requests.push(request);
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                base_url: format!("http://{address}"),
+                state,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn set_current(&self, item_id: String, song_id: Option<String>, title: String) {
+            self.state.lock().unwrap().current = Some((item_id, song_id, title));
+        }
+
+        fn paths(&self) -> Vec<String> {
+            self.state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .map(|request| request.path.clone())
+                .collect()
+        }
+
+        fn request(&self, method: &str, path: &str) -> Option<RecordedRequest> {
+            self.state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .find(|request| request.method == method && request.path == path)
+                .cloned()
+        }
+    }
+
+    impl Drop for TestLyricsServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(self.base_url.trim_start_matches("http://"));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn read_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+            if buffer.len() > 128 * 1024 {
+                return None;
+            }
+        };
+        let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+        let mut request_line = head.split("\r\n").next()?.split_whitespace();
+        let method = request_line.next()?.to_string();
+        let path = request_line.next()?.to_string();
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = buffer[header_end..].to_vec();
+        while body.len() < content_length {
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read]);
+        }
+        body.truncate(content_length);
+        Some(RecordedRequest {
+            method,
+            path,
+            body: String::from_utf8_lossy(&body).to_string(),
+        })
+    }
+
+    fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+        let reason = if status == 200 { "OK" } else { "Error" };
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes())?;
+        stream.flush()
+    }
+
+    fn current_response(state: &ServerState) -> String {
+        let (item_id, song_id, title) = state.current.clone().unwrap_or_default();
+        json!({
+            "ok": true,
+            "fixture": false,
+            "preview": false,
+            "song": {"itemId": item_id, "songId": song_id, "title": title, "artist": "虚构歌手", "durationMs": 185000},
+            "source": {"kind": "local-import", "provider": "local-import", "label": "本地导入（仅本机）", "authorization": "local-user-file"},
+            "lookup": {
+                "duration": {"durationMs": 185000, "source": "library", "status": "known"},
+                "lyricsStatus": "found",
+                "lyrics": {"provider": "local-import", "lines": [
+                    {"startMs": 0, "endMs": 4000, "text": "原创测试 · 第一行"},
+                    {"startMs": 4000, "endMs": 8000, "text": "只用于本地导入与预览"}
+                ]}
+            }
+        })
+        .to_string()
+    }
+
+    fn respond(request: &RecordedRequest, state: &ServerState) -> (u16, String) {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/lyrics/config") => (
+                200,
+                json!({
+                    "version": 1,
+                    "defaultPreset": "amll_like",
+                    "presets": [
+                        {"id": "amll_like", "label": "AMLL 聚焦", "description": "A", "variables": {"--ly-accent": "#8ec5ff"}},
+                        {"id": "ktv_glow", "label": "KTV 扫光", "description": "B", "variables": {"--ly-accent": "#39e6ff"}}
+                    ]
+                })
+                .to_string(),
+            ),
+            ("GET", "/lyrics/sources") => (
+                200,
+                json!({
+                    "ok": true,
+                    "loginSupported": false,
+                    "qrSupported": false,
+                    "authNote": "没有第三方账号登录或扫码授权能力",
+                    "sources": [
+                        {"id": "local-import", "label": "本地 LRC / 文本", "detail": "仅保存在本机", "kind": "user-provided", "authorization": "local-user-file", "loginSupported": false, "qrSupported": false, "enabled": true}
+                    ]
+                })
+                .to_string(),
+            ),
+            ("GET", "/lyrics/preview?mode=fixture") => (
+                200,
+                json!({
+                    "ok": true,
+                    "fixture": true,
+                    "preview": true,
+                    "previewMode": "fixture",
+                    "song": {"itemId": "preview-fixture", "title": "原创测试歌词", "artist": "虚构", "durationMs": 16000},
+                    "source": {"kind": "fixture", "provider": "test-fixture", "label": "原创测试歌词（仅预览）", "authorization": "fixture-only"},
+                    "lookup": {
+                        "duration": {"durationMs": 16000, "source": "fixture", "status": "known"},
+                        "lyricsStatus": "found",
+                        "lyrics": {"provider": "test-fixture", "lines": [{"startMs": 0, "endMs": 4000, "text": "原创测试 · 第一行"}]}
+                    }
+                })
+                .to_string(),
+            ),
+            ("GET", "/lyrics/preview?mode=empty") => (
+                200,
+                json!({
+                    "ok": true,
+                    "fixture": true,
+                    "preview": true,
+                    "previewMode": "empty",
+                    "song": {"itemId": "preview-empty", "title": "无歌词空态预览", "artist": "预览", "durationMs": null},
+                    "source": {"kind": "empty", "provider": "", "label": "无歌词空态（仅预览）", "authorization": "fixture-only"},
+                    "lookup": {"duration": {"durationMs": null, "source": "unknown", "status": "unknown"}, "lyricsStatus": "not_found", "lyrics": null}
+                })
+                .to_string(),
+            ),
+            ("GET", "/lyrics/current?localOnly=1") | ("GET", "/lyrics/current") => {
+                (200, current_response(state))
+            }
+            ("POST", "/lyrics/import") => (
+                200,
+                json!({
+                    "ok": true,
+                    "imported": true,
+                    "lineCount": 2,
+                    "timed": true,
+                    "filename": "测试.lrc",
+                    "source": {"kind": "local-import", "provider": "local-import", "label": "本地导入（仅本机）", "authorization": "local-user-file", "loginSupported": false, "qrSupported": false}
+                })
+                .to_string(),
+            ),
+            _ => (
+                404,
+                json!({"ok": false, "error": "not_found", "message": "unknown path"}).to_string(),
+            ),
+        }
+    }
+
+    fn fake_picker() -> Result<Option<std::path::PathBuf>, String> {
+        Ok(None)
+    }
+
+    fn singing_backend(
+        server: &TestLyricsServer,
+    ) -> (tokio::runtime::Runtime, ConsoleBackend, i64) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let now = 1_800_000_000_000i64;
+        let library: SongLibrary = serde_json::from_value(json!({
+            "songs": [{"id": "song-1", "title": "虚构曲", "durationSec": 185}]
+        }))
+        .unwrap();
+        let core = CoreRuntime::fresh(json!({"acceptRequests": true}), library, now);
+        let backend =
+            ConsoleBackend::new(Arc::new(AsyncMutex::new(core)), runtime.handle().clone())
+                .with_lyrics(server.base_url.clone(), fake_picker);
+        backend.start_stream(now).unwrap();
+        backend.add_song("虚构曲", now + 1).unwrap();
+        backend.press_hotkey("F1", None, now + 2).unwrap();
+        (runtime, backend, now)
+    }
+
+    #[test]
+    fn backend_calls_real_local_lyrics_http_endpoints_with_identity() {
+        let server = TestLyricsServer::start();
+        let (_runtime, backend, now) = singing_backend(&server);
+        let current = backend.snapshot_at(now + 3).unwrap().current.unwrap();
+        assert_eq!(current.song_id.as_deref(), Some("song-1"));
+        assert_eq!(current.title, "虚构曲");
+        server.set_current(
+            current.id.clone(),
+            current.song_id.clone(),
+            current.title.clone(),
+        );
+
+        let catalog = backend.lyrics_catalog().unwrap();
+        assert_eq!(catalog.presets.default_preset, "amll_like");
+        assert_eq!(catalog.presets.presets.len(), 2);
+        assert!(!catalog.sources.login_supported);
+        assert!(!catalog.sources.qr_supported);
+        assert_eq!(catalog.sources.sources.len(), 1);
+        assert!(server.paths().contains(&"/lyrics/config".to_string()));
+        assert!(server.paths().contains(&"/lyrics/sources".to_string()));
+
+        let fixture = backend
+            .lyrics_panel(LyricsPreviewMode::Fixture, false, now + 4)
+            .unwrap();
+        assert!(fixture.snapshot.fixture);
+        assert_eq!(fixture.snapshot.lines.len(), 1);
+        assert!(server
+            .paths()
+            .contains(&"/lyrics/preview?mode=fixture".to_string()));
+
+        let empty = backend
+            .lyrics_panel(LyricsPreviewMode::Empty, false, now + 5)
+            .unwrap();
+        assert!(empty.snapshot.is_empty_preview());
+        assert!(empty.snapshot.lines.is_empty());
+        assert!(server
+            .paths()
+            .contains(&"/lyrics/preview?mode=empty".to_string()));
+
+        let local = backend
+            .lyrics_panel(LyricsPreviewMode::Current, true, now + 6)
+            .unwrap();
+        assert_eq!(local.snapshot.source.kind, "local-import");
+        assert_eq!(local.snapshot.lines.len(), 2);
+        assert!(server
+            .paths()
+            .contains(&"/lyrics/current?localOnly=1".to_string()));
+
+        let full = backend
+            .lyrics_panel(LyricsPreviewMode::Current, false, now + 7)
+            .unwrap();
+        assert_eq!(full.snapshot.source.kind, "local-import");
+        assert!(server.paths().contains(&"/lyrics/current".to_string()));
+
+        let receipt = backend
+            .import_lyrics(
+                LyricsImportInput {
+                    item_id: String::new(),
+                    song_id: None,
+                    title: String::new(),
+                    artist: None,
+                    text: "[00:00.00]原创测试".into(),
+                    filename: Some("测试.lrc".into()),
+                },
+                now + 8,
+            )
+            .unwrap();
+        assert_eq!(receipt.line_count, 2);
+        let import_request = server.request("POST", "/lyrics/import").unwrap();
+        let body: Value = serde_json::from_str(&import_request.body).unwrap();
+        assert_eq!(body["itemId"], current.id);
+        assert_eq!(body["songId"], "song-1");
+        assert_eq!(body["title"], "虚构曲");
+        assert_eq!(body["filename"], "测试.lrc");
+        assert_eq!(body["text"], "[00:00.00]原创测试");
+    }
+
+    #[test]
+    fn backend_reports_unavailable_service_and_rejects_stale_current_identity() {
+        let closed = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let core = CoreRuntime::fresh(json!({}), SongLibrary::default(), 1_000);
+        let backend =
+            ConsoleBackend::new(Arc::new(AsyncMutex::new(core)), runtime.handle().clone())
+                .with_lyrics(format!("http://{closed}"), fake_picker);
+        let error = backend.lyrics_catalog().unwrap_err();
+        assert_eq!(error.code, "lyrics-service-unavailable");
+        let panel_error = backend
+            .lyrics_panel(LyricsPreviewMode::Fixture, false, 1_100)
+            .unwrap_err();
+        assert_eq!(panel_error.code, "lyrics-service-unavailable");
+
+        let server = TestLyricsServer::start();
+        let (_singing_runtime, singing, now) = singing_backend(&server);
+        server.set_current(
+            "other-item".into(),
+            Some("other-song".into()),
+            "另一首".into(),
+        );
+        let stale = singing
+            .lyrics_panel(LyricsPreviewMode::Current, true, now + 10)
+            .unwrap_err();
+        assert_eq!(stale.code, "stale_current");
     }
 }

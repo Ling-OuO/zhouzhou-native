@@ -1350,3 +1350,255 @@ async fn resolve_without_current_song_returns_empty_lookup() {
     assert_eq!(body["libraryRevision"], json!(library_revision));
     assert!(app.provider.queries.lock().await.is_empty());
 }
+
+#[tokio::test]
+async fn lyrics_sources_and_previews_are_explicit_and_local() {
+    let app = test_app();
+    let (status, sources) = get_json(&app, "/lyrics/sources").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sources["ok"], true);
+    assert_eq!(sources["loginSupported"], false);
+    assert_eq!(sources["qrSupported"], false);
+    assert!(sources["authNote"]
+        .as_str()
+        .unwrap()
+        .contains("没有第三方账号登录"));
+    let ids = sources["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|source| source["id"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec!["local-import", "amll-ttml-db", "netease-lrc"]);
+
+    let (status, fixture) = get_json(&app, "/lyrics/preview?mode=fixture").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fixture["fixture"], true);
+    assert_eq!(fixture["preview"], true);
+    assert_eq!(fixture["previewMode"], "fixture");
+    assert_eq!(fixture["source"]["kind"], "fixture");
+    assert_eq!(fixture["lookup"]["lyrics"]["provider"], "test-fixture");
+    assert_eq!(fixture["lookup"]["duration"]["durationMs"], 16_000);
+    assert!(fixture["lookup"]["lyrics"]["lines"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("原创测试"));
+
+    let (status, empty) = get_json(&app, "/lyrics/preview?mode=empty").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty["fixture"], true);
+    assert_eq!(empty["previewMode"], "empty");
+    assert_eq!(empty["source"]["kind"], "empty");
+    assert_eq!(empty["lookup"]["lyrics"], Value::Null);
+    assert_eq!(empty["lookup"]["duration"]["durationMs"], Value::Null);
+    assert_eq!(empty["lookup"]["duration"]["status"], "unknown");
+    assert!(app.provider.queries.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn lyrics_current_local_only_never_calls_provider_and_never_leaks_across_songs() {
+    let app = test_app_with_library(two_song_library());
+    add_song(&app, "晴天").await;
+    let (first_item, _, _) = current_snapshot(&app).await;
+
+    let (status, miss) = get_json(&app, "/lyrics/current?localOnly=1").await;
+    assert_eq!(status, StatusCode::OK, "{miss}");
+    assert_eq!(miss["source"]["kind"], "none");
+    assert_eq!(miss["lookup"]["lyricsStatus"], "not_found");
+    assert_eq!(miss["lookup"]["lyrics"], Value::Null);
+    assert!(
+        app.provider.queries.lock().await.is_empty(),
+        "localOnly must never call the external provider"
+    );
+
+    let (status, receipt) = post_json(
+        &app,
+        "/lyrics/import",
+        json!({
+            "itemId": first_item,
+            "songId": "s1",
+            "title": "晴天",
+            "text": "[00:01.00]晴天专属原创歌词\n[00:05.00]第二行\n"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+
+    let (status, hit) = get_json(&app, "/lyrics/current?localOnly=1").await;
+    assert_eq!(status, StatusCode::OK, "{hit}");
+    assert_eq!(hit["source"]["kind"], "local-import");
+    assert_eq!(
+        hit["lookup"]["lyrics"]["lines"][0]["text"],
+        "晴天专属原创歌词"
+    );
+    assert!(app.provider.queries.lock().await.is_empty());
+
+    add_song(&app, "七里香").await;
+    let (status, body) = post_json(&app, "/action", json!({"name": "F1", "args": {}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post_json(&app, "/action", json!({"name": "F1", "args": {}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (second_item, _, _) = current_snapshot(&app).await;
+    assert_ne!(second_item, first_item);
+
+    let (status, switched) = get_json(&app, "/lyrics/current?localOnly=1").await;
+    assert_eq!(status, StatusCode::OK, "{switched}");
+    assert_eq!(switched["song"]["itemId"], json!(second_item));
+    assert_eq!(switched["source"]["kind"], "none");
+    assert_eq!(switched["lookup"]["lyricsStatus"], "not_found");
+    assert_eq!(switched["lookup"]["lyrics"], Value::Null);
+    assert!(
+        app.provider.queries.lock().await.is_empty(),
+        "localOnly lookup after switching songs must not call the provider"
+    );
+
+    let (status, full) = get_json(&app, "/lyrics/current").await;
+    assert_eq!(status, StatusCode::OK, "{full}");
+    assert_eq!(app.provider.queries.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn lyrics_import_binds_current_item_uses_local_source_and_preserves_unknown_duration() {
+    let app = test_app();
+    add_song(&app, "晴天").await;
+    let (item_id, _, _) = current_snapshot(&app).await;
+    let lrc = "[ti:原创虚构测试]\n[00:01.00]原创第一行\n[00:05.00]原创第二行\n";
+    let (status, receipt) = post_json(
+        &app,
+        "/lyrics/import",
+        json!({
+            "itemId": item_id,
+            "songId": "s1",
+            "title": "晴天",
+            "artist": "周杰伦",
+            "text": lrc,
+            "filename": "C:\\private\\fixture.lrc"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["imported"], true);
+    assert_eq!(receipt["lineCount"], 2);
+    assert_eq!(receipt["timed"], true);
+    assert_eq!(receipt["filename"], "fixture.lrc");
+    assert_eq!(receipt["source"]["kind"], "local-import");
+    assert_eq!(receipt["duration"]["durationMs"], Value::Null);
+    assert_eq!(receipt["duration"]["status"], "unknown");
+
+    let (status, current) = get_json(&app, "/lyrics/current").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(current["source"]["kind"], "local-import");
+    assert_eq!(current["lookup"]["lyrics"]["provider"], "local-import");
+    assert_eq!(current["lookup"]["lyrics"]["format"], "lrc");
+    assert_eq!(
+        current["lookup"]["lyrics"]["lines"][0]["text"],
+        "原创第一行"
+    );
+    assert_eq!(current["lookup"]["duration"]["durationMs"], Value::Null);
+    assert_eq!(current["lookup"]["duration"]["status"], "unknown");
+    assert_eq!(current["lookup"]["duration"]["fallback"], false);
+    assert!(
+        app.provider.queries.lock().await.is_empty(),
+        "local import must take priority without calling the third-party provider"
+    );
+
+    let (status, receipt) = post_json(
+        &app,
+        "/lyrics/import",
+        json!({
+            "itemId": item_id,
+            "text": "[ti:虚构]\n第一行纯文本\n第二行纯文本\n",
+            "filename": "fixture.txt"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["timed"], false);
+    let (_, current) = get_json(&app, "/lyrics/current").await;
+    assert_eq!(current["lookup"]["lyrics"]["format"], "text");
+    assert_eq!(
+        current["lookup"]["lyrics"]["lines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(current["lookup"]["lyrics"]["lines"][0]["startMs"], 0);
+    assert_eq!(current["lookup"]["duration"]["durationMs"], Value::Null);
+    assert!(app.provider.queries.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn lyrics_import_rejects_wrong_identity_and_switching_song_never_leaks_old_lyrics() {
+    let app = test_app_with_library(two_song_library());
+    add_song(&app, "晴天").await;
+    add_song(&app, "七里香").await;
+    let (first_item, _, _) = current_snapshot(&app).await;
+
+    let (status, body) = post_json(
+        &app,
+        "/lyrics/import",
+        json!({"itemId": "other-item", "text": "不应导入"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "stale_current");
+
+    let (status, body) = post_json(
+        &app,
+        "/lyrics/import",
+        json!({"itemId": first_item, "songId": "s2", "text": "不应导入"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "song_binding_mismatch");
+
+    let (status, body) = post_json(&app, "/lyrics/import", json!({"text": "缺少 itemId"})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"], "item_id_required");
+
+    let (status, body) = post_json(
+        &app,
+        "/lyrics/import",
+        json!({
+            "itemId": first_item,
+            "songId": "s1",
+            "title": "晴天",
+            "artist": "周杰伦",
+            "text": "[00:01.00]晴天专属原创歌词\n"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, current) = get_json(&app, "/lyrics/current").await;
+    assert_eq!(current["source"]["kind"], "local-import");
+
+    let start = post_json(&app, "/action", json!({"name": "F1", "args": {}})).await;
+    assert_eq!(start.0, StatusCode::OK, "{}", start.1);
+    let finish = post_json(&app, "/action", json!({"name": "F1", "args": {}})).await;
+    assert_eq!(finish.0, StatusCode::OK, "{}", finish.1);
+    let (_, state) = get_json(&app, "/state").await;
+    assert_eq!(state["state"]["current"]["title"], "七里香");
+
+    let (_, current) = get_json(&app, "/lyrics/current").await;
+    assert_eq!(current["song"]["title"], "七里香");
+    assert_eq!(
+        current["song"]["itemId"],
+        state["state"]["current"]["itemId"]
+    );
+    assert_ne!(current["source"]["kind"], "local-import");
+    assert_ne!(
+        current["lookup"]["lyrics"]["lines"][0]["text"],
+        "晴天专属原创歌词"
+    );
+    assert_eq!(app.provider.queries.lock().await.len(), 1);
+
+    let (status, body) = post_json(
+        &app,
+        "/lyrics/import",
+        json!({"itemId": first_item, "text": "切换后不应写回旧曲目"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "stale_current");
+}

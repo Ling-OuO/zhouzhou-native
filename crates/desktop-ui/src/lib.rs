@@ -4,6 +4,7 @@ mod config;
 mod console;
 mod error;
 mod hotkeys;
+mod lyrics;
 mod model;
 mod style;
 
@@ -18,6 +19,11 @@ pub use error::ConsoleError;
 pub use hotkeys::{
     action_for_key, is_supported_key, normalize_key, HotkeyBinding, HotkeyRegistration,
     HotkeyRegistry,
+};
+pub use lyrics::{
+    LyricsCatalogData, LyricsConfigData, LyricsImportInput, LyricsImportReceipt, LyricsPanelData,
+    LyricsPresetData, LyricsPreviewMode, LyricsSnapshot, LyricsSourceMeta, LyricsSourceOption,
+    LyricsSourcesData,
 };
 pub use model::{
     build_snapshot, format_duration, ConsoleSnapshot, CurrentItem, LibraryItemData,

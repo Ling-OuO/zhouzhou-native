@@ -97,6 +97,7 @@ pub struct ServerContext {
     system_fonts: Arc<OnceLock<Vec<String>>>,
     cover: Arc<Mutex<Option<CachedCover>>>,
     resolve_cache: Arc<lyrics::ResolveCache>,
+    local_lyrics: Arc<lyrics::LocalLyricsStore>,
 }
 
 struct CachedCover {
@@ -115,6 +116,7 @@ impl ServerContext {
             Ok(provider) => Arc::new(provider),
             Err(error) => Arc::new(UnavailableLyricsProvider::new(format!("{error:?}"))),
         };
+        let local_lyrics = Arc::new(lyrics::LocalLyricsStore::new(&data_dir));
         Self {
             runtime,
             assets_dir,
@@ -128,6 +130,7 @@ impl ServerContext {
             system_fonts: Arc::new(OnceLock::new()),
             cover: Arc::new(Mutex::new(None)),
             resolve_cache: Arc::new(lyrics::ResolveCache::new()),
+            local_lyrics,
         }
     }
 
@@ -270,6 +273,9 @@ pub fn build_router(context: ServerContext) -> Router {
             post(lyrics::lyrics_current_resolve),
         )
         .route("/lyrics/config", get(lyrics::lyrics_config))
+        .route("/lyrics/sources", get(lyrics::lyrics_sources))
+        .route("/lyrics/import", post(lyrics::lyrics_import))
+        .route("/lyrics/preview", get(lyrics::lyrics_preview))
         .route("/state", get(state_get))
         .route("/render/walkman.svg", get(walkman_svg))
         .route("/events", get(events_get))

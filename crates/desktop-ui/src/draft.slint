@@ -17,6 +17,20 @@ export struct SceneRect {
     h: float,
 }
 
+export struct LyricRow {
+    text: string,
+    translation: string,
+    start-label: string,
+    timed: bool,
+}
+
+export struct LyricPresetRow {
+    id: string,
+    label: string,
+    description: string,
+    accent: color,
+}
+
 export global OverlayDraft {
     in-out property <string> form: "walkman";
     in-out property <string> theme: "sakura";
@@ -106,6 +120,44 @@ export global OverlayDraft {
     in-out property <float> scene-rows-origin-y;
     in-out property <float> scene-row-height;
     in-out property <float> scene-row-gap;
+
+    // ---- 歌词版（/lyrics-overlay）与设置页「歌词与歌曲信息」 ----
+    in-out property <string> mode: "legacy";
+    in-out property <string> lyrics-url-base: "";
+    in-out property <string> lyrics-url: "";
+    in-out property <string> lyrics-preset: "";
+    in-out property <[LyricPresetRow]> lyrics-presets;
+    in-out property <string> lyrics-preview-mode: "fixture";
+    in-out property <string> lyrics-service-status: "";
+    in-out property <bool> lyrics-service-ready: false;
+    in-out property <string> lyrics-auth-note: "";
+    in-out property <string> lyrics-sources-text: "";
+    in-out property <bool> lyrics-has-current: false;
+    in-out property <string> lyrics-current-item-id: "";
+    in-out property <string> lyrics-current-song-id: "";
+    in-out property <string> lyrics-current-title: "";
+    in-out property <string> lyrics-current-meta: "";
+    in-out property <string> lyrics-current-duration: "时长未知";
+    in-out property <string> lyrics-current-source: "尚未查询";
+    in-out property <string> lyrics-current-status: "未查询（不会自动请求第三方来源）";
+    in-out property <string> lyrics-current-duration-label: "时长未知（未使用 4:00 默认值）";
+    in-out property <string> lyrics-import-text: "";
+    in-out property <string> lyrics-import-filename: "";
+    in-out property <string> lyrics-import-status: "";
+    in-out property <string> lyrics-copy-status: "";
+    in-out property <string> lyrics-display-title: "";
+    in-out property <string> lyrics-display-meta: "";
+    in-out property <string> lyrics-display-source: "";
+    in-out property <string> lyrics-display-status: "";
+    in-out property <string> lyrics-display-duration: "";
+    in-out property <string> lyrics-display-empty: "";
+    in-out property <bool> lyrics-display-fixture: false;
+    in-out property <int> lyrics-active-index: -1;
+    in-out property <[LyricRow]> lyrics-lines;
+    in-out property <color> lyrics-accent: #8ec5ff;
+    in-out property <string> lyrics-preset-label: "";
+    in-out property <string> lyrics-preset-description: "";
+
     callback tick-preview(int);
     callback save;
     callback revert;
@@ -118,4 +170,12 @@ export global OverlayDraft {
     callback pick-art;
     callback load-art(string) -> image;
     pure callback parse-color(string, color) -> color;
+    callback set-mode(string);
+    callback set-lyrics-preset(string);
+    callback copy-lyrics-url();
+    callback set-lyrics-preview-mode(string);
+    callback refresh-lyrics();
+    callback import-lyrics-text();
+    callback pick-lyrics-file();
+    callback fill-lyrics-fixture();
 }

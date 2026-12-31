@@ -7,9 +7,11 @@ use zhouzhou_domain::{SongLibrary, Statistics};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CurrentItem {
     pub id: String,
+    pub song_id: Option<String>,
     pub kind_key: String,
     pub kind_label: String,
     pub title: String,
+    pub artist: Option<String>,
     pub meta: String,
     pub credit: String,
     pub cue: String,
@@ -1211,9 +1213,21 @@ fn parse_current_item(value: &Value) -> Option<CurrentItem> {
         .is_some_and(|song_id| !song_id.is_empty());
     Some(CurrentItem {
         id: item.id,
+        song_id: value
+            .get("songId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|song_id| !song_id.is_empty())
+            .map(str::to_string),
         kind_key,
         kind_label,
         title: item.title,
+        artist: value
+            .pointer("/credit/artist")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|artist| !artist.is_empty())
+            .map(str::to_string),
         meta: item.meta,
         credit: item.credit,
         cue: item.cue,

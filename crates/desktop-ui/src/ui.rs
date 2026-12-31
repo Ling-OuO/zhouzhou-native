@@ -102,7 +102,7 @@
 
     import { DesignTokens } from "design-tokens.slint";
     import { ActionButton, NavButton, MetricCard, TextField, ToggleField, SectionTitle, Label, Hint, Card, SaveRow, Field } from "widgets.slint";
-    import { OverlayEditor, DockPreview } from "editor.slint";
+    import { OverlayEditor, DockPreview, LyricsSettingsCard } from "editor.slint";
     export { OverlayDraft, SceneRect, Sticker } from "draft.slint";
 
     export component ConsoleWindow inherits Window {
@@ -194,6 +194,7 @@
 
         in-out property <bool> has-current: false;
         in-out property <string> current-id: "";
+        in-out property <string> current-song-id: "";
         in-out property <string> current-kind: "";
         in-out property <string> current-title: "队列还是空的";
         in-out property <string> current-meta: "添加歌曲或等待观众点歌";
@@ -2147,6 +2148,7 @@
                                         }
                                     }
                                 }
+                                if root.tab == 4 : LyricsSettingsCard { }
                                 if root.tab == 4 : Card {
                                     HorizontalLayout {
                                         spacing: 16px;

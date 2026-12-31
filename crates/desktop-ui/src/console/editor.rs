@@ -892,6 +892,20 @@ mod tests {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
             Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
         }
+
+        fn set_clipboard_text(&self, text: &str, _clipboard: slint::platform::Clipboard) {
+            *test_clipboard().lock().unwrap() = text.to_string();
+        }
+
+        fn clipboard_text(&self, _clipboard: slint::platform::Clipboard) -> Option<String> {
+            Some(test_clipboard().lock().unwrap().clone())
+        }
+    }
+
+    fn test_clipboard() -> &'static std::sync::Mutex<String> {
+        static CLIPBOARD: std::sync::OnceLock<std::sync::Mutex<String>> =
+            std::sync::OnceLock::new();
+        CLIPBOARD.get_or_init(|| std::sync::Mutex::new(String::new()))
     }
 
     fn preview_window() -> ConsoleWindow {

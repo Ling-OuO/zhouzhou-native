@@ -2,7 +2,7 @@ import { DesignTokens as T } from "design-tokens.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Canvas, StickerImage } from "canvas.slint";
 import { OverlayDraft as D } from "draft.slint";
-import { ActionButton, SectionTitle, Hint, Label, Field, ToggleField, Card } from "widgets.slint";
+import { ActionButton, SectionTitle, Hint, Label, Field, TextField, ToggleField, Card } from "widgets.slint";
 
 export { DockPreview } from "canvas.slint";
 
@@ -452,116 +452,445 @@ component Guide inherits VerticalLayout {
     }
 }
 
-export component OverlayEditor inherits VerticalLayout {
-    min-width: 728px;
-    min-height: 510px;
+export component LyricsSettingsCard inherits Card {
+    SectionTitle { text: "歌词与歌曲信息"; }
+    HorizontalLayout {
+        spacing: 12px;
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 10px;
+            background: T.subtle;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 4px;
+                alignment: start;
+                Hint { text: "当前歌曲"; }
+                Label {
+                    text: D.lyrics-has-current ? D.lyrics-current-title : "当前没有歌曲";
+                    font-weight: 600;
+                    overflow: elide;
+                    accessible-label: "歌词当前歌曲";
+                }
+                Hint {
+                    text: D.lyrics-current-meta == "" ? "歌手信息未设置" : D.lyrics-current-meta;
+                    overflow: elide;
+                }
+                Hint { text: "时长：" + D.lyrics-current-duration; }
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 10px;
+            background: T.subtle;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 4px;
+                alignment: start;
+                Hint { text: "当前歌词来源 / 状态"; }
+                Label {
+                    text: D.lyrics-current-source;
+                    font-weight: 600;
+                    overflow: elide;
+                    accessible-label: "歌词当前来源";
+                }
+                Hint { text: D.lyrics-current-status; overflow: elide; }
+                Hint { text: "时长：" + D.lyrics-current-duration-label; }
+            }
+        }
+    }
+    Hint {
+        text: "来源与授权：" + (D.lyrics-auth-note == "" ? D.lyrics-service-status : D.lyrics-auth-note);
+        wrap: word-wrap;
+    }
+    Hint {
+        text: "可用来源：" + (D.lyrics-sources-text == "" ? D.lyrics-service-status : D.lyrics-sources-text);
+        wrap: word-wrap;
+    }
+    Hint {
+        text: "当前版本没有第三方账号登录或扫码授权能力，因此不提供扫码/登录按钮；仅使用现有公共只读词库，以及你主动粘贴或选择的本地 LRC/文本。";
+        wrap: word-wrap;
+    }
+    VerticalLayout {
+        spacing: 6px;
+        Label { text: "导入本地歌词（LRC 或纯文本）到当前歌曲"; font-weight: 600; }
+        TextField {
+            height: 112px;
+            multiline: true;
+            placeholder: "粘贴 LRC（如 [00:12.50]歌词）或纯文本；仅保存在本机数据目录，不上传。";
+            text <=> D.lyrics-import-text;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton { width: 150px; label: "导入到当前歌曲"; primary: true; clicked => { D.import-lyrics-text(); } }
+            ActionButton { width: 152px; label: "选择 LRC/文本文件"; clicked => { D.pick-lyrics-file(); } }
+            ActionButton { width: 140px; label: "填入原创测试 LRC"; clicked => { D.fill-lyrics-fixture(); } }
+            ActionButton { width: 124px; label: "刷新歌词状态"; clicked => { D.refresh-lyrics(); } }
+        }
+        if D.lyrics-import-filename != "" : Hint { text: "已选择文件：" + D.lyrics-import-filename; overflow: elide; }
+        if D.lyrics-import-status != "" : Hint { text: D.lyrics-import-status; wrap: word-wrap; color: T.ink; }
+        Hint { text: "「刷新歌词状态」会查询当前歌曲：优先命中本地导入；未命中时才使用现有公共只读词库，不会登录账号或抓取受保护内容。"; wrap: word-wrap; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        Hint { text: "歌词叠层地址："; vertical-alignment: center; }
+        TextInput {
+            horizontal-stretch: 1;
+            font-family: "Consolas";
+            font-size: 12px;
+            color: T.ink;
+            vertical-alignment: center;
+            single-line: true;
+            read-only: true;
+            text: D.lyrics-url;
+        }
+        ActionButton { width: 140px; label: "复制歌词 OBS 地址"; clicked => { D.copy-lyrics-url(); } }
+    }
+    if D.lyrics-copy-status != "" : Hint { text: D.lyrics-copy-status; wrap: word-wrap; color: T.ink; }
+}
+
+export component LyricsEditor inherits VerticalLayout {
     spacing: 16px;
     HorizontalLayout {
         height: 36px;
         spacing: 8px;
-        ActionButton {
-            width: 92px;
-            label: "水平居中";
-            clicked => {
-                D.panel-x = max(0, (100 - D.panel-width.to-float()) / 2);
-                D.dirty = true;
+        Label { text: "歌词预设"; vertical-alignment: center; }
+        for preset in D.lyrics-presets : ActionButton {
+            label: preset.label;
+            selected: D.lyrics-preset == preset.id;
+            clicked => { D.set-lyrics-preset(preset.id); }
+        }
+        if D.lyrics-presets.length == 0 : Hint { text: "未加载到歌词预设（请检查本地歌词服务）"; horizontal-stretch: 1; }
+        Rectangle { horizontal-stretch: 1; }
+        ActionButton { width: 152px; label: "复制 OBS 歌词地址"; primary: true; clicked => { D.copy-lyrics-url(); } }
+    }
+    Rectangle {
+        height: 40px;
+        border-radius: 8px;
+        background: T.subtle;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 8px;
+            TextInput {
+                horizontal-stretch: 1;
+                font-family: "Consolas";
+                font-size: 13px;
+                color: T.ink;
+                vertical-alignment: center;
+                single-line: true;
+                read-only: true;
+                text: D.lyrics-url;
             }
-        }
-        ActionButton { width: 124px; label: "复制 OBS 地址"; clicked => { D.copy-url(); } }
-        ActionButton { width: 108px; label: "浏览器预览"; clicked => { D.preview(); } }
-        Hint {
-            horizontal-stretch: 1;
-            text: D.dirty ? "有未保存的更改" : "已保存";
-            horizontal-alignment: right;
-        }
-        if D.dirty || D.conflict : ActionButton {
-            width: 88px;
-            quiet: true;
-            label: "撤回更改";
-            clicked => { D.revert(); }
-        }
-        ActionButton {
-            width: 112px;
-            primary: true;
-            label: D.conflict ? "覆盖并保存" : "保存叠层";
-            clicked => { D.save(); }
+            Hint { text: D.lyrics-copy-status == "" ? "含 preset 的独立歌词地址；旧 /overlay 不变" : D.lyrics-copy-status; vertical-alignment: center; }
         }
     }
     HorizontalLayout {
         spacing: 16px;
         Rectangle {
-            width: min(420px, root.width * 0.39);
-            background: T.surface;
+            width: min(430px, root.width * 0.42);
+            background: #10141c;
             border-radius: 12px;
             VerticalLayout {
                 padding: 16px;
-                spacing: 12px;
+                spacing: 8px;
                 HorizontalLayout {
                     height: 22px;
-                    SectionTitle { text: "实时预览"; horizontal-stretch: 1; }
-                    Hint { text: D.hidden ? "叠层已隐藏" : "OBS  9∶16"; }
+                    Text {
+                        text: "歌词预览";
+                        color: #ffffff;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 14px;
+                        font-weight: 600;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: D.lyrics-display-fixture ? "仅预览（虚构/空态）" : "当前歌曲";
+                        color: #9fb0c8;
+                        font-family: "Microsoft YaHei UI";
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
                 }
-                Canvas { vertical-stretch: 1; }
+                Text {
+                    text: D.lyrics-display-title;
+                    color: #ffffff;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 20px;
+                    font-weight: 700;
+                    overflow: elide;
+                    accessible-label: "歌词预览标题";
+                }
+                Text { text: D.lyrics-display-meta; color: #9fb0c8; font-family: "Microsoft YaHei UI"; font-size: 12px; overflow: elide; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: D.lyrics-display-source; color: D.lyrics-accent; font-family: "Microsoft YaHei UI"; font-size: 12px; horizontal-stretch: 1; overflow: elide; }
+                    Text { text: D.lyrics-display-duration; color: #9fb0c8; font-family: "Microsoft YaHei UI"; font-size: 12px; }
+                }
+                Text { text: D.lyrics-display-status; color: #d7e1f0; font-family: "Microsoft YaHei UI"; font-size: 12px; overflow: elide; }
+                if D.lyrics-lines.length == 0 : Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 220px;
+                    border-radius: 10px;
+                    background: #18202c;
+                    VerticalLayout {
+                        alignment: center;
+                        padding: 18px;
+                        spacing: 8px;
+                        Text {
+                            text: D.lyrics-display-empty;
+                            color: #cbd5e1;
+                            font-family: "Microsoft YaHei UI";
+                            font-size: 13px;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                            accessible-label: "歌词空状态";
+                        }
+                    }
+                }
+                if D.lyrics-lines.length > 0 : ScrollView {
+                    vertical-stretch: 1;
+                    min-height: 220px;
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        for row[i] in D.lyrics-lines : Rectangle {
+                            border-radius: 8px;
+                            background: i == D.lyrics-active-index ? #1f2b3d : transparent;
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 3px;
+                                    border-radius: 2px;
+                                    background: i == D.lyrics-active-index ? D.lyrics-accent : transparent;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    alignment: center;
+                                    Text {
+                                        text: row.text;
+                                        color: i == D.lyrics-active-index ? D.lyrics-accent : #e2e8f0;
+                                        font-family: "Microsoft YaHei UI";
+                                        font-size: i == D.lyrics-active-index ? 17px : 14px;
+                                        font-weight: i == D.lyrics-active-index ? 700 : 400;
+                                        wrap: word-wrap;
+                                    }
+                                    if row.translation != "" : Text {
+                                        text: row.translation;
+                                        color: #93a4bc;
+                                        font-family: "Microsoft YaHei UI";
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                if row.timed && row.start-label != "" : Text {
+                                    text: row.start-label;
+                                    color: #64748b;
+                                    font-family: "Consolas";
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
                 Hint {
-                    height: 36px;
-                    horizontal-alignment: center;
-                    text: D.section == 3 ? "拖动揭晓条调整位置" : D.section == 2 ? "点选插画，拖动调整位置" :
-                        "拖动面板移位，拖右下角调宽\n保存后同步到 OBS 浏览器源";
+                    text: "原生预览按所选预设的强调色高亮当前行；OBS 浏览器源使用同一预设渲染。";
+                    color: #7c8ba1;
+                    wrap: word-wrap;
                 }
             }
         }
-        VerticalLayout {
+        ScrollView {
             horizontal-stretch: 1;
-            min-width: 410px;
-            spacing: 12px;
-            HorizontalLayout {
-                spacing: 4px;
-                height: 36px;
-                for name[i] in ["样式", "内容", "装饰", "盲盒", "氛围", "教程"] : Choice {
-                    label: name;
-                    selected: D.section == i;
-                    clicked => { D.section = i; }
+            min-width: 380px;
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+            VerticalLayout {
+                spacing: 12px;
+            Card {
+                SectionTitle { text: "预览内容"; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton { horizontal-stretch: 1; label: "当前歌曲"; selected: D.lyrics-preview-mode == "current"; clicked => { D.set-lyrics-preview-mode("current"); } }
+                    ActionButton { horizontal-stretch: 1; label: "原创测试歌词"; selected: D.lyrics-preview-mode == "fixture"; clicked => { D.set-lyrics-preview-mode("fixture"); } }
+                    ActionButton { horizontal-stretch: 1; label: "无歌词空态"; selected: D.lyrics-preview-mode == "empty"; clicked => { D.set-lyrics-preview-mode("empty"); } }
+                }
+                Hint { text: "「当前歌曲」只读取本地导入歌词，不会自动请求第三方来源；需要查询当前歌曲时点击下方按钮（会先查本地导入，未命中才使用现有公共只读词库）。"; wrap: word-wrap; }
+                ActionButton { width: 168px; label: "查询当前歌曲歌词"; clicked => { D.refresh-lyrics(); } }
+            }
+            Card {
+                SectionTitle { text: "当前预设"; }
+                Label { text: D.lyrics-preset-label == "" ? "未选择预设" : D.lyrics-preset-label; font-weight: 600; }
+                Hint { text: D.lyrics-preset-description == "" ? "从上方选择真实预设。" : D.lyrics-preset-description; wrap: word-wrap; }
+                Hint { text: "预设数量：" + D.lyrics-presets.length + "（来自 /lyrics/config 真实配置）"; wrap: word-wrap; }
+            }
+            Card {
+                SectionTitle { text: "当前歌曲与导入"; }
+                Hint {
+                    text: D.lyrics-has-current ? ("当前：" + D.lyrics-current-title + (D.lyrics-current-meta == "" ? "" : " · " + D.lyrics-current-meta)) : "当前没有歌曲";
+                    overflow: elide;
+                }
+                Hint { text: "来源：" + D.lyrics-current-source + " · 状态：" + D.lyrics-current-status; wrap: word-wrap; }
+                Hint { text: "时长：" + D.lyrics-current-duration-label; wrap: word-wrap; }
+                TextField {
+                    height: 72px;
+                    multiline: true;
+                    placeholder: "粘贴 LRC（如 [00:12.50]歌词）或纯文本，导入到当前歌曲；仅保存在本机。";
+                    text <=> D.lyrics-import-text;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton { horizontal-stretch: 1; label: "导入到当前歌曲"; primary: true; clicked => { D.import-lyrics-text(); } }
+                    ActionButton { horizontal-stretch: 1; label: "选择 LRC/文本文件"; clicked => { D.pick-lyrics-file(); } }
+                    ActionButton { horizontal-stretch: 1; label: "填入原创测试 LRC"; clicked => { D.fill-lyrics-fixture(); } }
+                }
+                if D.lyrics-import-filename != "" : Hint { text: "已选择：" + D.lyrics-import-filename; overflow: elide; }
+                if D.lyrics-import-status != "" : Hint { text: D.lyrics-import-status; wrap: word-wrap; color: T.ink; }
+                Hint { text: "同一导入入口也在「设置 → 歌词与歌曲信息」；两处共用文本、文件名与导入状态。"; wrap: word-wrap; }
+            }
+            Card {
+                SectionTitle { text: "来源与授权"; }
+                Hint { text: D.lyrics-sources-text == "" ? D.lyrics-service-status : D.lyrics-sources-text; wrap: word-wrap; }
+                Hint { text: D.lyrics-auth-note; wrap: word-wrap; }
+                Hint { text: "当前没有第三方账号登录/扫码授权能力，未提供扫码按钮。"; wrap: word-wrap; }
+            }
+            }
+        }
+    }
+}
+
+export component OverlayEditor inherits VerticalLayout {
+    min-width: 728px;
+    min-height: 510px;
+    spacing: 16px;
+    HorizontalLayout {
+        height: 32px;
+        spacing: 8px;
+        Label { text: "叠层版本"; vertical-alignment: center; }
+        ActionButton { width: 104px; compact: true; label: "旧版叠层"; selected: D.mode != "lyrics"; clicked => { D.set-mode("legacy"); } }
+        ActionButton { width: 104px; compact: true; label: "歌词版"; selected: D.mode == "lyrics"; clicked => { D.set-mode("lyrics"); } }
+        Hint {
+            horizontal-stretch: 1;
+            horizontal-alignment: right;
+            text: D.mode == "lyrics" ? "独立歌词叠层 /lyrics-overlay（含 preset）；旧版 /overlay 不受影响" : "旧版叠层 /overlay 原有功能保持不变";
+        }
+    }
+    if D.mode == "lyrics" : LyricsEditor { vertical-stretch: 1; }
+    if D.mode != "lyrics" : VerticalLayout {
+        spacing: 16px;
+        HorizontalLayout {
+            height: 36px;
+            spacing: 8px;
+            ActionButton {
+                width: 92px;
+                label: "水平居中";
+                clicked => {
+                    D.panel-x = max(0, (100 - D.panel-width.to-float()) / 2);
+                    D.dirty = true;
                 }
             }
-            if D.conflict : Hint {
-                text: "其他编辑器已修改叠层。撤回可载入新配置，继续保存会覆盖冲突项。";
-                color: T.ink;
+            ActionButton { width: 124px; label: "复制 OBS 地址"; clicked => { D.copy-url(); } }
+            ActionButton { width: 108px; label: "浏览器预览"; clicked => { D.preview(); } }
+            Hint {
+                horizontal-stretch: 1;
+                text: D.dirty ? "有未保存的更改" : "已保存";
+                horizontal-alignment: right;
             }
-            if D.section == 0 : ScrollView {
-                min-height: 0px;
-                vertical-stretch: 1;
-                content-width: self.visible-width;
-                StyleEditor { width: 100%; }
+            if D.dirty || D.conflict : ActionButton {
+                width: 88px;
+                quiet: true;
+                label: "撤回更改";
+                clicked => { D.revert(); }
             }
-            if D.section == 1 : ScrollView {
-                min-height: 0px;
-                vertical-stretch: 1;
-                content-width: self.visible-width;
-                ContentEditor { width: 100%; }
+            ActionButton {
+                width: 112px;
+                primary: true;
+                label: D.conflict ? "覆盖并保存" : "保存叠层";
+                clicked => { D.save(); }
             }
-            if D.section == 2 : ScrollView {
-                min-height: 0px;
-                vertical-stretch: 1;
-                content-width: self.visible-width;
-                DecorationEditor { width: 100%; }
+        }
+        HorizontalLayout {
+            spacing: 16px;
+            Rectangle {
+                width: min(420px, root.width * 0.39);
+                background: T.surface;
+                border-radius: 12px;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        height: 22px;
+                        SectionTitle { text: "实时预览"; horizontal-stretch: 1; }
+                        Hint { text: D.hidden ? "叠层已隐藏" : "OBS  9∶16"; }
+                    }
+                    Canvas { vertical-stretch: 1; }
+                    Hint {
+                        height: 36px;
+                        horizontal-alignment: center;
+                        text: D.section == 3 ? "拖动揭晓条调整位置" : D.section == 2 ? "点选插画，拖动调整位置" :
+                            "拖动面板移位，拖右下角调宽\n保存后同步到 OBS 浏览器源";
+                    }
+                }
             }
-            if D.section == 3 : ScrollView {
-                min-height: 0px;
-                vertical-stretch: 1;
-                content-width: self.visible-width;
-                RevealEditor { width: 100%; }
-            }
-            if D.section == 4 : ScrollView {
-                min-height: 0px;
-                vertical-stretch: 1;
-                content-width: self.visible-width;
-                AmbientEditor { width: 100%; }
-            }
-            if D.section == 5 : ScrollView {
-                min-height: 0px;
-                vertical-stretch: 1;
-                content-width: self.visible-width;
-                Guide { width: 100%; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 410px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 4px;
+                    height: 36px;
+                    for name[i] in ["样式", "内容", "装饰", "盲盒", "氛围", "教程"] : Choice {
+                        label: name;
+                        selected: D.section == i;
+                        clicked => { D.section = i; }
+                    }
+                }
+                if D.conflict : Hint {
+                    text: "其他编辑器已修改叠层。撤回可载入新配置，继续保存会覆盖冲突项。";
+                    color: T.ink;
+                }
+                if D.section == 0 : ScrollView {
+                    min-height: 0px;
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    StyleEditor { width: 100%; }
+                }
+                if D.section == 1 : ScrollView {
+                    min-height: 0px;
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    ContentEditor { width: 100%; }
+                }
+                if D.section == 2 : ScrollView {
+                    min-height: 0px;
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    DecorationEditor { width: 100%; }
+                }
+                if D.section == 3 : ScrollView {
+                    min-height: 0px;
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    RevealEditor { width: 100%; }
+                }
+                if D.section == 4 : ScrollView {
+                    min-height: 0px;
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    AmbientEditor { width: 100%; }
+                }
+                if D.section == 5 : ScrollView {
+                    min-height: 0px;
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    Guide { width: 100%; }
+                }
             }
         }
     }

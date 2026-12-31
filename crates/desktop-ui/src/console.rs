@@ -17,6 +17,7 @@ mod tray;
 use slint::{ComponentHandle, Model, ModelRc, VecModel, Weak};
 mod artwork;
 mod editor;
+mod lyrics;
 
 use crate::{
     backend::{unix_time_ms, LibrarySongInput, SettingsInput},
@@ -229,6 +230,7 @@ impl ConsoleApp {
                     if !poll && (animating || (preview && !timer_preview_shown.get())) {
                         ui.global::<generated::OverlayDraft>()
                             .invoke_tick_preview(elapsed);
+                        lyrics::tick(&ui, elapsed);
                     }
                     timer_preview_shown.set(preview);
                     let warning = timer_bridge.hotkey_warning().unwrap_or_default();
@@ -756,6 +758,7 @@ fn install_callbacks(
     });
 
     editor::install(ui, Arc::clone(&bridge), refresh_after_dispatch);
+    lyrics::install(ui, Arc::clone(&bridge), refresh_after_dispatch);
     let weak = ui.as_weak();
     let revert_bridge = Arc::clone(&bridge);
     ui.on_revert_settings_requested(move || {
@@ -978,6 +981,7 @@ fn apply_snapshot(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot, hotkey_warning
     if let Some(current) = &snapshot.current {
         ui.set_has_current(true);
         ui.set_current_id(current.id.clone().into());
+        ui.set_current_song_id(current.song_id.clone().unwrap_or_default().into());
         ui.set_current_kind(current.kind_label.clone().into());
         ui.set_current_title(current.title.clone().into());
         ui.set_current_meta(current.meta.clone().into());
@@ -989,6 +993,7 @@ fn apply_snapshot(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot, hotkey_warning
     } else {
         ui.set_has_current(false);
         ui.set_current_id("".into());
+        ui.set_current_song_id("".into());
         ui.set_current_kind("".into());
         ui.set_current_title("队列还是空的".into());
         ui.set_current_meta("添加歌曲或等待观众点歌".into());
@@ -1112,6 +1117,7 @@ fn apply_snapshot(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot, hotkey_warning
     }
 
     editor::sync(ui, snapshot);
+    lyrics::sync(ui, snapshot);
 
     ui.set_hotkey_warning(hotkey_warning.into());
 }

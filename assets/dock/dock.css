@@ -129,8 +129,27 @@ p.hint { margin: 6px 0 0; }
 .livestream { margin-top: 8px; }
 .cue { margin-top: 6px; padding: 8px 12px; border-radius: 12px; background: var(--amber-bg); color: #6b5200; font-weight: 700; font-size: 14px; line-height: 1.4; }
 .copybox { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 6px 0 0; }
-.val.editable { cursor: text; border-bottom: 1px dashed var(--line); }
-.val.editable:hover { color: var(--pink-d); }
+.song-title {
+  color: inherit;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.song-title:hover, .song-title:focus-visible { color: var(--pink-d); text-decoration: underline; }
+.song-title.val, .song-title.rank-name, .song-title.title { font-weight: 600; }
+.title-count { align-self: center; color: var(--ink3); font-size: 12px; white-space: nowrap; }
+.title-count.over-limit { color: var(--red); }
+.page[data-page="library"] .form-row { flex-wrap: wrap; }
+#library-list .row, #toast-text { overflow-wrap: anywhere; }
+.list .val { min-width: 5em; }
+.list .nick, .list .src { overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  #queue-list li { flex-wrap: wrap; }
+  #queue-list .src { order: 1; flex-basis: 100%; }
+}
 
 /* 统计页 */
 .stats-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }

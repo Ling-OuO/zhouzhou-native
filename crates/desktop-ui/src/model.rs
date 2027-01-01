@@ -17,6 +17,7 @@ pub struct CurrentItem {
     pub cue: String,
     pub is_blindbox: bool,
     pub is_drawn: bool,
+    pub has_song_title: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -27,6 +28,7 @@ pub struct QueueItemData {
     pub kind_key: String,
     pub kind_label: String,
     pub title: String,
+    pub artist: String,
     pub meta: String,
     pub detail: String,
     pub is_current: bool,
@@ -54,6 +56,7 @@ pub struct PendingItemData {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SungItemData {
     pub index_label: String,
+    pub song_id: String,
     pub title: String,
     pub meta: String,
     pub duration_text: String,
@@ -113,6 +116,12 @@ pub struct WorkflowItemData {
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
     pub updated_at: i64,
+}
+
+impl WorkflowItemData {
+    pub(crate) fn is_manual(&self) -> bool {
+        self.source == "manual" || (self.source.is_empty() && self.request_id.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -250,6 +259,8 @@ pub struct ConsoleSnapshot {
     pub status_key: String,
     pub status_label: String,
     pub status_detail: String,
+    pub undo_token: String,
+    pub undo_label: String,
     pub session_id: String,
     pub revision: u64,
     pub state_revision: u64,
@@ -618,6 +629,8 @@ pub(crate) fn build_snapshot_from_view(
         status_key,
         status_label,
         status_detail,
+        undo_token: String::new(),
+        undo_label: String::new(),
         session_id: state
             .get("sessionId")
             .and_then(Value::as_str)
@@ -1233,6 +1246,7 @@ fn parse_current_item(value: &Value) -> Option<CurrentItem> {
         cue: item.cue,
         is_blindbox,
         is_drawn,
+        has_song_title: item.has_song_title,
     })
 }
 
@@ -1247,11 +1261,6 @@ fn parse_queue_item(
 ) -> QueueItemData {
     let item = parse_item(value);
     let detail = format_parts(&[("", &item.credit), ("", &item.cue)]);
-    let editable = item.kind_key != "blindbox"
-        || value
-            .get("title")
-            .and_then(Value::as_str)
-            .is_some_and(|title| !title.trim().is_empty());
     QueueItemData {
         position: index as i32,
         index_label: format!("#{:02}", index + 1),
@@ -1259,6 +1268,12 @@ fn parse_queue_item(
         kind_key: item.kind_key,
         kind_label: item.kind_label,
         title: item.title,
+        artist: value
+            .pointer("/credit/artist")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
         meta: item.meta,
         detail,
         is_current,
@@ -1269,7 +1284,7 @@ fn parse_queue_item(
             .unwrap_or_else(|| "未知".to_string()),
         can_move_up: index > 0,
         can_move_down: index + 1 < len,
-        editable,
+        editable: item.has_song_title,
     }
 }
 
@@ -1407,6 +1422,7 @@ struct ParsedItem {
     kind_key: String,
     kind_label: String,
     title: String,
+    has_song_title: bool,
     meta: String,
     credit: String,
     cue: String,
@@ -1425,6 +1441,8 @@ fn parse_item(value: &Value) -> ParsedItem {
     };
     let raw_value = string_field(value, "value");
     let raw_title = string_field(value, "title");
+    // A legacy draw can have a real title without a recording ID.
+    let has_song_title = kind_key != "blindbox" || !raw_title.trim().is_empty();
     let title = if kind_key == "blindbox" {
         if raw_title.trim().is_empty() {
             if raw_value.trim().is_empty() {
@@ -1442,7 +1460,13 @@ fn parse_item(value: &Value) -> ParsedItem {
     };
 
     let mut meta_parts = Vec::new();
-    if kind_key == "blindbox" && !raw_value.trim().is_empty() {
+    if kind_key == "blindbox"
+        && value
+            .get("songId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+        && !raw_value.trim().is_empty()
+    {
         meta_parts.push(format!("标签：{}", raw_value.trim()));
     }
     if let Some(nick) = value
@@ -1462,6 +1486,7 @@ fn parse_item(value: &Value) -> ParsedItem {
         kind_key,
         kind_label,
         title,
+        has_song_title,
         meta: meta_parts.join(" · "),
         credit: format_credit(value),
         cue: value
@@ -1555,6 +1580,7 @@ fn parse_sung_item(value: &Value, index: usize) -> SungItemData {
     let ms = value.get("ms").and_then(Value::as_i64).unwrap_or(0);
     SungItemData {
         index_label: format!("#{:02}", index + 1),
+        song_id: string_field(value, "songId"),
         title,
         meta,
         duration_text: format_duration(ms),
@@ -1740,11 +1766,12 @@ fn extra_string(song: &zhouzhou_domain::Song, key: &str) -> String {
         .to_string()
 }
 
-fn source_label(source: &str) -> &str {
+pub(crate) fn source_label(source: &str) -> &str {
     match source {
         "manual" => "手动添加",
         "danmaku" => "弹幕点歌",
         "dyhub" => "DyHub",
+        "douyin-sdk" => "抖音直播",
         "userscript" => "用户脚本",
         "auto" => "自动通过",
         other => other,
@@ -1931,6 +1958,15 @@ mod tests {
         assert!(snapshot.queue[0].editable);
         assert!(!snapshot.queue[1].editable);
         assert!(snapshot.queue[2].editable);
+        for (index, entry) in view["state"]["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let current = parse_current_item(entry).unwrap();
+            assert_eq!(current.has_song_title, snapshot.queue[index].editable);
+        }
     }
 
     #[test]

@@ -9,11 +9,13 @@ use crate::model::ConsoleSnapshot;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConsoleCommand {
     Hotkey(String),
+    Undo(String),
     StartStream,
     EndStream,
     Reconnect,
     OpenDataDir,
     AddSong(String),
+    QueueLibrarySong { song_id: String, title: String },
     AddBlindbox(String),
     ApproveRequest(String),
     RejectRequest(String),
@@ -144,11 +146,15 @@ impl ConsoleBridge for ConsoleBackend {
                 self.toggle_overlay_hidden(now_ms)
             }
             ConsoleCommand::Hotkey(key) => self.press_hotkey(&key, None, now_ms),
+            ConsoleCommand::Undo(token) => self.undo_if_current(&token, now_ms),
             ConsoleCommand::StartStream => self.start_stream(now_ms),
             ConsoleCommand::EndStream => self.end_stream(now_ms),
             ConsoleCommand::Reconnect => self.reconnect(),
             ConsoleCommand::OpenDataDir => self.open_data_dir(),
             ConsoleCommand::AddSong(value) => self.add_song(&value, now_ms),
+            ConsoleCommand::QueueLibrarySong { song_id, title } => {
+                self.queue_library_song(&song_id, &title, now_ms)
+            }
             ConsoleCommand::AddBlindbox(value) => self.add_blindbox(&value, now_ms),
             ConsoleCommand::ApproveRequest(request_id) => self.approve_request(&request_id, now_ms),
             ConsoleCommand::RejectRequest(request_id) => self.reject_request(&request_id, now_ms),
@@ -324,6 +330,63 @@ mod tests {
         let snapshot = ConsoleBridge::snapshot(&backend, 1_100).unwrap();
         assert_eq!(snapshot.queue_count, 1);
         assert_eq!(snapshot.queue[0].title, "晴天");
+    }
+
+    #[test]
+    fn undo_rejects_a_changed_target_and_respects_the_undo_limit() {
+        let (_runtime, backend) = backend();
+        assert!(backend.snapshot_at(1_000).unwrap().undo_token.is_empty());
+        backend.add_song("晴天", 1_100).unwrap();
+        let first = backend.snapshot_at(1_110).unwrap();
+        assert_eq!(first.undo_label, "撤销加歌");
+        backend.add_song("青花瓷", 1_200).unwrap();
+        let error = backend
+            .dispatch(ConsoleCommand::Undo(first.undo_token), 1_210)
+            .unwrap_err();
+        assert_eq!(error.code, "undo-changed");
+        let next = backend.snapshot_at(1_220).unwrap();
+        assert_eq!(next.queue_count, 2);
+        backend
+            .dispatch(ConsoleCommand::Undo(next.undo_token), 1_230)
+            .unwrap();
+        let result = backend.snapshot_at(1_240).unwrap();
+        assert_eq!(result.queue_count, 1);
+        assert_eq!(result.queue[0].title, "晴天");
+        assert!(result.undo_token.is_empty());
+    }
+
+    #[test]
+    fn waiting_list_edits_protect_the_live_or_paused_song() {
+        let (_runtime, backend) = backend();
+        backend.add_song("晴天", 1_100).unwrap();
+        backend.add_song("夜曲", 1_200).unwrap();
+        backend.add_song("后来", 1_300).unwrap();
+        let rows = backend.snapshot_at(1_350).unwrap().queue;
+        backend.dispatch_hotkey_at("F1", 1_400).unwrap();
+        for now in [1_500, 1_700] {
+            assert!(backend.move_queue_item(&rows[1].id, 0, now).is_err());
+            assert!(backend.remove_queue_item(&rows[0].id, now).is_err());
+            assert!(backend.suspend_queue_item(&rows[0].id, now).is_err());
+            assert!(backend.move_queue_item("stale", 1, now).is_err());
+            backend.dispatch_hotkey_at("F2", now + 100).unwrap();
+        }
+        backend.move_queue_item(&rows[2].id, 1, 1_900).unwrap();
+        let result = backend.snapshot_at(2_000).unwrap();
+        assert!(result.is_singing);
+        assert_eq!(result.current.unwrap().title, "晴天");
+        assert_eq!(result.queue[1].title, "后来");
+    }
+
+    #[test]
+    fn an_unopened_blindbox_cannot_start_a_performance() {
+        let (_runtime, backend) = backend();
+        backend.add_blindbox("古风", 1_100).unwrap();
+        let error = backend.dispatch_hotkey_at("F1", 1_200).unwrap_err();
+        assert_eq!(error.code, "draw-first");
+        let snapshot = backend.snapshot_at(1_300).unwrap();
+        assert!(!snapshot.is_singing);
+        assert!(!snapshot.has_started);
+        assert_eq!(snapshot.queue_count, 1);
     }
 
     #[test]

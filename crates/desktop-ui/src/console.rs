@@ -304,7 +304,43 @@ fn install_callbacks(
     has_observer: bool,
 ) {
     let refresh_after_dispatch = !has_observer;
+    let song_names = ui.global::<generated::SongNames>();
+    song_names.set_limit(zhouzhou_domain::song_title::LIMIT as i32);
+    song_names.on_length(|value| zhouzhou_domain::song_title::length(&value) as i32);
     let weak = ui.as_weak();
+    song_names.on_copy_title(move |title| {
+        let Some(ui) = weak.upgrade() else { return };
+        let title = title.trim();
+        if title.is_empty() {
+            return;
+        }
+        if clipboard_copy(title) {
+            set_notice(&ui, &format!("已复制歌名《{title}》"), false);
+        } else {
+            set_notice(&ui, "歌名复制失败，请重试", true);
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_trimmed(|value| value.trim().into());
+    ui.on_preview_danmaku(|text| {
+        use zhouzhou_domain::{
+            danmaku::ItemKindWire, parse_command, parse_hold_command, HoldCommand,
+        };
+        if let Some(hold) = parse_hold_command(&text) {
+            return match hold {
+                HoldCommand::Suspend => "挂起自己的歌曲".into(),
+                HoldCommand::Resume => "恢复到队尾".into(),
+            };
+        }
+        let Some(command) = parse_command(&text) else {
+            return "普通弹幕".into();
+        };
+        let kind = match command.kind {
+            ItemKindWire::Song => "歌曲",
+            ItemKindWire::Blindbox => "盲盒",
+        };
+        format!("{kind} · {}", command.value).into()
+    });
     ui.on_filter_library(|rows, query, tag| {
         let q = query.trim().to_lowercase();
         if q.is_empty() && tag.is_empty() {
@@ -315,9 +351,15 @@ fn install_callbacks(
                 .filter(|song| {
                     (tag.is_empty() || song.tags.split(" / ").any(|t| t == tag.as_str()))
                         && (q.is_empty()
-                            || [&song.title, &song.artist, &song.aliases, &song.tags]
-                                .iter()
-                                .any(|v| v.to_lowercase().contains(&q)))
+                            || [
+                                &song.title,
+                                &song.artist,
+                                &song.aliases,
+                                &song.tags,
+                                &song.credit,
+                            ]
+                            .iter()
+                            .any(|v| v.to_lowercase().contains(&q)))
                 })
                 .collect::<Vec<_>>(),
         ))
@@ -355,7 +397,7 @@ fn install_callbacks(
             handler.as_ref(),
             ConsoleCommand::Reconnect,
             refresh_after_dispatch,
-        )
+        );
     });
     let weak = ui.as_weak();
     let handler = Arc::clone(&bridge);
@@ -365,7 +407,7 @@ fn install_callbacks(
             handler.as_ref(),
             ConsoleCommand::OpenDataDir,
             refresh_after_dispatch,
-        )
+        );
     });
     let weak = ui.as_weak();
     let handler = Arc::clone(&bridge);
@@ -375,7 +417,7 @@ fn install_callbacks(
             handler.as_ref(),
             ConsoleCommand::ClearQueue,
             refresh_after_dispatch,
-        )
+        );
     });
     let weak = ui.as_weak();
     let handler = Arc::clone(&bridge);
@@ -385,7 +427,7 @@ fn install_callbacks(
             handler.as_ref(),
             ConsoleCommand::RestoreSession(id.to_string()),
             refresh_after_dispatch,
-        )
+        );
     });
     let weak = ui.as_weak();
     let handler = Arc::clone(&bridge);
@@ -398,7 +440,7 @@ fn install_callbacks(
                 review_enabled,
             }),
             refresh_after_dispatch,
-        )
+        );
     });
     let weak = ui.as_weak();
     let bridge_for_hotkey = Arc::clone(&bridge);
@@ -407,6 +449,17 @@ fn install_callbacks(
             &weak,
             bridge_for_hotkey.as_ref(),
             ConsoleCommand::Hotkey(key.to_string()),
+            refresh_after_dispatch,
+        );
+    });
+
+    let weak = ui.as_weak();
+    let bridge_for_undo = Arc::clone(&bridge);
+    ui.on_undo_requested(move |token| {
+        execute(
+            &weak,
+            bridge_for_undo.as_ref(),
+            ConsoleCommand::Undo(token.to_string()),
             refresh_after_dispatch,
         );
     });
@@ -441,7 +494,21 @@ fn install_callbacks(
             bridge_for_song.as_ref(),
             ConsoleCommand::AddSong(value.to_string()),
             refresh_after_dispatch,
-        );
+        )
+    });
+
+    let weak = ui.as_weak();
+    let bridge_for_pick = Arc::clone(&bridge);
+    ui.on_queue_library_requested(move |song_id, title| {
+        execute(
+            &weak,
+            bridge_for_pick.as_ref(),
+            ConsoleCommand::QueueLibrarySong {
+                song_id: song_id.to_string(),
+                title: title.to_string(),
+            },
+            refresh_after_dispatch,
+        )
     });
 
     let weak = ui.as_weak();
@@ -452,7 +519,7 @@ fn install_callbacks(
             bridge_for_blindbox.as_ref(),
             ConsoleCommand::AddBlindbox(value.to_string()),
             refresh_after_dispatch,
-        );
+        )
     });
 
     let weak = ui.as_weak();
@@ -532,7 +599,7 @@ fn install_callbacks(
             if let Some(ui) = weak.upgrade() {
                 set_notice(&ui, "歌曲名不能为空", true);
             }
-            return;
+            return false;
         }
         execute(
             &weak,
@@ -542,7 +609,7 @@ fn install_callbacks(
                 title,
             },
             refresh_after_dispatch,
-        );
+        )
     });
 
     let weak = ui.as_weak();
@@ -809,7 +876,7 @@ fn execute(
     bridge: &dyn ConsoleBridge,
     command: ConsoleCommand,
     refresh_after_dispatch: bool,
-) {
+) -> bool {
     let now = unix_time_ms();
     let settings = match &command {
         ConsoleCommand::UpdateSettings(input) => Some(match input {
@@ -843,13 +910,26 @@ fn execute(
                     refresh_window(&ui, bridge, false);
                 }
             }
+            true
         }
         Err(error) => {
             if let Some(ui) = weak.upgrade() {
-                set_notice(&ui, &error.diagnostic_text(), true);
+                set_notice(&ui, &error.message, true);
             }
+            false
         }
     }
+}
+
+fn clipboard_copy(text: &str) -> bool {
+    use slint::platform::Clipboard::DefaultClipboard;
+
+    // Slint 1.19 exposes the active platform through its generated-code API.
+    slint::private_unstable_api::ensure_context().is_ok_and(|context| {
+        let platform = context.platform();
+        platform.set_clipboard_text(text, DefaultClipboard);
+        platform.clipboard_text(DefaultClipboard).as_deref() == Some(text)
+    })
 }
 
 fn set_notice(ui: &ConsoleWindow, message: &str, is_error: bool) {
@@ -881,6 +961,8 @@ fn apply_snapshot(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot, hotkey_warning
     ui.set_is_singing(snapshot.is_singing);
     ui.set_paused_song(snapshot.paused_song);
     ui.set_is_break(snapshot.is_break);
+    ui.set_undo_token(snapshot.undo_token.clone().into());
+    ui.set_undo_label(snapshot.undo_label.clone().into());
     ui.set_overlay_hidden(snapshot.overlay_hidden);
     ui.set_locked(snapshot.locked);
     ui.set_pending_count(snapshot.pending_count);
@@ -939,7 +1021,7 @@ fn apply_snapshot(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot, hotkey_warning
     let mut review_skipped = 0_u64;
     for item in &snapshot.workflow.items {
         // 手动 queue_add 事件可能同时缺少来源和请求 ID。
-        if item.source == "manual" || (item.source.is_empty() && item.request_id.is_empty()) {
+        if item.is_manual() {
             continue;
         }
         match item.status_key.as_str() {
@@ -985,24 +1067,28 @@ fn apply_snapshot(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot, hotkey_warning
         ui.set_current_song_id(current.song_id.clone().unwrap_or_default().into());
         ui.set_current_kind(current.kind_label.clone().into());
         ui.set_current_title(current.title.clone().into());
+        ui.set_current_artist(current.artist.as_deref().unwrap_or_default().into());
         ui.set_current_meta(current.meta.clone().into());
         ui.set_current_credit(current.credit.clone().into());
         ui.set_current_cue(current.cue.clone().into());
         ui.set_current_blindbox(current.is_blindbox);
         ui.set_current_drawn(current.is_drawn);
-        ui.set_current_editable(!current.is_blindbox || current.is_drawn);
+        ui.global::<generated::SongNames>()
+            .set_current_copyable(current.has_song_title);
     } else {
         ui.set_has_current(false);
         ui.set_current_id("".into());
         ui.set_current_song_id("".into());
         ui.set_current_kind("".into());
         ui.set_current_title("队列还是空的".into());
+        ui.set_current_artist("".into());
         ui.set_current_meta("添加歌曲或等待观众点歌".into());
         ui.set_current_credit("".into());
         ui.set_current_cue("".into());
         ui.set_current_blindbox(false);
         ui.set_current_drawn(false);
-        ui.set_current_editable(false);
+        ui.global::<generated::SongNames>()
+            .set_current_copyable(false);
     }
 
     if let Some(restore) = &snapshot.restore {
@@ -1059,6 +1145,20 @@ fn apply_snapshot(ui: &ConsoleWindow, snapshot: &ConsoleSnapshot, hotkey_warning
             .collect::<std::collections::BTreeSet<_>>();
         ui.set_library_tag_options(ModelRc::new(VecModel::from(
             tags.into_iter()
+                .map(slint::SharedString::from)
+                .collect::<Vec<_>>(),
+        )));
+        let blindbox_tags = snapshot
+            .library
+            .iter()
+            .filter(|song| song.allow_blindbox)
+            .flat_map(|song| song.tags.split(" / "))
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty() && *tag != "未分类")
+            .collect::<std::collections::BTreeSet<_>>();
+        ui.set_blindbox_tags(ModelRc::new(VecModel::from(
+            blindbox_tags
+                .into_iter()
                 .map(slint::SharedString::from)
                 .collect::<Vec<_>>(),
         )));
@@ -1131,6 +1231,7 @@ fn queue_rows(snapshot: &ConsoleSnapshot) -> ModelRc<QueueRow> {
             id: item.id.clone().into(),
             index: item.index_label.clone().into(),
             title: item.title.clone().into(),
+            artist: item.artist.clone().into(),
             meta: item.meta.clone().into(),
             detail: item.detail.clone().into(),
             position: item.position,
@@ -1156,6 +1257,7 @@ fn suspended_rows(snapshot: &ConsoleSnapshot) -> ModelRc<QueueRow> {
             id: item.id.clone().into(),
             index: item.index_label.clone().into(),
             title: item.title.clone().into(),
+            artist: item.artist.clone().into(),
             meta: item.meta.clone().into(),
             detail: item.detail.clone().into(),
             position: item.position,
@@ -1179,6 +1281,7 @@ fn pending_rows(snapshot: &ConsoleSnapshot) -> ModelRc<PendingRow> {
         .iter()
         .map(|item| PendingRow {
             request_id: item.request_id.clone().into(),
+            is_song: item.kind_key == "song",
             kind: item.kind_label.clone().into(),
             title: item.title.clone().into(),
             nick: item.nick.clone().into(),
@@ -1201,47 +1304,84 @@ fn workflow_rows(snapshot: &ConsoleSnapshot) -> ModelRc<WorkflowRow> {
         .map(|item| item.id.as_str());
     let rows = items
         .into_iter()
-        .map(|item| WorkflowRow {
-            item_id: item.item_id.clone().into(),
-            title: if item.title.is_empty() {
-                if item.value.is_empty() {
+        .map(|item| {
+            let title = if item.title.is_empty() {
+                &item.value
+            } else {
+                &item.title
+            };
+            let unopened = item.kind_key == "blindbox" && title == &item.value;
+            let manual = item.is_manual();
+            WorkflowRow {
+                item_id: item.item_id.clone().into(),
+                has_title: !unopened && !title.is_empty(),
+                title: if unopened {
+                    format!("盲盒 · {title}").into()
+                } else if title.is_empty() {
                     "未命名点歌".into()
                 } else {
-                    item.value.clone().into()
-                }
-            } else {
-                item.title.clone().into()
-            },
-            nick: if item.nick.is_empty() {
-                "匿名观众".into()
-            } else {
-                item.nick.clone().into()
-            },
-            source: if item.source.is_empty() {
-                "手动或未知来源".into()
-            } else {
-                item.source.clone().into()
-            },
-            status: item.status_label.clone().into(),
-            status_key: item.status_key.clone().into(),
-            reason: item.reason.clone().into(),
-            requested: format_event_time(item.requested_at).into(),
-            updated: format_event_time(item.updated_at.max(item.requested_at)).into(),
-            current: current_id == Some(item.item_id.as_str()),
+                    title.as_str().into()
+                },
+                nick: if !manual && item.nick.is_empty() {
+                    "匿名观众".into()
+                } else {
+                    item.nick.into()
+                },
+                source: if manual {
+                    "手动添加".into()
+                } else if item.source.is_empty() {
+                    "弹幕点歌".into()
+                } else {
+                    crate::model::source_label(&item.source).into()
+                },
+                status: item.status_label.into(),
+                status_key: item.status_key.into(),
+                reason: item.reason.into(),
+                requested: format_event_time(item.requested_at).into(),
+                updated: format_event_time(item.updated_at.max(item.requested_at)).into(),
+                current: current_id == Some(item.item_id.as_str()),
+            }
         })
         .collect::<Vec<_>>();
     ModelRc::new(VecModel::from(rows))
 }
 
 fn sung_rows(snapshot: &ConsoleSnapshot) -> ModelRc<SungRow> {
+    if snapshot.sung.is_empty() {
+        return ModelRc::default();
+    }
+    let by_id: std::collections::HashMap<_, _> = snapshot
+        .library
+        .iter()
+        .map(|song| (song.id.as_str(), song))
+        .collect();
     let rows = snapshot
         .sung
         .iter()
-        .map(|item| SungRow {
-            index: item.index_label.clone().into(),
-            title: item.title.clone().into(),
-            meta: item.meta.clone().into(),
-            duration: item.duration_text.clone().into(),
+        .map(|item| {
+            // A queue-only rename or a deleted recording can still be re-added by title.
+            let recording = by_id.get(item.song_id.as_str()).filter(|song| {
+                !item.song_id.is_empty()
+                    && (song.title == item.title
+                        || zhouzhou_domain::song_title::clip(&song.title) == item.title)
+            });
+            let artist = recording
+                .map(|song| song.artist.as_str())
+                .unwrap_or_default();
+            SungRow {
+                index: item.index_label.clone().into(),
+                song_id: recording
+                    .map(|song| song.id.as_str())
+                    .unwrap_or_default()
+                    .into(),
+                title: item.title.clone().into(),
+                meta: if artist.is_empty() {
+                    item.meta.clone().into()
+                } else {
+                    format!("{artist}  ·  {}", item.meta).into()
+                },
+                duration: item.duration_text.clone().into(),
+            }
         })
         .collect::<Vec<_>>();
     ModelRc::new(VecModel::from(rows))
@@ -1602,6 +1742,9 @@ fn workflow_signature(snapshot: &ConsoleSnapshot) -> String {
 
 fn sung_signature(snapshot: &ConsoleSnapshot) -> String {
     content_signature("s", |hasher| {
+        if snapshot.sung.iter().any(|item| !item.song_id.is_empty()) {
+            snapshot.library_revision.hash(hasher);
+        }
         snapshot.sung.len().hash(hasher);
         for item in &snapshot.sung {
             item.hash(hasher);
@@ -1648,6 +1791,7 @@ fn library_tags_signature(snapshot: &ConsoleSnapshot) -> String {
         snapshot.library.len().hash(hasher);
         for item in snapshot.library.iter() {
             item.tags.hash(hasher);
+            item.allow_blindbox.hash(hasher);
         }
     })
 }
@@ -1713,6 +1857,7 @@ fn fill_library_form(weak: &Weak<ConsoleWindow>, bridge: &dyn ConsoleBridge, son
             };
             ui.set_library_song_id(song.id.clone().into());
             ui.set_library_title(song.title.clone().into());
+            ui.set_original_library_title(song.title.clone().into());
             ui.set_library_duration(song.duration.clone().into());
             ui.set_library_aliases(song.aliases.clone().into());
             ui.set_library_blindbox(song.allow_blindbox);
@@ -1735,6 +1880,7 @@ fn clear_library_form(ui: &ConsoleWindow) {
     ui.set_library_aliases("".into());
     ui.set_library_blindbox(true);
     ui.set_library_title("".into());
+    ui.set_original_library_title("".into());
     ui.set_library_tags("".into());
     ui.set_library_artist("".into());
     ui.set_library_lyricist("".into());
@@ -1782,6 +1928,34 @@ mod tests {
         assert!(!second.current);
         assert!(second.can_up);
         assert!(!second.can_down);
+    }
+
+    #[test]
+    fn replay_keeps_the_recording_when_a_legacy_title_was_shortened() {
+        let short = "晚".repeat(20);
+        let original = format!("{short}风");
+        let library: SongLibrary = serde_json::from_value(json!({
+            "songs": [
+                {"id":"old", "title":original, "artist":"原唱"},
+                {"id":"other", "title":short, "artist":"翻唱"}
+            ]
+        }))
+        .unwrap();
+        let view = json!({"state":{"sung":[
+            {"songId":"old", "title":original},
+            {"songId":"old", "title":short},
+            {"songId":"old", "title":"手动改名"},
+            {"title":short}
+        ]}});
+        let snapshot = build_snapshot(&view, &library);
+        let rows = sung_rows(&snapshot);
+        assert!(rows.row_data(0).unwrap().song_id.is_empty());
+        assert!(rows.row_data(1).unwrap().song_id.is_empty());
+        let clipped = rows.row_data(2).unwrap();
+        assert_eq!(clipped.song_id, "old");
+        assert!(clipped.meta.contains("原唱"));
+        assert_eq!(clipped.title.as_str(), short);
+        assert_eq!(rows.row_data(3).unwrap().title.as_str(), original);
     }
 
     #[test]

@@ -148,8 +148,6 @@ fn form_patch(d: &OverlayDraft<'_>) -> Result<Value, ConsoleError> {
 }
 
 fn copy_url(ui: &ConsoleWindow) {
-    use slint::platform::Clipboard::DefaultClipboard;
-
     let url = ui.global::<OverlayDraft>().get_url();
     let url = url.trim();
     if url.is_empty() {
@@ -157,13 +155,7 @@ fn copy_url(ui: &ConsoleWindow) {
         return;
     }
 
-    // Slint 1.19 exposes the active platform through its generated-code API.
-    let copied = slint::private_unstable_api::ensure_context().is_ok_and(|context| {
-        let platform = context.platform();
-        platform.set_clipboard_text(url, DefaultClipboard);
-        platform.clipboard_text(DefaultClipboard).as_deref() == Some(url)
-    });
-    if copied {
+    if super::clipboard_copy(url) {
         set_notice(ui, "叠层地址已复制", false);
     } else {
         set_notice(ui, "复制失败，请重试", true);

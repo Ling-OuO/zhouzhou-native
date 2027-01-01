@@ -6,6 +6,7 @@
 //! query `/lyrics/current` with provider fallback are explicit user clicks on
 //! 「刷新歌词状态」/「查询当前歌曲歌词」.
 use super::{
+    clipboard_copy,
     generated::{LyricCandidateRow, LyricPresetRow, LyricRow, OverlayDraft},
     set_notice, ConsoleWindow,
 };
@@ -329,16 +330,6 @@ fn active_index_for(lines: &[LyricLineData], time_ms: u64, loop_total_ms: Option
     } else {
         -1
     }
-}
-
-fn clipboard_copy(text: &str) -> bool {
-    use slint::platform::Clipboard::DefaultClipboard;
-
-    slint::private_unstable_api::ensure_context().is_ok_and(|context| {
-        let platform = context.platform();
-        platform.set_clipboard_text(text, DefaultClipboard);
-        platform.clipboard_text(DefaultClipboard).as_deref() == Some(text)
-    })
 }
 
 struct DisplayData<'a> {

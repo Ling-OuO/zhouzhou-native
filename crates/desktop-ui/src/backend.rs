@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex as AsyncMutex;
 use zhouzhou_application::{ActionResponse, CoreRuntime, LibraryResponse, SessionExport};
-use zhouzhou_domain::{SongLibrary, Status};
+use zhouzhou_domain::{song_title, SongLibrary, Status};
 
 use crate::config::{ConsoleConfig, ExternalUrlOpener, SystemUrlOpener};
 use crate::error::ConsoleError;
@@ -760,8 +760,8 @@ impl ConsoleBackend {
             .read()
             .ok()
             .and_then(|cache| cache.clone());
-        let (parts, library, stats, last_danmaku, statistics, sessions, library_revision) = self
-            .read_runtime(|runtime| {
+        let (parts, library, stats, last_danmaku, statistics, sessions, library_revision, undo) =
+            self.read_runtime(|runtime| {
                 let parts = runtime.view_parts(now_ms);
                 let library_revision = runtime.library_revision();
                 let library = if cached_library
@@ -784,6 +784,7 @@ impl ConsoleBackend {
                     statistics,
                     sessions,
                     library_revision,
+                    undo_preview(runtime),
                 )
             });
         let cached_library = match (library, cached_library) {
@@ -843,6 +844,10 @@ impl ConsoleBackend {
             snapshot.statistics = snapshot_statistics(&statistics);
         }
         snapshot.sessions = snapshot_sessions(&sessions);
+        if let Some((token, label)) = undo {
+            snapshot.undo_token = token;
+            snapshot.undo_label = label.to_string();
+        }
         snapshot.danmaku_accepted = stats
             .get("accepted")
             .and_then(Value::as_i64)
@@ -934,6 +939,30 @@ impl ConsoleBackend {
         Ok(receipt(action, message))
     }
 
+    pub(crate) fn undo_if_current(
+        &self,
+        expected: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        // New chat messages can change the last undoable event between rendering
+        // the button and clicking it. Verify and dispatch under one runtime lock.
+        let result = self.mutate_runtime(|runtime| {
+            let Some((token, label)) = undo_preview(runtime) else {
+                return Ok(None);
+            };
+            if expected != token {
+                return Ok(None);
+            }
+            let response = runtime.perform_action("F4", json!({}), now_ms)?;
+            Ok(Some((response, label)))
+        })?;
+        let (response, label) = result.ok_or_else(|| {
+            ConsoleError::new("undo-changed", "最近操作已变化，请核对撤销按钮后再试")
+        })?;
+        ensure_action_ok(&response)?;
+        Ok(receipt("F4", format!("已{label}")))
+    }
+
     pub fn dispatch_hotkey_at(
         &self,
         key: &str,
@@ -968,6 +997,27 @@ impl ConsoleBackend {
         Ok(receipt("addSong", format!("已添加歌曲：{value}")))
     }
 
+    pub(crate) fn queue_library_song(
+        &self,
+        song_id: &str,
+        title: &str,
+        now_ms: i64,
+    ) -> Result<ActionReceipt, ConsoleError> {
+        let song_id = required_text(song_id, "曲目编号")?;
+        let title = required_text(title, "歌曲名")?;
+        self.perform(
+            "addSong",
+            json!({"value": title, "songId": song_id}),
+            now_ms,
+        )?;
+        let message = if song_title::length(title) > song_title::LIMIT {
+            format!("已取歌名前 {} 字加入队尾", song_title::LIMIT)
+        } else {
+            format!("《{title}》已加入队尾")
+        };
+        Ok(receipt("addSong", message))
+    }
+
     pub fn add_blindbox(&self, tag: &str, now_ms: i64) -> Result<ActionReceipt, ConsoleError> {
         let tag = required_text(tag, "盲盒标签")?;
         self.perform("addBlindbox", json!({"value": tag}), now_ms)?;
@@ -979,13 +1029,46 @@ impl ConsoleBackend {
         Ok(receipt("consoleClear", "已清空点歌队列"))
     }
 
+    // The first waiting row can become the live song between a click and
+    // dispatch. Validate the row and destination under the same lock as the edit.
+    fn edit_queue_row(
+        &self,
+        action: &str,
+        item_id: &str,
+        destination: Option<usize>,
+        now_ms: i64,
+    ) -> Result<(), ConsoleError> {
+        let item_id = required_text(item_id, "队列项目编号")?;
+        let response = self.mutate_runtime(|runtime| {
+            let state = runtime.state();
+            let position = state.queue.iter().position(|item| item.item_id == item_id);
+            let first_waiting = usize::from(state.song.started_at.is_some());
+            let waiting = position.is_some_and(|index| index >= first_waiting);
+            let held = action == "removeItem"
+                && state.suspended.iter().any(|item| item.item_id == item_id);
+            if !waiting && !held {
+                return Ok(None);
+            }
+            let mut args = json!({"itemId": item_id});
+            if let Some(index) = destination {
+                if !(first_waiting..state.queue.len()).contains(&index) {
+                    return Ok(None);
+                }
+                args["toIndex"] = json!(index);
+            }
+            runtime.perform_action(action, args, now_ms).map(Some)
+        })?;
+        let response = response
+            .ok_or_else(|| ConsoleError::new("queue-changed", "队列已变化，请重新选择待唱歌曲"))?;
+        ensure_action_ok(&response)
+    }
+
     pub fn remove_queue_item(
         &self,
         item_id: &str,
         now_ms: i64,
     ) -> Result<ActionReceipt, ConsoleError> {
-        let item_id = required_text(item_id, "队列项目编号")?;
-        self.perform("removeItem", json!({"itemId": item_id}), now_ms)?;
+        self.edit_queue_row("removeItem", item_id, None, now_ms)?;
         Ok(receipt("removeItem", "已从队列移除"))
     }
 
@@ -994,8 +1077,7 @@ impl ConsoleBackend {
         item_id: &str,
         now_ms: i64,
     ) -> Result<ActionReceipt, ConsoleError> {
-        let item_id = required_text(item_id, "队列项目编号")?;
-        self.perform("suspendItem", json!({"itemId": item_id}), now_ms)?;
+        self.edit_queue_row("suspendItem", item_id, None, now_ms)?;
         Ok(receipt("suspendItem", "已挂起，等待恢复"))
     }
 
@@ -1015,15 +1097,9 @@ impl ConsoleBackend {
         to_index: i32,
         now_ms: i64,
     ) -> Result<ActionReceipt, ConsoleError> {
-        let item_id = required_text(item_id, "队列项目编号")?;
-        if to_index < 0 {
-            return Err(ConsoleError::invalid_argument("目标位置不能小于 0"));
-        }
-        self.perform(
-            "moveItem",
-            json!({"itemId": item_id, "toIndex": to_index}),
-            now_ms,
-        )?;
+        let destination = usize::try_from(to_index)
+            .map_err(|_| ConsoleError::invalid_argument("目标位置不能小于 0"))?;
+        self.edit_queue_row("moveItem", item_id, Some(destination), now_ms)?;
         Ok(receipt("moveItem", "已调整队列顺序"))
     }
 
@@ -1395,7 +1471,11 @@ fn response_error(body: &Value, fallback: &str) -> ConsoleError {
         .and_then(Value::as_str)
         .filter(|code| !code.trim().is_empty())
         .unwrap_or(fallback);
-    ConsoleError::from_code(code)
+    let mut error = ConsoleError::from_code(code);
+    if let Some(index) = body.get("songIndex").and_then(Value::as_u64) {
+        error.message = format!("第 {index} 首的{}", error.message);
+    }
+    error
 }
 
 fn session_error(error: ConsoleError) -> ConsoleError {
@@ -1447,6 +1527,30 @@ fn write_session_export(directory: &Path, export: &SessionExport) -> Result<Path
     fs::write(&markdown_path, export.recap.as_bytes())
         .map_err(|error| ConsoleError::runtime(format!("写入复盘文件失败：{error}")))?;
     Ok(json_path)
+}
+
+fn undo_preview(runtime: &CoreRuntime) -> Option<(String, &'static str)> {
+    let event = runtime.undo_target()?;
+    let label = match event.kind.as_str() {
+        "request_in" | "request_auto" => "撤销点歌",
+        "request_approve" => "撤销通过",
+        "request_reject" => "撤销拒绝",
+        "queue_add" => "撤销加歌",
+        "queue_remove" => "撤销移除",
+        "queue_clear" => "撤销清空",
+        "queue_move" => "撤销调序",
+        "queue_rename" => "撤销改名",
+        "queue_suspend" => "撤销挂起",
+        "queue_resume" => "撤销恢复",
+        "song_start" => "撤销开唱",
+        "song_finish" => "撤销完成",
+        "song_skip" => "撤销跳过",
+        "song_resing" => "撤销重唱",
+        "blindbox_draw" => "撤销揭晓",
+        "settings_update" => "撤销设置",
+        _ => "撤销",
+    };
+    Some((format!("{}:{}", runtime.session_id(), event.seq), label))
 }
 
 fn hotkey_success_message(action: &str, before: &zhouzhou_domain::State) -> String {

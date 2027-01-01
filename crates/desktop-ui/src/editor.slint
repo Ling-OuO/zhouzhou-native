@@ -2,7 +2,7 @@ import { DesignTokens as T } from "design-tokens.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Canvas, StickerImage } from "canvas.slint";
 import { OverlayDraft as D } from "draft.slint";
-import { ActionButton, SectionTitle, Hint, Label, Field, TextField, ToggleField, Card } from "widgets.slint";
+import { ActionButton, SectionTitle, Hint, Label, Field, TextField, ToggleField, Card, SongNames, SongTitle } from "widgets.slint";
 
 export { DockPreview } from "canvas.slint";
 
@@ -67,7 +67,7 @@ component RangeRow inherits HorizontalLayout {
             width: max(1px, parent.width - 16px);
             height: 4px;
             border-radius: 2px;
-            background: T.rail;
+            background: T.line;
             fill-bar := Rectangle {
                 x: 0;
                 width: parent.width * clamp((root.value - root.minimum) / (root.maximum - root.minimum), 0, 1);
@@ -465,11 +465,9 @@ export component LyricsSettingsCard inherits Card {
                 spacing: 4px;
                 alignment: start;
                 Hint { text: "当前歌曲"; }
-                Label {
+                SongTitle {
                     text: D.lyrics-has-current ? D.lyrics-current-title : "当前没有歌曲";
-                    font-weight: 600;
-                    overflow: elide;
-                    accessible-label: "歌词当前歌曲";
+                    copyable: D.lyrics-has-current && SongNames.current-copyable;
                 }
                 Hint {
                     text: D.lyrics-current-meta == "" ? "歌手信息未设置" : D.lyrics-current-meta;
@@ -629,14 +627,13 @@ export component LyricsEditor inherits VerticalLayout {
                         vertical-alignment: center;
                     }
                 }
-                Text {
+                SongTitle {
                     text: D.lyrics-display-title;
-                    color: #ffffff;
-                    font-family: "Microsoft YaHei UI";
+                    copyable: D.lyrics-has-current && SongNames.current-copyable && !D.lyrics-display-fixture;
+                    tint: #ffffff;
+                    hover-tint: #aecaff;
                     font-size: 20px;
                     font-weight: 700;
-                    overflow: elide;
-                    accessible-label: "歌词预览标题";
                 }
                 Text { text: D.lyrics-display-meta; color: #9fb0c8; font-family: "Microsoft YaHei UI"; font-size: 12px; overflow: elide; }
                 HorizontalLayout {
@@ -758,9 +755,10 @@ export component LyricsEditor inherits VerticalLayout {
             }
             Card {
                 SectionTitle { text: "当前歌曲与导入"; }
-                Hint {
+                SongTitle {
                     text: D.lyrics-has-current ? ("当前：" + D.lyrics-current-title + (D.lyrics-current-meta == "" ? "" : " · " + D.lyrics-current-meta)) : "当前没有歌曲";
-                    overflow: elide;
+                    copy-text: D.lyrics-current-title;
+                    copyable: D.lyrics-has-current && SongNames.current-copyable;
                 }
                 Hint { text: "来源：" + D.lyrics-current-source + " · 状态：" + D.lyrics-current-status; wrap: word-wrap; }
                 Hint { text: "时长：" + D.lyrics-current-duration-label; wrap: word-wrap; }
@@ -810,7 +808,10 @@ export component LyricsEditor inherits VerticalLayout {
                             horizontal-stretch: 1;
                             spacing: 2px;
                             alignment: center;
-                            Label { text: candidate.title + (candidate.selected ? "（当前）" : ""); font-weight: 600; overflow: elide; }
+                            SongTitle {
+                                text: candidate.title + (candidate.selected ? "（当前）" : "");
+                                copy-text: candidate.title;
+                            }
                             Hint { text: (candidate.artist == "" ? "歌手未设置" : candidate.artist) + (candidate.duration == "" ? "" : " · " + candidate.duration); overflow: elide; }
                         }
                         ActionButton { width: 96px; compact: true; label: "只读预览"; selected: candidate.selected; clicked => { D.select-lyrics-candidate(candidate.song-id); } }

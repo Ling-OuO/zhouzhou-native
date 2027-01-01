@@ -1,0 +1,577 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { DesignTokens as T } from "design-tokens.slint";
+import { ActionButton, Hint, Label, SongNames, SongTitle, TextField, TitleCount } from "widgets.slint";
+
+export struct QueueRow {
+    id: string,
+    index: string,
+    title: string,
+    artist: string,
+    meta: string,
+    detail: string,
+    position: int,
+    can-up: bool,
+    can-down: bool,
+    current: bool,
+    status: string,
+    status-key: string,
+    duration: string,
+    editable: bool, blindbox: bool, drawn: bool,
+}
+
+export struct SungRow {
+    index: string,
+    song-id: string,
+    title: string,
+    meta: string,
+    duration: string,
+}
+
+export struct LibraryRow {
+    id: string,
+    title: string,
+    tags: string,
+    credit: string,
+    cue: string,
+    selected: bool, artist: string, duration: string, aliases: string, sung: string,
+}
+
+component QueueTab inherits Rectangle {
+    in property <string> label;
+    in property <int> count;
+    in property <bool> selected;
+    callback clicked();
+
+    height: 34px;
+    width: content.preferred-width;
+    border-radius: 8px;
+    background: root.selected ? T.selected : hit.has-hover ? T.subtle : transparent;
+    accessible-role: button;
+    accessible-label: root.label + " " + root.count;
+    accessible-action-default => { root.clicked(); }
+    content := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        Label {
+            text: root.label;
+            font-size: 14px;
+            font-weight: root.selected ? 700 : 500;
+            color: root.selected ? T.accent : T.sub;
+        }
+        Label {
+            text: root.count;
+            font-family: "Inter";
+            font-weight: 600;
+            color: root.selected ? T.accent : T.muted;
+        }
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component QueuePanel inherits Rectangle {
+    in property <[QueueRow]> rows;
+    in property <[QueueRow]> suspended;
+    in property <[SungRow]> sung;
+    in property <[LibraryRow]> suggestions;
+    in property <[string]> blindbox-tags;
+    in property <int> first-position;
+    in property <bool> on-break;
+    in property <bool> expanded;
+    in property <string> query;
+    in-out property <string> entry;
+    in-out property <int> section;
+    callback enqueue(string, string) -> bool;
+    callback add-blindbox(string) -> bool;
+    callback move-song(string, int);
+    callback rename(string, string);
+    callback suspend(string);
+    callback resume(string);
+    callback remove(string);
+    callback show-history();
+    callback show-library();
+    callback show-stats();
+    callback clear();
+
+    private property <int> waiting: max(0, root.rows.length - root.first-position);
+    private property <bool> compact: root.width < 600px;
+    private property <bool> blind-mode;
+    private property <int> selected-index: -1;
+    private property <LibraryRow> selected-song;
+    private property <length> row-height: root.compact ? 60px : 66px;
+    private property <length> result-height: 36px;
+    private property <int> drop-position: -1;
+    private property <bool> selecting: root.selected-index >= 0;
+    private property <bool> over-limit: SongNames.length(root.query) > SongNames.limit;
+    private property <bool> long-selection: root.selecting && SongNames.length(root.selected-song.title) > SongNames.limit;
+    private property <int> held-count: root.suspended.length;
+
+    min-height: 0px;
+    min-width: 0px;
+    border-radius: 14px;
+    background: T.surface;
+    border-width: 1px;
+    border-color: T.line;
+
+    public function focus-entry() {
+        root.section = 0;
+        root.selected-index = -1;
+        root.blind-mode = false;
+        search.select-all();
+    }
+
+    function reset-entry() {
+        root.entry = "";
+        root.selected-index = -1;
+        root.blind-mode = false;
+        search.focus();
+    }
+
+    function pick(song: LibraryRow) {
+        if root.enqueue(song.id, song.title) {
+            root.section = 0;
+            root.reset-entry();
+        }
+    }
+
+    function add-tag(tag: string) {
+        if tag != "" && root.add-blindbox(tag) {
+            root.section = 0;
+            root.reset-entry();
+        }
+    }
+
+    function submit() {
+        if root.blind-mode {
+            root.add-tag(root.query);
+        } else if root.selecting {
+            root.pick(root.selected-song);
+        } else if !root.over-limit && root.query != "" && root.enqueue("", root.query) {
+            root.section = 0;
+            root.reset-entry();
+        }
+    }
+
+    changed query => { root.selected-index = -1; }
+    changed held-count => {
+        if root.section == 1 && root.held-count == 0 { root.section = 0; }
+    }
+    changed section => {
+        list.content-y = 0px;
+        root.drop-position = -1;
+    }
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        padding: root.compact ? 12px : 18px;
+        padding-top: 12px;
+        spacing: 10px;
+        HorizontalLayout {
+            height: 34px;
+            spacing: root.compact ? 2px : 6px;
+            QueueTab {
+                label: "待唱";
+                count: root.waiting;
+                selected: root.section == 0;
+                clicked => { root.section = 0; }
+            }
+            QueueTab {
+                label: "已挂起";
+                count: root.suspended.length;
+                selected: root.section == 1;
+                clicked => { root.section = 1; }
+            }
+            QueueTab {
+                label: "已唱";
+                count: root.sung.length;
+                selected: root.section == 2;
+                clicked => { root.section = 2; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            ActionButton {
+                label: "点歌记录";
+                quiet: true;
+                compact: true;
+                clicked => { root.show-history(); }
+            }
+            if root.section != 2 : ActionButton {
+                label: "清空队列";
+                quiet: true;
+                compact: true;
+                danger: true;
+                enabled: !root.on-break && (root.waiting > 0 || root.suspended.length > 0);
+                clicked => { root.clear(); }
+            }
+            if root.section == 2 : ActionButton {
+                label: "场次统计";
+                quiet: true;
+                compact: true;
+                clicked => { root.show-stats(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            search := TextField {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                search: true;
+                text <=> root.entry;
+                placeholder: root.blind-mode ? "输入盲盒标签" : root.compact ? "搜曲库或输入歌名" : "搜索歌名、歌手、别名，或直接输入新歌名";
+                edited => {
+                    root.selected-index = -1;
+                    results.content-y = 0px;
+                }
+                submitted => { root.submit(); }
+                key-pressed(event) => {
+                    if event.text == Key.Escape && (root.entry != "" || root.blind-mode) {
+                        root.reset-entry();
+                        return accept;
+                    }
+                    if root.blind-mode || root.suggestions.length == 0 { return reject; }
+                    if event.text == Key.DownArrow || event.text == Key.UpArrow {
+                        let direction = event.text == Key.DownArrow ? 1 : -1;
+                        root.selected-index = clamp(root.selected-index + direction, -1, root.suggestions.length - 1);
+                        if root.selecting {
+                            root.selected-song = root.suggestions[root.selected-index];
+                        }
+                        let top = max(0, root.selected-index) * root.result-height;
+                        results.content-y = clamp(results.content-y, -top, max(-top, results.visible-height - top - root.result-height));
+                        return accept;
+                    }
+                    return reject;
+                }
+                if !search.has-focus && root.entry == "" && !root.blind-mode && search.width > 266px : Hint {
+                    x: parent.width - 62px;
+                    width: 54px;
+                    text: "Ctrl + K";
+                    font-family: "Inter";
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                }
+            }
+            ActionButton {
+                label: root.blind-mode ? "加入盲盒" : "加入队列";
+                icon: @image-url("icons/plus.svg");
+                primary: true;
+                enabled: root.query != "" && (root.blind-mode || root.selecting || !root.over-limit);
+                clicked => { root.submit(); }
+            }
+            ActionButton {
+                icon: root.blind-mode ? @image-url("icons/x.svg") : @image-url("icons/box.svg");
+                label: root.blind-mode ? "取消" : "盲盒";
+                clicked => {
+                    if root.blind-mode {
+                        root.reset-entry();
+                    } else if root.query != "" {
+                        root.add-tag(root.query);
+                    } else {
+                        root.blind-mode = true;
+                        search.focus();
+                    }
+                }
+            }
+        }
+        if root.blind-mode : HorizontalLayout {
+            height: 32px;
+            spacing: 8px;
+            Hint { text: root.blindbox-tags.length > 0 ? "点标签加入盲盒" : "在曲库中为歌曲设置盲盒标签"; }
+            ScrollView {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                vertical-scrollbar-policy: always-off;
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    for tag in root.blindbox-tags : ActionButton {
+                        label: tag;
+                        compact: true;
+                        selected: true;
+                        clicked => { root.add-tag(tag); }
+                    }
+                }
+            }
+        }
+        if !root.blind-mode && root.query != "" : HorizontalLayout {
+            height: 17px;
+            spacing: 10px;
+            Hint {
+                text: root.long-selection ? "按 Enter 取前 " + SongNames.limit + " 字入队，曲库保留原名"
+                    : root.selecting ? "Enter 加入《" + root.selected-song.title + "》    Esc 取消"
+                    : root.over-limit ? "歌名最多 " + SongNames.limit + " 字，请缩短或从曲库选歌"
+                    : root.suggestions.length == 0 ? "曲库无匹配，按 Enter 直接加入新歌"
+                    : "↑ ↓ 选曲    Enter 按原文加入    点击歌名复制";
+                color: !root.selecting && root.over-limit ? T.danger : T.muted;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                wrap: no-wrap;
+                overflow: elide;
+            }
+            if !root.long-selection : TitleCount { value: root.selecting ? root.selected-song.title : root.query; }
+        }
+        results := ListView {
+            height: root.blind-mode || root.suggestions.length == 0 ? 0px
+                : root.result-height * min(root.suggestions.length, 4, max(1, floor(root.height * 0.32 / root.result-height)));
+            visible: self.height > 0px;
+            horizontal-scrollbar-policy: always-off;
+            for song in root.suggestions : Rectangle {
+                height: root.result-height;
+                border-radius: 7px;
+                background: root.selecting && root.selected-song.id == song.id ? T.selected : T.subtle;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 12px;
+                    SongTitle { text: song.title; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; }
+                    Label { text: song.artist == "" ? song.tags : song.artist; color: T.sub; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px; overflow: elide; }
+                    Label { text: song.duration; font-family: "Inter"; color: T.muted; }
+                    VerticalLayout {
+                        alignment: center;
+                        ActionButton {
+                            label: "加入队列";
+                            action-id: song.id;
+                            accessible-label: "加入 " + song.title + " " + song.artist;
+                            compact: true;
+                            selected: true;
+                            clicked => { root.pick(song); }
+                        }
+                    }
+                }
+            }
+        }
+        list := ScrollView {
+            vertical-stretch: 1;
+            min-height: 0px;
+            content-width: self.visible-width;
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                alignment: start;
+                if root.section == 0 && root.waiting == 0 : VerticalLayout {
+                    alignment: center;
+                    height: max(88px, list.visible-height);
+                    spacing: 10px;
+                    Label {
+                        text: root.first-position > 0 ? "还没有下一首" : "还没有待唱歌曲";
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        ActionButton {
+                            label: "从曲库选歌";
+                            icon: @image-url("icons/library.svg");
+                            selected: true;
+                            clicked => { root.show-library(); }
+                        }
+                    }
+                }
+                if root.section == 0 && root.waiting > 0 : VerticalLayout {
+                    for song in root.rows : Rectangle {
+                        property <int> rank: song.position - root.first-position + 1;
+                        property <bool> first: self.rank == 1;
+                        visible: self.rank > 0;
+                        height: self.rank > 0 ? root.row-height : 0px;
+                        border-radius: 9px;
+                        background: self.first ? T.selected : hover-zone.has-hover ? T.subtle : T.surface;
+                        border-width: root.drop-position == song.position ? 2px : 0px;
+                        border-color: T.accent;
+                        hover-zone := TouchArea {}
+                        HorizontalLayout {
+                            padding-left: root.compact ? 4px : 8px;
+                            padding-right: root.compact ? 4px : 8px;
+                            spacing: root.compact ? 4px : 8px;
+                            Rectangle {
+                                width: 60px;
+                                HorizontalLayout {
+                                    spacing: 3px;
+                                    Rectangle {
+                                        width: 14px;
+                                        Image {
+                                            source: @image-url("icons/grip-vertical.svg");
+                                            colorize: T.muted;
+                                            height: 16px;
+                                            width: 14px;
+                                        }
+                                    }
+                                    Label {
+                                        text: song.position == root.first-position ? (root.first-position > 0 ? "下一首" : "首位") : "" + (song.position - root.first-position + 1);
+                                        color: song.position == root.first-position ? T.accent : T.muted;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                TouchArea {
+                                    enabled: root.waiting > 1;
+                                    mouse-cursor: move;
+                                    property <string> dragged-id;
+                                    property <int> target: clamp(song.position + round((self.mouse-y - self.pressed-y) / root.row-height), root.first-position, root.rows.length - 1);
+                                    moved => { if self.pressed { root.drop-position = self.target; } }
+                                    pointer-event(event) => {
+                                        if event.kind == PointerEventKind.down { self.dragged-id = song.id; }
+                                        if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                                            root.drop-position = -1;
+                                            if self.dragged-id == song.id && self.target != song.position { root.move-song(song.id, self.target); }
+                                        }
+                                        if event.kind == PointerEventKind.cancel { root.drop-position = -1; }
+                                    }
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                min-width: 0px;
+                                alignment: center;
+                                spacing: 4px;
+                                SongTitle { text: song.title; copyable: song.editable; font-size: 15px; }
+                                Hint {
+                                    text: (song.artist == "" ? "" : song.artist + "  ·  ")
+                                        + (song.duration == "未知" ? "" : song.duration + "  ·  ")
+                                        + (song.meta == "" ? song.detail : song.meta.replace-all("来源：", ""));
+                                    wrap: no-wrap;
+                                    overflow: elide;
+                                }
+                            }
+                            if root.expanded && root.width > 780px : Hint {
+                                width: root.width * 0.23;
+                                text: song.detail;
+                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+                            HorizontalLayout {
+                                spacing: 2px;
+                                padding-top: (root.row-height - 28px) / 2;
+                                padding-bottom: (root.row-height - 28px) / 2;
+                                ActionButton {
+                                    label: "置顶";
+                                    action-id: song.id;
+                                    compact: true;
+                                    quiet: true;
+                                    enabled: song.position > root.first-position;
+                                    clicked => { root.move-song(song.id, root.first-position); }
+                                }
+                                ActionButton {
+                                    label: "上移";
+                                    action-id: song.id;
+                                    compact: true;
+                                    quiet: true;
+                                    enabled: song.position > root.first-position;
+                                    clicked => { root.move-song(song.id, song.position - 1); }
+                                }
+                                ActionButton {
+                                    label: "下移";
+                                    action-id: song.id;
+                                    compact: true;
+                                    quiet: true;
+                                    enabled: song.can-down;
+                                    clicked => { root.move-song(song.id, song.position + 1); }
+                                }
+                                if song.editable : ActionButton {
+                                    label: "改名";
+                                    action-id: song.id;
+                                    compact: true;
+                                    quiet: true;
+                                    clicked => { root.rename(song.id, song.title); }
+                                }
+                                if !song.editable : Label { text: "盲盒"; width: 36px; color: T.accent; font-size: 12px; horizontal-alignment: center; }
+                                ActionButton {
+                                    label: "挂起";
+                                    action-id: song.id;
+                                    compact: true;
+                                    quiet: true;
+                                    clicked => { root.suspend(song.id); }
+                                }
+                                ActionButton {
+                                    label: "移除";
+                                    action-id: song.id;
+                                    compact: true;
+                                    quiet: true;
+                                    danger: true;
+                                    clicked => { root.remove(song.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.section == 1 : VerticalLayout {
+                    Hint {
+                        height: 30px;
+                        text: root.suspended.length == 0 ? "暂无挂起歌曲" : "观众发送「回来」或点击恢复，歌曲会排到队尾";
+                        horizontal-alignment: center;
+                    }
+                    for song in root.suspended : Rectangle {
+                        height: 58px;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                alignment: center;
+                                spacing: 4px;
+                                SongTitle { text: song.title; copyable: song.editable; }
+                                Hint { text: song.meta == "" ? song.detail : song.meta; wrap: no-wrap; overflow: elide; }
+                            }
+                            HorizontalLayout {
+                                padding-top: 15px;
+                                spacing: 8px;
+                                ActionButton { label: "恢复到队尾"; action-id: song.id; selected: true; compact: true; clicked => { root.resume(song.id); } }
+                                ActionButton { label: "移除"; action-id: song.id; danger: true; quiet: true; compact: true; clicked => { root.remove(song.id); } }
+                            }
+                        }
+                    }
+                }
+                if root.section == 2 : VerticalLayout {
+                    if root.sung.length == 0 : Hint {
+                        text: "本场还没有唱完的歌曲";
+                        height: 72px;
+                        horizontal-alignment: center;
+                    }
+                    for song in root.sung : Rectangle {
+                        height: 58px;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 8px;
+                            spacing: 12px;
+                            Hint { text: song.index; width: 38px; }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                alignment: center;
+                                spacing: 3px;
+                                SongTitle { text: song.title; }
+                                Hint { text: song.meta; wrap: no-wrap; overflow: elide; }
+                            }
+                            Hint { text: song.duration; font-family: "Inter"; }
+                            VerticalLayout {
+                                alignment: center;
+                                ActionButton {
+                                    property <bool> needs-edit: song.song-id == "" && SongNames.length(song.title) > SongNames.limit;
+                                    label: self.needs-edit ? "缩短后加入" : "再次加入队列";
+                                    action-id: song.song-id + "/" + song.title;
+                                    selected: true;
+                                    compact: true;
+                                    clicked => {
+                                        if self.needs-edit {
+                                            root.entry = song.title;
+                                            root.focus-entry();
+                                        } else if root.enqueue(song.song-id, song.title) {
+                                            root.section = 0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

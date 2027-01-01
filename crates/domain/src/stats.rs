@@ -520,7 +520,7 @@ fn accumulate_session(
             }
             "queue_rename" => {
                 let item_id = string_field(&event.p, "itemId");
-                let title = js::slice_utf16(&string_field(&event.p, "title"), 60);
+                let title = string_field(&event.p, "title");
                 if let Some(item) = queue
                     .iter_mut()
                     .chain(suspended.iter_mut())

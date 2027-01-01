@@ -368,7 +368,8 @@ pub fn apply_event(state: &mut State, event: &StoredEvent) {
                 .chain(state.suspended.iter_mut())
                 .find(|item| item.item_id == item_id)
             {
-                item.title = js::slice_utf16(&js::string(field(p, "title")), 60);
+                // Preserve stored titles on replay. Validation happens at submission.
+                item.title = js::string(field(p, "title"));
                 if item.kind == ItemKind::Song {
                     item.value = item.title.clone();
                 }
@@ -490,6 +491,7 @@ pub fn apply_event(state: &mut State, event: &StoredEvent) {
                     let ms = song_ms_at(state, t);
                     state.sung.push(Sung {
                         item_id: current.item_id,
+                        song_id: current.song_id,
                         title: current.title,
                         nick: current.nick,
                         started_at: state.song.started_at,
@@ -720,6 +722,28 @@ fn unique_library_song_id(library: Option<&SongLibrary>, title: &str) -> Option<
     (!song_id.is_empty()).then(|| song_id.to_string())
 }
 
+/// The console preview and F4 must use the same event, including consecutive undo limits.
+pub fn undo_target<'a>(state: &State, events: &'a [StoredEvent]) -> Option<&'a StoredEvent> {
+    if state.status == Status::Break {
+        return None;
+    }
+    let mut history = events.iter().rev().peekable();
+    let mut trailing_undos = 0usize;
+    while history.next_if(|event| event.kind == "undo").is_some() {
+        trailing_undos += 1;
+    }
+    let configured = match state.settings.get("undoLevels") {
+        None | Some(Value::Null) => 1.0,
+        value => js::number(value),
+    };
+    if trailing_undos as f64 >= configured {
+        return None;
+    }
+    history
+        .take_while(|event| event.kind != "undo")
+        .find(|event| UNDOABLE.contains(&event.kind.as_str()) && !state.undone.contains(&event.seq))
+}
+
 pub fn apply_action(
     state: &State,
     name: &str,
@@ -729,8 +753,8 @@ pub fn apply_action(
     match name {
         "renameItem" => {
             let value = js::string(args.get("title")).trim().to_string();
-            if value.is_empty() {
-                return err("empty");
+            if let Err(code) = crate::song_title::validate(&value) {
+                return err(code);
             }
             let item_id = args.get("itemId").and_then(Value::as_str).unwrap_or("");
             if !state
@@ -743,7 +767,7 @@ pub fn apply_action(
             }
             ok(vec![PendingEvent::new(
                 "queue_rename",
-                json!({"itemId": item_id, "title": js::slice_utf16(&value, 60)}),
+                json!({"itemId": item_id, "title": value}),
             )])
         }
         "toggleHidden" => ok(vec![PendingEvent::new(
@@ -823,6 +847,12 @@ pub fn apply_action(
             let Some(current) = &state.current else {
                 return err("queue-empty");
             };
+            if name == "consoleNext"
+                && current.kind == ItemKind::Blindbox
+                && current.song_id.is_none()
+            {
+                return err("draw-first");
+            }
             let mut events = Vec::new();
             if state.started_at.unwrap_or(0) == 0 || state.ended_at.unwrap_or(0) != 0 {
                 events.push(PendingEvent::new("session_start", json!({})));
@@ -866,7 +896,7 @@ pub fn apply_action(
                         "itemId": current.item_id,
                         "tag": current.value,
                         "songId": song.id,
-                        "title": song.title,
+                        "title": crate::song_title::clip(&song.title),
                         "roll": roll
                     }),
                 )]),
@@ -881,41 +911,13 @@ pub fn apply_action(
             if state.status == Status::Break {
                 return err("break");
             }
-            let mut trailing_undos = 0usize;
-            for event in context.events.iter().rev() {
-                if event.kind == "undo" {
-                    trailing_undos += 1;
-                } else {
-                    break;
-                }
-            }
-            let configured = match state.settings.get("undoLevels") {
-                None | Some(Value::Null) => 1.0,
-                value => js::number(value),
-            };
-            if trailing_undos as f64 >= configured {
-                return err("nothing-to-undo");
-            }
-            let Some(mut index) = context.events.len().checked_sub(1 + trailing_undos) else {
+            let Some(event) = undo_target(state, context.events) else {
                 return err("nothing-to-undo");
             };
-            loop {
-                let event = &context.events[index];
-                if event.kind == "undo" {
-                    break;
-                }
-                if UNDOABLE.contains(&event.kind.as_str()) && !state.undone.contains(&event.seq) {
-                    return ok(vec![PendingEvent::new(
-                        "undo",
-                        json!({"targetSeq": event.seq}),
-                    )]);
-                }
-                if index == 0 {
-                    break;
-                }
-                index -= 1;
-            }
-            err("nothing-to-undo")
+            ok(vec![PendingEvent::new(
+                "undo",
+                json!({"targetSeq": event.seq}),
+            )])
         }
         "F5" | "consoleSkip" => {
             if state.status == Status::Singing {
@@ -969,7 +971,11 @@ pub fn apply_action(
         }
         "addSong" | "addBlindbox" => {
             let value = js::string(args.get("value")).trim().to_string();
-            if value.is_empty() {
+            if name == "addSong" {
+                if let Err(code) = crate::song_title::validate(&value) {
+                    return err(code);
+                }
+            } else if value.is_empty() {
                 return err("empty");
             }
             let mut payload = Map::new();
@@ -984,14 +990,16 @@ pub fn apply_action(
                     .to_string(),
                 ),
             );
-            payload.insert(
-                "value".to_string(),
-                Value::String(js::slice_utf16(&value, 40)),
-            );
             if name == "addSong" {
                 if let Some(song_id) = unique_library_song_id(context.library, &value) {
                     payload.insert("songId".to_string(), Value::String(song_id));
                 }
+                payload.insert("value".to_string(), Value::String(value));
+            } else {
+                payload.insert(
+                    "value".to_string(),
+                    Value::String(js::slice_utf16(&value, 40)),
+                );
             }
             ok(vec![PendingEvent::new("queue_add", Value::Object(payload))])
         }

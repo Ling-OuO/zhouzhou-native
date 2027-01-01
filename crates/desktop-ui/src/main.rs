@@ -146,8 +146,8 @@ fn demo_backend(handle: tokio::runtime::Handle) -> Result<ConsoleBackend, String
     let mut messages = Vec::new();
     let mut events = Vec::new();
     for (offset, nick, level, text) in [
-        (30_000, "小舟", Some(3.0), "排队 夜曲"),
-        (55_000, "阿晴", None, "排队 流行 盲盒"),
+        (30_000, "小舟", Some(3.0), "点一首《夜曲》"),
+        (55_000, "阿晴", None, "排一首 流行 盲盒"),
         (85_000, "晚风", None, "今天的晴天好好听！"),
     ] {
         let at = now + offset;
@@ -242,37 +242,145 @@ mod tests {
     use super::*;
     use slint::platform::{
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
-        Platform, PlatformError, WindowAdapter,
+        Clipboard, Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
     };
-    use slint::{ComponentHandle, PhysicalSize};
+    use slint::{ComponentHandle, Model, PhysicalSize, SharedString};
     use std::{path::Path, rc::Rc};
     use zhouzhou_desktop_ui::ConsoleApp;
 
-    struct OffscreenPlatform;
+    #[derive(Default)]
+    struct OffscreenPlatform {
+        clipboard: std::cell::RefCell<String>,
+    }
 
     impl Platform for OffscreenPlatform {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
             Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
         }
+
+        fn set_clipboard_text(&self, text: &str, _: Clipboard) {
+            self.clipboard.replace(text.to_owned());
+        }
+
+        fn clipboard_text(&self, _: Clipboard) -> Option<String> {
+            Some(self.clipboard.borrow().clone())
+        }
+    }
+
+    fn offscreen_console(
+    ) -> Result<(tokio::runtime::Runtime, ConsoleApp), Box<dyn std::error::Error>> {
+        slint::platform::set_platform(Box::<OffscreenPlatform>::default()).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        static SET_ASSETS: std::sync::Once = std::sync::Once::new();
+        SET_ASSETS.call_once(|| {
+            zhouzhou_domain::set_overlay_assets_dir(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets"),
+            )
+            .unwrap();
+        });
+        let backend = demo_backend(runtime.handle().clone())?;
+        let app = ConsoleApp::new(Arc::new(backend))?;
+        app.show()?;
+        Ok((runtime, app))
+    }
+
+    #[test]
+    fn queue_keyboard_and_input_limits() -> Result<(), Box<dyn std::error::Error>> {
+        let (_runtime, app) = offscreen_console()?;
+        let ui = app.window();
+        ui.window().set_size(PhysicalSize::new(980, 610));
+        let count = ui.get_queue_count();
+        assert_eq!(
+            ui.invoke_preview_danmaku("点歌：《晴天》".into()),
+            "歌曲 · 晴天"
+        );
+        assert_eq!(
+            ui.invoke_preview_danmaku("排一首 古风盲盒".into()),
+            "盲盒 · 古风"
+        );
+        assert_eq!(ui.invoke_preview_danmaku("今天很好听".into()), "普通弹幕");
+        assert_eq!(ui.get_queue_count(), count);
+        let press = |text: SharedString| {
+            ui.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+            slint::platform::update_timers_and_animations();
+        };
+        let focus_search = || {
+            ui.window().dispatch_event(WindowEvent::KeyPressed {
+                text: Key::Control.into(),
+            });
+            press("k".into());
+            ui.window().dispatch_event(WindowEvent::KeyReleased {
+                text: Key::Control.into(),
+            });
+        };
+        for tab in [0, 2] {
+            ui.set_tab(tab);
+            ui.window().take_snapshot()?;
+            focus_search();
+            press("周".into());
+            assert_eq!(ui.get_song_entry(), "周");
+            press(Key::DownArrow.into());
+            press(Key::DownArrow.into());
+            press(Key::Return.into());
+            // The offscreen platform has no event loop to deliver the bridge's change callback.
+            app.refresh();
+            assert_eq!(ui.get_song_entry(), "");
+            assert_eq!(ui.get_queue_model().iter().last().unwrap().title, "青花瓷");
+            let count = ui.get_queue_count();
+            press("临".into());
+            press(Key::Escape.into());
+            assert_eq!(ui.get_song_entry(), "");
+            press(" ".into());
+            press(Key::Return.into());
+            app.refresh();
+            assert_eq!(ui.get_queue_count(), count);
+            press(Key::Escape.into());
+        }
+        let waiting = ui.get_queue_model().row_data(1).unwrap();
+        ui.set_rename_queue_title(waiting.title.clone());
+        ui.set_rename_queue_id(waiting.id);
+        ui.window().take_snapshot()?;
+        press("改".into());
+        assert_eq!(ui.get_rename_queue_title(), "改");
+        press(Key::Escape.into());
+        assert_eq!(ui.get_rename_queue_id(), "");
+        ui.window().take_snapshot()?;
+        focus_search();
+        press("临".into());
+        assert_eq!(ui.get_song_entry(), "临");
+        press(Key::Escape.into());
+        let count = ui.get_queue_count();
+        ui.set_song_entry("舟".repeat(21).into());
+        press(Key::Return.into());
+        app.refresh();
+        assert_eq!(ui.get_queue_count(), count);
+        assert_eq!(ui.get_song_entry().as_str(), "舟".repeat(21));
+        ui.set_song_entry("舟".repeat(20).into());
+        press(Key::Return.into());
+        app.refresh();
+        assert_eq!(ui.get_queue_count(), count + 1);
+        assert_eq!(ui.get_song_entry(), "");
+        ui.on_add_song_requested(|_| false);
+        press("留".into());
+        press(Key::Return.into());
+        assert_eq!(ui.get_song_entry(), "留");
+        ui.hide()?;
+        Ok(())
     }
 
     #[test]
     #[ignore = "生成桌面控制台各尺寸的验收截图"]
     fn design_snapshots() -> Result<(), Box<dyn std::error::Error>> {
-        slint::platform::set_platform(Box::new(OffscreenPlatform)).unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
-        zhouzhou_domain::set_overlay_assets_dir(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets"),
-        )?;
-        let backend = demo_backend(runtime.handle().clone())?;
-        let app = ConsoleApp::new(Arc::new(backend))?;
+        let (_runtime, app) = offscreen_console()?;
         let ui = app.window();
         let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/design");
         std::fs::create_dir_all(&output)?;
-        app.show()?;
 
         for (width, height) in [(980, 610), (1280, 720), (1920, 1080)] {
             ui.window().set_size(PhysicalSize::new(width, height));
@@ -302,8 +410,87 @@ mod tests {
                 }
             }
         }
-        use slint::Model;
         ui.set_tab(0);
+        ui.set_dock_tab(0);
+        ui.window().set_size(PhysicalSize::new(980, 610));
+        let capture = |name: &str| -> Result<(), Box<dyn std::error::Error>> {
+            slint::platform::update_timers_and_animations();
+            let snapshot = ui.window().take_snapshot()?;
+            image::save_buffer(
+                output.join(format!("{name}.png")),
+                snapshot.as_bytes(),
+                snapshot.width(),
+                snapshot.height(),
+                image::ColorType::Rgba8,
+            )?;
+            Ok(())
+        };
+        // Hit the actual title regions in the minimum-size software window.
+        // Only the isolated platform's in-memory clipboard receives the text.
+        let click = |x, y| {
+            let position = slint::LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            ui.window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            slint::platform::update_timers_and_animations();
+        };
+        let copied = || {
+            slint::private_unstable_api::ensure_context()
+                .unwrap()
+                .platform()
+                .clipboard_text(Clipboard::DefaultClipboard)
+                .unwrap()
+        };
+        ui.window().take_snapshot()?;
+        click(283., 88.);
+        assert_eq!(copied(), "晴天");
+        click(281., 348.);
+        assert_eq!(copied(), "青花瓷");
+        click(739., 137.);
+        assert_eq!(copied(), "夜曲");
+        let before_copy = ui.get_queue_count();
+        ui.set_notice("".into());
+        ui.set_song_entry("周".into());
+        capture("queue-search")?;
+        click(220., 362.);
+        assert_eq!(copied(), "晴天");
+        app.refresh();
+        assert_eq!(ui.get_song_entry(), "周");
+        assert_eq!(ui.get_queue_count(), before_copy);
+        capture("song-copied")?;
+        ui.set_notice("".into());
+        ui.set_song_entry("歌".repeat(21).into());
+        capture("song-too-long")?;
+        ui.set_song_entry("".into());
+        ui.set_tab(3);
+        ui.window().take_snapshot()?;
+        click(226., 249.);
+        assert_eq!(copied(), "青花瓷");
+        assert_eq!(ui.get_library_dialog(), "");
+        ui.set_tab(12);
+        ui.window().take_snapshot()?;
+        click(283., 213.);
+        assert_eq!(copied(), "夜曲");
+        click(283., 300.);
+        assert_eq!(copied(), "夜曲", "unopened box tags are not song names");
+        ui.set_tab(1);
+        ui.window().take_snapshot()?;
+        click(226., 332.);
+        assert_eq!(copied(), "晴天");
+        ui.set_tab(0);
+        ui.window().take_snapshot()?;
+        click(772., 327.);
+        app.refresh();
+        assert_eq!(ui.get_pending_count(), 1);
+        assert_eq!(ui.get_pending_model().row_data(0).unwrap().title, "夜曲");
+        assert!(ui.get_queue_model().iter().last().unwrap().blindbox);
+        ui.invoke_undo_requested(ui.get_undo_token());
+        app.refresh();
+        assert_eq!(ui.get_queue_count(), before_copy);
         assert_eq!(ui.get_pending_count(), 2);
         ui.set_requests_only(true);
         assert_eq!(ui.get_danmaku_event_model().row_count(), 2);
@@ -330,48 +517,106 @@ mod tests {
         assert_eq!(ui.get_library_model().row_count(), 2);
         ui.set_library_query("青花".into());
         assert_eq!(ui.get_library_model().row_count(), 1);
-        ui.invoke_hotkey_requested("F6".into());
+        let hotkey = |key: &str| {
+            ui.invoke_hotkey_requested(key.into());
+            app.refresh();
+        };
+        hotkey("F2");
+        assert!(ui.get_is_break());
+        assert!(ui.get_undo_token().is_empty());
+        capture("paused")?;
+        hotkey("F2");
+        assert!(ui.get_is_singing());
+        hotkey("F6");
         assert_eq!(ui.get_pending_count(), 1);
-        ui.invoke_hotkey_requested("F5".into());
+        hotkey("F5");
         assert_eq!(ui.get_sung_count(), 0);
         assert_eq!(ui.get_current_title(), "青花瓷");
         assert!(!ui.get_is_singing());
         assert_eq!(ui.get_song_text(), "00:00");
-        ui.invoke_hotkey_requested("F4".into());
+        assert_eq!(ui.get_undo_label(), "撤销跳过");
+        ui.invoke_undo_requested(ui.get_undo_token());
+        app.refresh();
         assert_eq!(ui.get_current_title(), "晴天");
-        ui.invoke_hotkey_requested("F1".into());
+        hotkey("F1");
         assert_eq!(ui.get_sung_count(), 1);
+        assert_eq!(ui.get_sung_model().row_data(0).unwrap().song_id, "demo-1");
         assert_eq!(ui.get_current_title(), "青花瓷");
         assert!(!ui.get_is_singing());
         assert_eq!(ui.get_song_text(), "00:00");
         assert_eq!(ui.get_workflow_playing_count(), 0);
         ui.window().set_size(PhysicalSize::new(1280, 720));
         ui.set_notice("".into());
-        let idle = ui.window().take_snapshot()?;
-        image::save_buffer(
-            output.join("after-cut.png"),
-            idle.as_bytes(),
-            1280,
-            720,
-            image::ColorType::Rgba8,
-        )?;
-        ui.invoke_hotkey_requested("F1".into());
+        capture("after-cut")?;
+        ui.set_queue_section(2);
+        capture("queue-sung")?;
+        click(300., 384.);
+        assert_eq!(copied(), "晴天");
+        ui.set_queue_section(0);
+        hotkey("F1");
         assert!(ui.get_is_singing());
         assert_eq!(ui.get_current_title(), "青花瓷");
         ui.set_tab(12);
         ui.invoke_reject_requested(ui.get_pending_model().row_data(0).unwrap().request_id);
+        app.refresh();
         assert_eq!(ui.get_pending_count(), 0);
         ui.set_notice("".into());
-        let empty = ui.window().take_snapshot()?;
-        image::save_buffer(
-            output.join("review-empty.png"),
-            empty.as_bytes(),
-            1280,
-            720,
-            image::ColorType::Rgba8,
-        )?;
+        capture("review-empty")?;
+        ui.set_tab(0);
+        hotkey("F1");
+        assert!(ui.get_current_blindbox() && !ui.get_current_drawn());
+        capture("blindbox")?;
+        hotkey("F3");
+        assert!(ui.get_current_drawn());
+        let held_id = ui.get_current_id();
+        ui.invoke_suspend_queue_requested(held_id.clone());
+        app.refresh();
+        ui.set_queue_section(1);
+        assert_eq!(ui.get_suspended_model().row_count(), 1);
+        capture("queue-suspended")?;
+        click(253., 414.);
+        assert_eq!(
+            copied(),
+            ui.get_suspended_model().row_data(0).unwrap().title.as_str()
+        );
+        ui.invoke_resume_queue_requested(held_id);
+        app.refresh();
+        assert_eq!(ui.get_suspended_model().row_count(), 0);
+        ui.invoke_clear_requested();
+        app.refresh();
+        assert_eq!(ui.get_queue_count(), 0);
+        ui.set_notice("".into());
+        capture("queue-empty")?;
+        // The title is elided at minimum width. Both click targets must copy all 20 characters.
+        let full_title = "晴天之后还有很多想与你一起走过的春夏秋冬";
+        assert!(ui.invoke_add_song_requested(full_title.into()));
+        app.refresh();
+        ui.set_queue_section(0);
+        ui.window().set_size(PhysicalSize::new(980, 610));
+        ui.window().take_snapshot()?;
+        click(283., 88.);
+        assert_eq!(copied(), full_title);
+        assert!(ui.get_notice().contains("已复制歌名"));
+        ui.set_notice("".into());
+        click(281., 348.);
+        assert_eq!(copied(), full_title);
+        assert!(ui.get_notice().contains("已复制歌名"));
+        assert_eq!(ui.get_queue_count(), 1);
+        capture("song-copied-long")?;
         ui.invoke_switches_requested(false, false);
+        app.refresh();
         assert!(!ui.get_accepting() && !ui.get_setting_review_enabled());
+        // Exercise plain zero counters in both nested rows and the taller selected row.
+        ui.window().set_size(PhysicalSize::new(1280, 720));
+        ui.set_tab(3);
+        ui.set_notice("".into());
+        ui.set_queue_model(Default::default());
+        ui.set_all_library(Default::default());
+        ui.set_library_tag("".into());
+        ui.set_library_query("".into());
+        ui.set_library_count(0);
+        ui.set_danmaku_event_count(4);
+        capture("sidebar-counters")?;
         ui.hide()?;
         Ok(())
     }

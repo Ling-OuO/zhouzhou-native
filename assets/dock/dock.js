@@ -2,24 +2,134 @@
 // 对应：FR-04/13/14/16 · ADR-003 · PROP-07（自动通过分档/高级条件、按键反馈、主次分明、改即生效）· 任务 T-P4-01
 
 import { deriveTimers, fmt } from '/shared/reducer.mjs';
+import { songTitleLimit, titleLength } from '/shared/song-title.mjs';
 let view = null, health = null, themeMode = localStorage.getItem('bs-theme') || 'auto';
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 // 图标：内联 SVG（PixelArt 用 currentColor，颜色跟随按钮）
 const iconText = new Map();
 async function svgText(name) { if (iconText.has(name)) return iconText.get(name); const t = await (await fetch('./icons/' + name + '.svg')).text(); iconText.set(name, t); return t; }
-function setIcon(node, name) { const span = node.classList && node.classList.contains('ic') ? node : node.querySelector('.ic'); if (!span) return; span.dataset.icon = name; const t = iconText.get(name); if (t) span.innerHTML = t; else svgText(name).then((x) => { if (span.dataset.icon === name) span.innerHTML = x; }); }
+function setIcon(node, name) { const span = node.classList && node.classList.contains('ic') ? node : node.querySelector('.ic'); if (!span) return; span.dataset.icon = name; const t = iconText.get(name); if (t) span.innerHTML = t; else svgText(name).then((x) => { if (span.dataset.icon === name) span.innerHTML = x; }).catch(() => {}); }
 async function fillIcons() { for (const s of document.querySelectorAll('.ic[data-icon]:empty')) { try { s.innerHTML = await svgText(s.dataset.icon); } catch {} } }
 const icon = (name) => { const s = el('span', 'ic'); s.dataset.icon = name; svgText(name).then((x) => { if (s.dataset.icon === name) s.innerHTML = x; }).catch(() => {}); return s; };
 const ACT = { F1: '开始 / 下一首', F2: '休息 / 继续', F3: '盲盒抽', F4: '撤销', F5: '跳过 / 重唱', F6: '通过', F7: '拒绝', addSong: '手动加歌', addBlindbox: '加入盲盒', moveItem: '调整顺序', removeItem: '移除', suspendItem: '挂起', resumeItem: '恢复排队', approve: '通过', reject: '拒绝', reset: '重置本场', restore: '恢复上一场', exportRecap: '导出复盘' };
 const ERR = { 'not-live': '还没开始开播', 'already-drawn': '这个盲盒已经抽过了（想换：按 F5 跳过）', 'queue-empty': '队列为空', 'no-pending': '没有待确认', 'break': '休息中，先按 F2 继续', 'not-idle': '正在唱，先按 F1 唱完', 'not-blindbox': '当前不是盲盒', 'nothing-to-undo': '没有可撤销的操作', 'no-match': '曲库里没有匹配该标签的歌', 'exhausted': '该标签已全部抽过', 'empty': '内容为空', 'not-found': '找不到这首歌，可能已被移除或恢复', 'nothing-to-restore': '没有可恢复的上一场' };
 
-async function postAction(name, args) {
-  const r = await fetch('/action', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, args }) });
-  const j = await r.json().catch(() => ({}));
-  if (!j.ok) toast(ERR[j.error] || j.error || '操作未生效', 'warning');
-  return j;
+ERR['title-too-long'] = '歌名最多 ' + songTitleLimit + ' 字，请缩短后再试';
+
+function titleButton(raw, cls) {
+  const title = String(raw || '').trim();
+  if (!title) return el('span', cls, '—');
+  const button = el('button', 'song-title ' + cls, title);
+  button.type = 'button';
+  button.title = '点击复制歌名《' + title + '》';
+  button.setAttribute('aria-label', '复制歌名 ' + title);
+  button.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(title);
+      toast('已复制歌名《' + title + '》', 'check');
+    } catch {
+      toast('歌名复制失败，请检查剪贴板权限', 'warning');
+    }
+  });
+  return button;
 }
+
+function itemTitle(item) {
+  // 旧场次的盲盒可能只有揭晓的歌名，value 始终是标签。
+  return item.title?.trim() || (item.kind === 'blindbox' ? '' : item.value?.trim());
+}
+
+function queueTitle(item) {
+  const title = itemTitle(item);
+  if (!title && item.kind === 'blindbox') return el('span', 'val', '盲盒 · ' + item.value);
+  return titleButton(title, 'val');
+}
+
+function setupTitleField(id) {
+  const input = $(id);
+  const count = el('span', 'title-count');
+  count.id = id + '-count';
+  input.setAttribute('aria-describedby', count.id);
+  input.after(count);
+  function update() {
+    const length = titleLength(input.value);
+    count.hidden = length === 0;
+    count.textContent = length + '/' + songTitleLimit;
+    count.classList.toggle('over-limit', length > songTitleLimit);
+    input.setCustomValidity(length > songTitleLimit ? ERR['title-too-long'] : '');
+  }
+  input.addEventListener('input', update);
+  update();
+}
+
+setupTitleField('add-song');
+setupTitleField('lib-title');
+setupTitleField('rename-title');
+$('add-song').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.isComposing && !e.repeat) {
+    e.preventDefault();
+    document.querySelector('[data-action="addSong"]').click();
+  }
+});
+
+async function postJson(path, body) {
+  try {
+    const response = await fetch(path, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const result = await response.json();
+    if (response.ok && result.ok) return result;
+    const index = result.songIndex ? '第 ' + result.songIndex + ' 首的' : '';
+    toast(index + (ERR[result.error] || result.error || '操作未生效'), 'warning');
+  } catch {
+    toast('请求失败，请检查本地服务连接', 'warning');
+  }
+  return { ok: false };
+}
+
+function postAction(name, args) {
+  return postJson('/action', { name, args });
+}
+
+const renameForm = $('rename-form'), renameInput = $('rename-title');
+let renameTarget = null;
+function beginRename(item) {
+  renameTarget = { itemId: item.itemId, sessionId: view.sessionId, title: itemTitle(item) };
+  renameForm.hidden = false;
+  renameInput.value = renameTarget.title;
+  renameInput.dispatchEvent(new Event('input'));
+  renameInput.focus();
+  renameInput.select();
+}
+function cancelRename() {
+  renameForm.hidden = true;
+  renameTarget = null;
+}
+$('rename-cancel').addEventListener('click', cancelRename);
+renameInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !e.isComposing) cancelRename();
+});
+renameForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const target = renameTarget, save = $('rename-save');
+  const title = renameInput.value.trim();
+  if (!target || save.disabled || !renameInput.reportValidity()) return;
+  if (!title) return toast(ERR.empty, 'warning');
+  if (title === target.title) return cancelRename();
+  const item = view.state.queue.find(q => q.itemId === target.itemId);
+  if (view.sessionId !== target.sessionId || !item || itemTitle(item) !== target.title) {
+    return toast('队列已变更，请重新选择要改名的歌曲', 'warning');
+  }
+  save.disabled = true;
+  const result = await postAction('renameItem', { itemId: target.itemId, title });
+  save.disabled = false;
+  if (result.ok) {
+    target.title = title;
+    if (renameTarget === target && renameInput.value.trim() === title) cancelRename();
+    toast('已改名', 'check');
+  }
+});
 let toastTimer = null;
 function toast(msg, iconName = 'sparkles', ms = 2200) {
   const box = $('toast'); box.hidden = false; setIcon(box, iconName); $('toast-text').textContent = msg;
@@ -134,7 +244,14 @@ function render() {
   const pausedSong = isPausedSong(s);
   const sc = $('d-status'); sc.textContent = playbackStatusText(s, pausedSong, texts); sc.className = 'status-chip ' + (pausedSong ? 'paused' : s.status);
   const cur = s.current;
-  $('d-song').textContent = !cur ? '—' : (cur.kind === 'blindbox' && !cur.songId ? '盲盒 · ' + cur.value + '（按 F3 抽）' : cur.title + (cur.nick ? ' · ' + cur.nick + ' 点' : ''));
+  const song = $('d-song');
+  const signature = JSON.stringify([cur?.title, cur?.nick, cur?.kind, cur?.value, cur?.songId]);
+  if (song.dataset.sig !== signature) {
+    song.dataset.sig = signature;
+    if (!cur) song.textContent = '—';
+    else if (cur.kind === 'blindbox' && !itemTitle(cur)) song.textContent = '盲盒 · ' + cur.value + '（按 F3 抽）';
+    else song.replaceChildren(titleButton(itemTitle(cur), 'current-title'), cur.nick ? ' · ' + cur.nick + ' 点' : '');
+  }
   const cueEl = $('d-cue'); const cue = cur && cur.cue; cueEl.hidden = !cue; if (cue) cueEl.textContent = '备注：' + cue;
   // F5 / F2 图标随状态
   const f5 = $('btn-F5'); f5.querySelector('.lbl').textContent = s.status === 'singing' ? '重唱本首' : '跳过'; setIcon(f5, s.status === 'singing' ? 'repeat' : 'skip');
@@ -150,12 +267,13 @@ function render() {
   // 分页角标
   const cp = $('c-pending'), cq = $('c-queue'); cp.hidden = !s.pending.length; cq.hidden = !s.queue.length; cp.textContent = s.pending.length; cq.textContent = s.queue.length;
   // 待确认
-  const pl = $('pending-list'); const psig = s.pending.map((p) => p.requestId + (p.dup ? 'd' : '')).join(',');
+  const pl = $('pending-list');
+  const psig = JSON.stringify(s.pending.map(p => [p.requestId, p.kind, p.value, p.title, p.nick, p.badge?.level, p.dup, p.full]));
   if (pl.dataset.sig !== psig) { pl.dataset.sig = psig; pl.replaceChildren(...s.pending.map((p, i) => {
     const li = el('li', i === 0 ? 'first' : null);
     li.append(el('span', 'badge' + (p.badge ? '' : ' none'), p.badge ? '牌 ' + p.badge.level : '无牌'));
     if (p.dup) li.append(el('span', 'badge dup', '重复'));
-    li.append(el('span', 'nick', p.nick), el('span', 'val', (p.kind === 'blindbox' ? '盲盒 · ' : '') + p.value));
+    li.append(el('span', 'nick', p.nick), queueTitle(p));
     if (p.full) li.append(el('span', 'full', '队列已满'));
     const ok = el('button', 'rowbtn'); ok.title = '通过 (F6)'; ok.append(icon('check')); ok.addEventListener('click', () => postAction('approve', { requestId: p.requestId }));
     const no = el('button', 'rowbtn'); no.title = '拒绝 (F7)'; no.append(icon('cross')); no.addEventListener('click', () => postAction('reject', { requestId: p.requestId }));
@@ -169,28 +287,31 @@ function render() {
   const stateOf = (q, i) => i === activeIndex ? (s.status === 'singing' ? 'playing' : 'paused') : 'queued';
   const STATE_TEXT = { playing: '播放中', paused: '已暂停', queued: '已入队' };
   const ql = $('queue-list');
-  const qsig = s.queue.map((q, i) => [q.itemId, q.title || '', q.value || '', q.kind || '', q.nick || '', stateOf(q, i), durationText(q)].join('|')).join(',');
+  const qsig = JSON.stringify(s.queue.map((q, i) => [q.itemId, q.title, q.value, q.kind, q.nick, stateOf(q, i), durationText(q)]));
   if (ql.dataset.sig !== qsig) { ql.dataset.sig = qsig; ql.replaceChildren(...s.queue.map((q, i) => {
     const state = stateOf(q, i);
     const li = el('li', state === 'queued' ? null : state + ' current');
-    const val = el('span', 'val editable', (q.kind === 'blindbox' && !q.songId ? '盲盒 · ' + q.value : q.title)); val.title = '点击改名'; val.addEventListener('click', () => { const v = prompt('修改歌曲名：', q.title || q.value); if (v === null || !v.trim()) return; postAction('renameItem', { itemId: q.itemId, title: v.trim() }).then((r) => { if (r.ok) toast('已改名', 'check'); }); });
+    const val = queueTitle(q);
     li.append(el('span', 'idx', String(i + 1)), val, el('span', 'src', (q.nick || '手动') + ' · ' + STATE_TEXT[state] + ' · ' + durationText(q)));
     const mk = (name, title, fn) => { const b = el('button', 'rowbtn'); b.title = title; b.append(icon(name)); b.addEventListener('click', fn); return b; };
+    if (itemTitle(q)) li.append(mk('edit', '修改歌名', () => beginRename(q)));
     li.append(mk('arrow-up', '上移', () => postAction('moveItem', { itemId: q.itemId, toIndex: i - 1 })), mk('arrow-down', '下移', () => postAction('moveItem', { itemId: q.itemId, toIndex: i + 1 })), mk('sleep', '挂起（暂离）', () => postAction('suspendItem', { itemId: q.itemId })), mk('trash', '移除', () => postAction('removeItem', { itemId: q.itemId })));
     return li; })); }
   // 已挂起
-  const sl = $('suspended-list'); const susig = suspended.map((q) => [q.itemId, q.title || '', q.value || '', q.kind || '', q.nick || '', durationText(q)].join('|')).join(',');
+  const sl = $('suspended-list');
+  const susig = JSON.stringify(suspended.map(q => [q.itemId, q.title, q.value, q.kind, q.nick, durationText(q)]));
   if (sl.dataset.sig !== susig) { sl.dataset.sig = susig; sl.replaceChildren(...suspended.map((q) => {
     const li = el('li');
-    const val = el('span', 'val', (q.kind === 'blindbox' && !q.songId ? '盲盒 · ' + q.value : q.title));
+    const val = queueTitle(q);
     li.append(el('span', 'idx', '挂起'), val, el('span', 'src', (q.nick || '手动') + ' · ' + durationText(q)));
     const mk = (name, title, fn) => { const b = el('button', 'rowbtn'); b.title = title; b.append(icon(name)); b.addEventListener('click', fn); return b; };
     li.append(mk('play', '恢复排队（回到队尾）', () => postAction('resumeItem', { itemId: q.itemId })), mk('trash', '移除', () => postAction('removeItem', { itemId: q.itemId })));
     return li; })); }
   $('suspended-card').hidden = suspended.length === 0; $('suspended-count').textContent = suspended.length;
   $('queue-empty').hidden = s.queue.length > 0 || suspended.length > 0;
-  const sd = $('sung-dock'); const ssig = s.sung.map((x) => x.title).join('|');
-  if (sd.dataset.sig !== ssig) { sd.dataset.sig = ssig; sd.replaceChildren(...s.sung.slice(-30).reverse().map((x, i) => { const li = el('li'); li.append(el('span', 'idx', String(s.sung.length - i)), el('span', 'val', x.title), el('span', 'src', fmt.mmss(x.ms))); return li; })); }
+  const sd = $('sung-dock'), recent = s.sung.slice(-30).reverse();
+  const ssig = JSON.stringify([s.sung.length, recent.map(x => [x.title, x.ms])]);
+  if (sd.dataset.sig !== ssig) { sd.dataset.sig = ssig; sd.replaceChildren(...recent.map((x, i) => { const li = el('li'); li.append(el('span', 'idx', String(s.sung.length - i)), titleButton(x.title, 'val'), el('span', 'src', fmt.mmss(x.ms))); return li; })); }
   renderLibrary();
   renderSettings(st);
   // 观众点歌统计（PROP-09）
@@ -214,7 +335,7 @@ function renderTimers() {
 let statsTimer = null, statsBusy = false, statsAgain = false, statsLoadedAt = 0, statsErrorShown = false;
 const statsActive = () => !!document.querySelector('.page[data-page="stats"].on');
 const statText = (v) => String(Number.isFinite(Number(v)) ? Number(v) : 0);
-function statsEmpty(box, text) { box.replaceChildren(el('div', 'empty', text)); }
+function statsEmpty(box, text) { delete box.dataset.sig; box.replaceChildren(el('div', 'empty', text)); }
 function statsStatus(text) { $('stats-updated').textContent = text; }
 function renderStats(d) {
   if (!d || typeof d !== 'object' || !Array.isArray(d.weeklyHottest) || !Array.isArray(d.songs) || !Array.isArray(d.fans)) throw new Error('bad statistics payload');
@@ -225,9 +346,10 @@ function renderStats(d) {
   $('stats-meta').textContent = (d.weekLabel ? '本周：' + d.weekLabel + ' · ' : '') + '统计 ' + statText(d.sessionCount) + ' 场';
   const generated = Number(d.generatedAt);
   statsStatus(d.generatedAt != null && Number.isFinite(generated) ? '更新于 ' + new Date(generated).toLocaleTimeString() : '');
-  const rankRow = (i, name, badges) => {
+  const rankRow = (i, name, badges, isSong) => {
     const li = el('li', 'rank-row' + (i < 3 ? ' top' : ''));
-    const label = el('span', 'rank-name', name); label.title = name;
+    const label = isSong ? titleButton(name, 'rank-name') : el('span', 'rank-name', name);
+    if (!isSong) label.title = name;
     li.append(el('span', 'rank-no', String(i + 1)), label);
     const meta = el('span', 'rank-meta');
     meta.append(...badges.map(([cls, text]) => el('span', 'badge' + (cls ? ' ' + cls : ''), text)));
@@ -236,9 +358,11 @@ function renderStats(d) {
   const renderList = (boxId, items, emptyText, fallback, nameOf, badgesOf) => {
     const box = $(boxId), valid = items.filter((x) => x && typeof x === 'object');
     if (!valid.length) { statsEmpty(box, emptyText); return; }
+    const sig = JSON.stringify(valid);
+    if (box.dataset.sig === sig) return;
     const ul = el('ul', 'rank-list'); const frag = document.createDocumentFragment();
-    valid.forEach((x, i) => { const name = nameOf(x); frag.append(rankRow(i, name == null || name === '' ? fallback : String(name), badgesOf(x))); });
-    ul.append(frag); box.replaceChildren(ul);
+    valid.forEach((x, i) => { const name = nameOf(x); frag.append(rankRow(i, name == null || name === '' ? fallback : String(name), badgesOf(x), boxId !== 'stats-fans' && !!name)); });
+    ul.append(frag); box.replaceChildren(ul); box.dataset.sig = sig;
   };
   renderList('stats-weekly-hot', d.weeklyHottest, '本周还没有人点歌', '未命名歌曲', (x) => x.title, (x) => [
     ['', '本周被点 ' + statText(x.weeklyRequests) + ' 次'],
@@ -297,22 +421,63 @@ function scheduleStatistics(delay = 250) {
 setInterval(() => { if (!document.hidden && statsActive() && !statsBusy) loadStatistics(); }, 8000);
 
 // ---------- 曲库（行内改标签 / 删除） ----------
+async function saveLibrary(body) {
+  const result = await postJson('/library', body);
+  if (result.ok) renderLibrary();
+  return result;
+}
+
 async function renderLibrary() {
-  if (renderLibrary.busy) return; renderLibrary.busy = true;
+  if (renderLibrary.busy) { renderLibrary.again = true; return; }
+  renderLibrary.busy = true;
   try {
-    const lib = await (await fetch('/library')).json(); const list = $('library-list'); const sig = lib.songs.map((x) => x.id + x.title + x.tags.join(',') + (x.artist || '') + (x.cue || '')).join(',');
-    if (list.dataset.sig === sig) return; list.dataset.sig = sig;
+    const lib = await (await fetch('/library')).json();
+    const list = $('library-list');
+    const sig = JSON.stringify(lib.songs.map(x => [x.id, x.title, x.tags, x.artist, x.cue]));
+    renderLibrary.failed = false;
+    if (list.dataset.sig === sig || list.querySelector('input')) return;
     list.replaceChildren(el('div', 'src', lib.songs.length + ' 首'), ...lib.songs.map((x) => {
-      const row = el('div', 'row'); row.append(el('span', 'title', x.title)); if (x.artist) row.append(el('span', 'src', x.artist));
+      const row = el('div', 'row'); row.append(titleButton(x.title, 'title')); if (x.artist) row.append(el('span', 'src', x.artist));
       const tags = el('span', 'tags', x.tags.join(' / ') || '加标签…'); tags.title = '点击修改标签';
       tags.addEventListener('click', () => { if (tags.querySelector('input')) return; const inp = el('input'); inp.value = x.tags.join(', '); tags.replaceChildren(inp); inp.focus(); inp.select();
-        const done = async () => { const arr = inp.value.split(/[,，、]/g).map((v) => v.trim()).filter(Boolean); await fetch('/library', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op: 'update', id: x.id, tags: arr }) }); list.dataset.sig = ''; renderLibrary(); };
-        inp.addEventListener('blur', done); inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); }); });
+        inp.addEventListener('blur', async () => {
+          let values = x.tags;
+          if (inp.value !== x.tags.join(', ')) {
+            values = inp.value.split(/[,，、]/g).map(v => v.trim()).filter(Boolean);
+            inp.disabled = true;
+            const result = await postJson('/library', { op: 'update', id: x.id, tags: values });
+            if (!result.ok) values = x.tags;
+          }
+          tags.textContent = values.join(' / ') || '加标签…';
+          renderLibrary();
+        });
+        inp.addEventListener('keydown', (e) => {
+          if (e.isComposing) return;
+          if (e.key === 'Escape') inp.value = x.tags.join(', ');
+          if (e.key === 'Enter' || e.key === 'Escape') inp.blur();
+        });
+      });
       row.append(tags);
-      const cueB = el('button', 'rowbtn'); cueB.title = x.cue ? '备注：' + x.cue : '加备注（调 / 起唱句）'; cueB.textContent = x.cue ? '♪' : '·'; cueB.style.fontWeight = '700'; cueB.addEventListener('click', () => { const v = prompt('备注（调 / 起唱句），留空清除：', x.cue || ''); if (v === null) return; fetch('/library', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op: 'update', id: x.id, cue: v }) }).then(() => { list.dataset.sig = ''; renderLibrary(); }); }); row.append(cueB);
-      const del = el('button', 'rowbtn'); del.title = '删除'; del.append(icon('trash')); del.addEventListener('click', async () => { await fetch('/library', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op: 'delete', id: x.id }) }); list.dataset.sig = ''; renderLibrary(); });
+      const cueB = el('button', 'rowbtn'); cueB.title = x.cue ? '备注：' + x.cue : '加备注（调 / 起唱句）'; cueB.textContent = x.cue ? '♪' : '·'; cueB.style.fontWeight = '700';
+      cueB.addEventListener('click', () => {
+        const cue = prompt('备注（调 / 起唱句），留空清除：', x.cue || '');
+        if (cue !== null) saveLibrary({ op: 'update', id: x.id, cue });
+      });
+      row.append(cueB);
+      const del = el('button', 'rowbtn'); del.title = '删除'; del.append(icon('trash'));
+      del.addEventListener('click', () => saveLibrary({ op: 'delete', id: x.id }));
       row.append(del); return row; }));
-  } finally { renderLibrary.busy = false; }
+    list.dataset.sig = sig;
+  } catch {
+    if (!renderLibrary.failed) toast('曲库刷新失败，请稍后重试', 'warning');
+    renderLibrary.failed = true;
+  } finally {
+    renderLibrary.busy = false;
+    if (renderLibrary.again) {
+      renderLibrary.again = false;
+      renderLibrary();
+    }
+  }
 }
 
 // ---------- 设置：分组 · 开关/分段 · 改即生效 ----------
@@ -400,7 +565,19 @@ $('btn-live-end').addEventListener('click', () => {
 });
 
 // 歌单导入（网易云 / QQ 音乐）
-$('import-btn').addEventListener('click', async () => { const v = $('import-url').value.trim(); if (!v) { toast('先粘贴歌单链接', 'warning'); return; } toast('正在拉取歌单…', 'export', 4000); const r = await (await fetch('/library/import', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: v }) })).json(); if (!r.ok) toast(r.error || '导入失败', 'warning', 4000); else { toast('「' + r.name + '」导入 ' + r.added + ' 首' + (r.skipped ? '，跳过重复 ' + r.skipped + ' 首' : ''), 'check', 4000); $('import-url').value = ''; renderLibrary(); } });
+$('import-btn').addEventListener('click', async () => {
+  const input = $('import-url'), button = $('import-btn'), before = input.value;
+  if (!before.trim()) return toast('先粘贴歌单链接', 'warning');
+  if (button.disabled) return;
+  button.disabled = true;
+  toast('正在拉取歌单…', 'export', 4000);
+  const r = await postJson('/library/import', { url: before.trim() });
+  button.disabled = false;
+  if (!r.ok) return;
+  toast('「' + r.name + '」导入 ' + r.added + ' 首' + (r.skipped ? '，跳过重复或超长歌名 ' + r.skipped + ' 首' : ''), 'check', 4000);
+  if (input.value === before) input.value = '';
+  renderLibrary();
+});
 
 // ---------- 分页 / 布局页 / 动作 ----------
 document.addEventListener('click', (e) => {
@@ -419,7 +596,7 @@ $('reset-layout').addEventListener('click', async () => { const d = await (await
 $('approve-all').addEventListener('click', async () => { let n = 0; for (const p of [...(view?.state.pending || [])]) { const j = await postAction('approve', { requestId: p.requestId }); if (j.ok) n++; } toast('已通过 ' + n + ' 条', 'check'); });
 // 重置：二段式确认（第一次按变色，3 秒内再按才执行）
 let resetArmed = null;
-document.addEventListener('click', (e) => {
+document.addEventListener('click', async (e) => {
   const b = e.target.closest('[data-action]'); if (!b) return;
   const a = b.dataset.action;
   if (a === 'reset') {
@@ -428,10 +605,43 @@ document.addEventListener('click', (e) => {
     return;
   }
   if (a === 'dismissRestore') { postAction('dismissRestore'); return; }
-  if (a === 'addSong') { const v = $('add-song').value.trim(); if (v) { postAction('addSong', { value: v }); $('add-song').value = ''; } return; }
-  if (a === 'addBlindbox') { const v = $('add-tag').value.trim(); if (v) { postAction('addBlindbox', { value: v }); $('add-tag').value = ''; } return; }
-  if (a === 'bulkAdd') { (async () => { const r = await fetch('/library', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op: 'bulk', text: $('bulk').value }) }); const j = await r.json(); toast('导入完成，曲库 ' + j.count + ' 首', 'export'); $('bulk').value = ''; })(); return; }
-  if (a === 'libAdd') { (async () => { const t = $('lib-title').value.trim(); if (!t) return; const tags = $('lib-tags').value.split(/[,，、]/).map((x) => x.trim()).filter(Boolean); await fetch('/library', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ op: 'add', title: t, tags, artist: $('lib-artist').value.trim(), cue: $('lib-cue').value.trim() }) }); $('lib-title').value = ''; $('lib-tags').value = ''; $('lib-artist').value = ''; $('lib-cue').value = ''; })(); return; }
+  if (a === 'addSong' || a === 'addBlindbox') {
+    const input = $(a === 'addSong' ? 'add-song' : 'add-tag');
+    const before = input.value;
+    if (b.disabled || !before.trim() || !input.reportValidity()) return;
+    b.disabled = true;
+    const result = await postAction(a, { value: before.trim() });
+    b.disabled = false;
+    if (result.ok && input.value === before) {
+      input.value = '';
+      input.dispatchEvent(new Event('input'));
+      if (document.activeElement === b || document.activeElement === document.body) input.focus();
+    }
+    return;
+  }
+  if (a === 'bulkAdd' || a === 'libAdd') {
+    const bulk = a === 'bulkAdd';
+    const input = $(bulk ? 'bulk' : 'lib-title');
+    const value = input.value.trim();
+    if (b.disabled || !value || !input.reportValidity()) return;
+    const fields = bulk ? [input] : [input, $('lib-tags'), $('lib-artist'), $('lib-cue')];
+    const before = fields.map(field => field.value);
+    const body = bulk ? { op: 'bulk', text: value } : {
+      op: 'add', title: value,
+      tags: $('lib-tags').value.split(/[,，、]/).map(tag => tag.trim()).filter(Boolean),
+      artist: $('lib-artist').value.trim(), cue: $('lib-cue').value.trim(),
+    };
+    b.disabled = true;
+    const result = await saveLibrary(body);
+    b.disabled = false;
+    if (!result.ok) return;
+    if (fields.every((field, i) => field.value === before[i])) {
+      fields.forEach(field => { field.value = ''; });
+      input.dispatchEvent(new Event('input'));
+    }
+    toast('已保存，曲库共 ' + result.count + ' 首', 'check');
+    return;
+  }
   if (a === 'exportRecap') { window.open('/recap', '_blank'); return; }
   postAction(a);
 });

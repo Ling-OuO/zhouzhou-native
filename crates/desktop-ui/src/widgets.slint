@@ -7,6 +7,60 @@ export component Label inherits Text {
     vertical-alignment: center;
 }
 
+export global SongNames {
+    in property <int> limit;
+    in property <bool> current-copyable;
+    pure callback length(string) -> int;
+    callback copy-title(string);
+
+    pure public function valid(title: string) -> bool {
+        let count = self.length(title);
+        return count > 0 && count <= self.limit;
+    }
+}
+
+export component TitleCount inherits Label {
+    in property <string> value;
+    private property <int> count: SongNames.length(root.value);
+    text: self.count + " / " + SongNames.limit + " 字";
+    color: self.count > SongNames.limit ? DesignTokens.danger : DesignTokens.muted;
+    font-size: 12px;
+}
+
+export component SongTitle inherits Label {
+    in property <bool> copyable: true;
+    in property <string> copy-text: root.text;
+    in property <bool> show-icon;
+    in property <color> tint: DesignTokens.ink;
+    in property <color> hover-tint: DesignTokens.accent;
+    private property <bool> active: root.copyable && root.copy-text != "";
+    font-weight: 600;
+    overflow: elide;
+    color: root.active && hit.has-hover ? root.hover-tint : root.tint;
+    accessible-role: button;
+    accessible-label: root.active ? "复制歌名 " + root.copy-text : root.text;
+    accessible-enabled: root.active;
+    accessible-action-default => { if root.active { SongNames.copy-title(root.copy-text); } }
+    if root.active && (root.show-icon || hit.has-hover) && root.preferred-width > 0px && root.width > root.preferred-width + 24px : Image {
+        x: root.preferred-width + 6px;
+        width: 14px;
+        height: 14px;
+        source: @image-url("icons/copy.svg");
+        colorize: hit.has-hover ? root.hover-tint : DesignTokens.muted;
+    }
+    hit := TouchArea {
+        enabled: root.active;
+        mouse-cursor: pointer;
+        property <string> pressed-title;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down { self.pressed-title = root.copy-text; }
+        }
+        clicked => {
+            if self.pressed-title == root.copy-text { SongNames.copy-title(root.copy-text); }
+        }
+    }
+}
+
 export component ActionButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
@@ -17,6 +71,7 @@ export component ActionButton inherits Rectangle {
     in property <bool> exit-style;
     in property <bool> quiet: false;
     in property <string> key-label;
+    in property <string> action-id;
     in property <image> icon;
     callback clicked;
 
@@ -28,16 +83,17 @@ export component ActionButton inherits Rectangle {
     min-width: root.compact ? 28px : 36px;
     preferred-width: max(self.min-width, content.preferred-width);
     private property <bool> highlighted: root.enabled && (touch.has-hover || touch.pressed);
-    private property <color> foreground: !root.enabled ? DesignTokens.muted
+    private property <color> foreground: !root.enabled ? DesignTokens.disabled
         : root.primary ? DesignTokens.surface
-        : root.danger && root.highlighted ? #b91c1c
+        : root.danger ? DesignTokens.danger
         : root.selected ? DesignTokens.accent
-        : root.quiet && !root.highlighted ? DesignTokens.muted : DesignTokens.ink;
+        : root.quiet && !root.highlighted ? DesignTokens.sub : DesignTokens.ink;
 
     Rectangle {
         transform-scale: root.enabled && touch.pressed ? 0.985 : 1;
-        border-radius: root.compact ? 8px : 12px;
+        border-radius: root.compact ? 6px : 8px;
         background: !root.enabled ? (root.quiet ? transparent : DesignTokens.subtle)
+            : root.primary && root.danger ? (root.highlighted ? #9f2434 : DesignTokens.danger)
             : root.primary ? (root.highlighted ? DesignTokens.accent-hover : DesignTokens.accent)
             : root.danger && root.highlighted ? #fef2f2
             : root.highlighted ? DesignTokens.hover
@@ -78,7 +134,7 @@ export component ActionButton inherits Rectangle {
                     key-text := Text {
                         text: root.key-label;
                         font-family: "Consolas";
-                        font-size: 10px;
+                        font-size: 11px;
                         color: root.primary && root.enabled ? DesignTokens.surface : #64748b;
                         horizontal-alignment: center;
                         vertical-alignment: center;
@@ -90,7 +146,14 @@ export component ActionButton inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        // A live update can replace a row between pointer down and release.
+        property <string> pressed-id;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                self.pressed-id = root.action-id;
+            }
+        }
+        clicked => { if self.pressed-id == root.action-id { root.clicked(); } }
     }
 }
 
@@ -101,18 +164,16 @@ export component NavButton inherits Rectangle {
     in property <bool> online: false;
     in property <bool> selected: false;
     in property <bool> nested;
+    in property <bool> attention;
     in property <bool> compact: false;
     callback clicked;
 
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
-    height: root.nested ? (root.compact ? 24px : 30px) : (root.compact ? 32px : 36px);
-    border-radius: root.compact ? 8px : 12px;
-    background: root.selected ? DesignTokens.surface : touch.has-hover ? DesignTokens.hover : transparent;
-    drop-shadow-color: root.selected ? #0f172a0f : transparent;
-    drop-shadow-offset-y: 1px;
-    drop-shadow-blur: 2px;
+    height: root.nested ? (root.compact ? 27px : 32px) : (root.compact ? 32px : 38px);
+    border-radius: 8px;
+    background: root.selected ? DesignTokens.selected : touch.has-hover ? DesignTokens.subtle : transparent;
 
     HorizontalLayout {
         padding-left: root.nested ? 35px : 12px;
@@ -124,15 +185,15 @@ export component NavButton inherits Rectangle {
                 width: 15px;
                 height: 15px;
                 source: root.icon;
-                colorize: root.selected ? DesignTokens.ink : DesignTokens.sub;
+                colorize: root.selected ? DesignTokens.accent : DesignTokens.sub;
             }
         }
         Label {
             horizontal-stretch: 1;
             text: root.label;
             overflow: elide;
-            color: root.selected ? DesignTokens.ink : DesignTokens.sub;
-            font-size: root.nested && root.compact ? 12px : 13px;
+            color: root.selected ? DesignTokens.accent : root.nested ? DesignTokens.sub : DesignTokens.ink;
+            font-size: root.nested ? 13px : 14px;
             font-weight: root.selected || !root.nested ? 600 : 400;
         }
         if root.online : Rectangle {
@@ -143,14 +204,22 @@ export component NavButton inherits Rectangle {
                 background: DesignTokens.live;
             }
         }
-        if root.hint != "" : Text {
-            horizontal-stretch: 0;
-            text: root.hint;
-            font-family: "Consolas";
-            font-size: 12px;
-            color: DesignTokens.muted;
-            horizontal-alignment: right;
-            vertical-alignment: center;
+        if root.hint != "" : Rectangle {
+            width: max(22px, counter.preferred-width + 10px);
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 19px;
+                border-radius: 6px;
+                background: root.attention ? DesignTokens.accent : transparent;
+                counter := Label {
+                    text: root.hint;
+                    font-family: "Inter";
+                    font-size: 12px;
+                    color: root.attention ? DesignTokens.surface : root.selected ? DesignTokens.accent : DesignTokens.muted;
+                    horizontal-alignment: center;
+                    font-weight: 600;
+                }
+            }
         }
     }
     touch := TouchArea {
@@ -160,18 +229,10 @@ export component NavButton inherits Rectangle {
 }
 
 component CardSurface inherits Rectangle {
-    border-radius: 16px;
+    border-radius: 14px;
     background: DesignTokens.surface;
-    drop-shadow-color: #0f172a05;
-    drop-shadow-offset-y: 4px;
-    drop-shadow-blur: 12px;
-    Rectangle {
-        border-radius: parent.border-radius;
-        background: DesignTokens.surface;
-        drop-shadow-color: #0f172a08;
-        drop-shadow-offset-y: 1px;
-        drop-shadow-blur: 2px;
-    }
+    border-width: 1px;
+    border-color: DesignTokens.line;
     @children
 }
 
@@ -214,20 +275,40 @@ export component TextField inherits Rectangle {
     in property <string> placeholder;
     in property <bool> multiline: false;
     in property <bool> numeric: false;
+    in property <bool> search: false;
+    in property <bool> autofocus: false;
+    out property <bool> has-focus: input.has-focus;
+    callback key-pressed(event: KeyEvent) -> EventResult;
     callback submitted;
     callback edited;
 
+    public function select-all() {
+        input.focus();
+        input.select-all();
+    }
+    init => { if root.autofocus { root.select-all(); } }
     forward-focus: input;
     height: root.multiline ? 88px : 36px;
-    border-radius: 12px;
-    background: input.has-focus ? DesignTokens.selected : DesignTokens.subtle;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: input.has-focus ? DesignTokens.accent : DesignTokens.line;
+    background: input.has-focus ? DesignTokens.surface : DesignTokens.subtle;
+
+    if root.search : Image {
+        x: 11px;
+        width: 16px;
+        height: 16px;
+        source: @image-url("icons/search.svg");
+        colorize: input.has-focus ? DesignTokens.accent : DesignTokens.muted;
+    }
 
     input := TextInput {
-        x: 12px;
+        x: root.search ? 35px : 12px;
         y: root.multiline ? 8px : 0px;
-        width: max(0px, parent.width - 24px);
+        width: max(0px, parent.width - self.x - (root.search && root.text != "" ? 34px : 12px));
         height: parent.height - 2 * self.y;
         text <=> root.text;
+        accessible-label: root.placeholder;
         color: DesignTokens.ink;
         font-family: root.numeric ? "Consolas" : "Microsoft YaHei UI";
         font-size: 13px;
@@ -237,6 +318,7 @@ export component TextField inherits Rectangle {
         input-type: root.numeric ? InputType.number : InputType.text;
         selection-background-color: DesignTokens.accent;
         selection-foreground-color: DesignTokens.surface;
+        key-pressed(event) => { return root.key-pressed(event); }
         accepted => { root.submitted(); }
         edited => { root.edited(); }
     }
@@ -250,6 +332,19 @@ export component TextField inherits Rectangle {
         text: root.placeholder;
         color: DesignTokens.muted;
         visible: root.text == "";
+    }
+    if root.search && root.text != "" : ActionButton {
+        x: parent.width - 32px;
+        width: 28px;
+        compact: true;
+        quiet: true;
+        icon: @image-url("icons/x.svg");
+        accessible-label: "清空输入";
+        clicked => {
+            root.text = "";
+            root.edited();
+            input.focus();
+        }
     }
 }
 
@@ -322,6 +417,7 @@ export component Hint inherits Text {
 
 export component Field inherits VerticalLayout {
     in property <string> label;
+    in property <bool> song-title;
     in property <string> placeholder;
     in-out property <string> text;
     callback edited;
@@ -330,7 +426,10 @@ export component Field inherits VerticalLayout {
     min-width: 0px;
     height: 64px;
     spacing: 8px;
-    Label { text: root.label; }
+    HorizontalLayout {
+        Label { text: root.label; horizontal-stretch: 1; }
+        if root.song-title : TitleCount { value: root.text; }
+    }
     TextField {
         text <=> root.text;
         placeholder: root.placeholder;

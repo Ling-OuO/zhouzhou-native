@@ -99,6 +99,8 @@ pub struct Request {
 #[serde(rename_all = "camelCase")]
 pub struct Sung {
     pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_id: Option<String>,
     pub title: String,
     #[serde(default)]
     pub nick: Option<String>,

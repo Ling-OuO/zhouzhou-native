@@ -11,6 +11,7 @@ pub mod overlay_scene;
 pub mod playback;
 pub mod recap;
 pub mod reducer;
+pub mod song_title;
 pub mod state;
 pub mod stats;
 mod walkman_fonts;

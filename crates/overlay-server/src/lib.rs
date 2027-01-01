@@ -1259,7 +1259,8 @@ async fn library_import(State(context): State<ServerContext>, body: Bytes) -> Re
             let mut added = 0usize;
             let mut skipped = 0usize;
             for (title, artist) in &playlist.songs {
-                if title.is_empty() {
+                if zhouzhou_domain::song_title::validate(title).is_err() {
+                    skipped += 1;
                     continue;
                 }
                 let normalized = normalize_title(title);
@@ -1271,7 +1272,7 @@ async fn library_import(State(context): State<ServerContext>, body: Bytes) -> Re
                 let result = runtime.library_op(
                     &json!({
                         "op": "add",
-                        "title": js::slice_utf16(title, 60),
+                        "title": title,
                         "tags": [js::slice_utf16(&playlist.name, 12)],
                         "artist": artist
                     }),

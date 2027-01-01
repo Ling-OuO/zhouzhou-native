@@ -7,6 +7,8 @@
 // 口径：N = 本场累计通过/手动加入的排队条目总数（只增）；x = 已开始唱数（PROP-01 决议）。
 // 计时：只记录时间戳，显示值由 deriveTimers 按当前时间推导（ADR-008）。
 
+import { clipTitle, songTitleLimit, titleLength } from './song-title.mjs';
+
 export const UNDOABLE = new Set([
   'request_in', 'request_auto', 'request_approve', 'request_reject',
   'queue_add', 'queue_remove', 'queue_move', 'queue_rename',
@@ -100,7 +102,7 @@ function apply(s, e) {
       s.current = s.queue[0] ?? null;
       break;
     case 'queue_rename': {
-      const it = s.queue.find((q) => q.itemId === p.itemId); if (it) { it.title = String(p.title ?? '').slice(0, 60); if (it.kind === 'song') it.value = it.title; }
+      const it = s.queue.find((q) => q.itemId === p.itemId); if (it) { it.title = String(p.title ?? ''); if (it.kind === 'song') it.value = it.title; }
       break;
     }
     case 'queue_remove': {
@@ -219,8 +221,9 @@ export function applyAction(s, name, args = {}, opts = {}) {
   switch (name) {
     case 'renameItem': {
       const v = String(args.title ?? '').trim(); if (!v) return err('empty');
+      if (titleLength(v) > songTitleLimit) return err('title-too-long');
       const it = s.queue.find((q) => q.itemId === args.itemId); if (!it) return err('not-found');
-      return { ok: true, events: [ev('queue_rename', { itemId: args.itemId, title: v.slice(0, 60) })] };
+      return { ok: true, events: [ev('queue_rename', { itemId: args.itemId, title: v })] };
     }
     case 'toggleHidden':
       return { ok: true, events: [ev('overlay_hidden', { hidden: !s.hidden })] };
@@ -243,7 +246,7 @@ export function applyAction(s, name, args = {}, opts = {}) {
       if (s.current.songId) return err('already-drawn');   // 一个盲盒条目只抽一次；再按 F3 无效（想换歌：F5 跳过后会放回候选）
       const r = typeof opts.draw === 'function' ? opts.draw(s.current.value, s.pool.drawn, opts.library) : { ok: false, reason: 'no-match' };
       if (!r.ok) return err(r.reason || 'no-match');
-      return { ok: true, events: [ev('blindbox_draw', { itemId: s.current.itemId, tag: s.current.value, songId: r.song.id, title: r.song.title, roll: r.roll || [] })] };
+      return { ok: true, events: [ev('blindbox_draw', { itemId: s.current.itemId, tag: s.current.value, songId: r.song.id, title: clipTitle(r.song.title), roll: r.roll || [] })] };
     }
     case 'F4': {
       if (s.status === 'break') return err('break');
@@ -279,7 +282,9 @@ export function applyAction(s, name, args = {}, opts = {}) {
     case 'addBlindbox': {
       const v = String(args.value ?? '').trim();
       if (!v) return err('empty');
-      return { ok: true, events: [ev('queue_add', { kind: name === 'addBlindbox' ? 'blindbox' : 'song', value: v.slice(0, 40) })] };
+      if (name === 'addSong' && titleLength(v) > songTitleLimit) return err('title-too-long');
+      const item = name === 'addBlindbox' ? { kind: 'blindbox', value: v.slice(0, 40) } : { kind: 'song', value: v };
+      return { ok: true, events: [ev('queue_add', item)] };
     }
     case 'removeItem':
       return { ok: true, events: [ev('queue_remove', { itemId: args.itemId })] };

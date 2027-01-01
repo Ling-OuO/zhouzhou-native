@@ -24,12 +24,17 @@ impl ConsoleError {
     pub fn from_code(code: &str) -> Self {
         let message = match code {
             "empty" => "内容不能为空".to_string(),
+            "title-too-long" => format!(
+                "歌名最多 {} 字，请缩短后再试",
+                zhouzhou_domain::song_title::LIMIT
+            ),
             "not-found" => "未找到对应项目，列表可能已刷新".to_string(),
             "not-live" => "当前尚未开播，无法结束直播".to_string(),
             "queue-empty" => "当前没有可操作的歌曲".to_string(),
             "break" => "休息中，无法执行该操作".to_string(),
             "not-idle" => "当前正在演唱或休息，暂时不能揭晓盲盒".to_string(),
             "not-blindbox" => "当前项目不是盲盒，无法揭晓".to_string(),
+            "draw-first" => "请先揭晓盲盒，再开始演唱".to_string(),
             "already-drawn" => "当前盲盒已经揭晓".to_string(),
             "no-match" => "曲库中没有匹配该标签的歌曲".to_string(),
             "exhausted" => "该标签下的歌曲已经全部抽完".to_string(),

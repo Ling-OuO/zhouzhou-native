@@ -677,7 +677,11 @@ async fn process_native_event(core: &Arc<AsyncMutex<CoreRuntime>>, event: &Event
             };
             let recognition = if recognized_kind.is_empty() {
                 if let Some(command) = parsed {
-                    format!("点歌 · {}", command.value)
+                    let label = match command.kind {
+                        zhouzhou_domain::danmaku::ItemKindWire::Song => "歌曲",
+                        zhouzhou_domain::danmaku::ItemKindWire::Blindbox => "盲盒",
+                    };
+                    format!("{label} · {}", command.value)
                 } else if decision == "suspended" {
                     "挂起 · 暂离/暂缓".to_string()
                 } else if decision == "resumed" {
@@ -688,7 +692,12 @@ async fn process_native_event(core: &Arc<AsyncMutex<CoreRuntime>>, event: &Event
             } else if recognized_value.is_empty() {
                 recognized_kind.to_string()
             } else {
-                format!("{recognized_kind} · {recognized_value}")
+                let kind = match recognized_kind {
+                    "song" => "歌曲",
+                    "blindbox" => "盲盒",
+                    other => other,
+                };
+                format!("{kind} · {recognized_value}")
             };
             runtime.update_danmaku_status(now, |status| {
                 append_recent_event(

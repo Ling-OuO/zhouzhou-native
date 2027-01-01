@@ -32,8 +32,7 @@ the working set in MiB. Two SVG samples must differ while minimized. Leave the w
 本机使用 GNU 工具链时，先保证 MinGW 的 `gcc.exe` 与 `dlltool.exe`（binutils）在
 `PATH` 中；CI 的 Windows MSVC 环境无需 MinGW。默认生成明确标为
 `DEVELOPMENT BUILD - NOT FOR PUBLIC DISTRIBUTION` 的开发目录，内含二进制、
-`assets`、许可/已知问题说明。它不会生成 MSI、签名或自动更新，也不会把用户
-数据目录带入。
+`assets`、许可/已知问题说明。此脚本生成独立的开发目录，排除用户数据。桌面自更新使用下文的正式便携 ZIP、发布校验值和包内清单。
 
 脚本从 Cargo metadata 读取版本与 `target_directory`，兼容 `CARGO_TARGET_DIR` 和
 `CARGO_BUILD_TARGET`，并在创建输出目录前检查 release 二进制、字体清单、资源与许可
@@ -194,7 +193,7 @@ ZIP，不生成坏包。
 
 ### 回退 / Rollback
 
-便携包没有安装器或自动回滚，升级/回退都通过保留旧目录和数据备份完成：
+“关于与许可”可下载 GitHub 上更高的稳定版。程序校验 ZIP、主程序和字体后，在同一目录暂存文件并备份旧版。替换或启动新进程失败时会尝试恢复旧文件。手动升级或回退可按以下步骤操作。
 
 1. 从托盘右键选择退出，确认程序已完全关闭；不要覆盖正在使用的旧版本目录。
 2. 升级前备份数据目录。默认位置是 `%LOCALAPPDATA%\ZhouzhouRadio`；使用

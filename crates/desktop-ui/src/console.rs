@@ -103,10 +103,18 @@ fn preview_selected(ui: &ConsoleWindow) -> bool {
     ui.get_tab() == 7 || (ui.get_tab() == 0 && ui.get_dock_tab() == 2)
 }
 
-/// Only the overlay editor page animates the preview at 16 ms.
-/// The dock's small preview renders when opened and on state changes, not continuously.
+/// Keep the small preview static unless the visible queue needs to scroll.
 fn preview_animating(ui: &ConsoleWindow) -> bool {
-    ui.get_tab() == 7
+    if ui.get_tab() == 7 {
+        return true;
+    }
+    if !preview_selected(ui) || !ui.get_is_live() || ui.get_overlay_hidden() {
+        return false;
+    }
+    let draft = ui.global::<generated::OverlayDraft>();
+    let rows = draft.get_list_count().parse::<i32>().unwrap_or(5);
+    let limit = if rows == 0 { 5 } else { rows.clamp(3, 5) };
+    draft.get_show_list() && ui.get_queue_count() > limit
 }
 
 fn update_progress(ui: &ConsoleWindow, ms: i64) {
@@ -145,6 +153,7 @@ fn paint_clock(ui: &ConsoleWindow, base: [i32; 4], elapsed: i64) {
 impl ConsoleApp {
     pub fn new(bridge: Arc<dyn ConsoleBridge>) -> Result<Self, DesktopError> {
         let ui = ConsoleWindow::new()?;
+        ui.set_app_version(env!("CARGO_PKG_VERSION").into());
         if let Some((width, height)) = requested_window_size() {
             ui.window().set_size(slint::LogicalSize::new(width, height));
         }
@@ -191,6 +200,7 @@ impl ConsoleApp {
         let preview_shown = Rc::new(Cell::new(false));
         let timer_preview_shown = Rc::clone(&preview_shown);
         let poll = !has_observer;
+        let mut notices = bridge.request_notices();
         let last_poll = Rc::new(Cell::new(None::<Instant>));
         timer.start(
             slint::TimerMode::Repeated,
@@ -199,6 +209,23 @@ impl ConsoleApp {
                 if let Some(ui) = timer_ui.upgrade() {
                     lyrics::pump(&ui);
                     let active = window_active(&ui);
+                    if let Some(rx) = notices
+                        .as_mut()
+                        .filter(|rx| rx.has_changed().unwrap_or(false))
+                    {
+                        let notice = rx.borrow_and_update();
+                        if active && ui.get_tab() == 0 && !ui.get_overlay_hidden() {
+                            let text =
+                                |field: &str| notice[field].as_str().unwrap_or_default().into();
+                            ui.invoke_request_result(
+                                text("status"),
+                                text("nick"),
+                                text("title"),
+                                text("reason"),
+                                notice["position"].as_i64().unwrap_or(0) as i32,
+                            );
+                        }
+                    }
                     let animating = active && preview_animating(&ui);
                     let interval = Duration::from_millis(if animating { 16 } else { 100 });
                     if let Some(timer) = weak_timer.upgrade() {

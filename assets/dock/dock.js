@@ -235,9 +235,39 @@ function playbackStatusText(s, pausedSong, texts) {
   if (s.queue?.length) return '已入队';
   return texts.empty || '当前无歌曲排队';
 }
+const requestSwitch = $('toggle-requests');
+let savingRequestSwitch = false;
+function showRequestSwitch(accepting) {
+  requestSwitch.dataset.accepting = String(accepting);
+  requestSwitch.textContent = accepting ? '停止点歌' : '恢复点歌';
+  requestSwitch.classList.toggle('primary', !accepting);
+  requestSwitch.disabled = savingRequestSwitch;
+}
+requestSwitch.addEventListener('click', async () => {
+  if (!view || savingRequestSwitch) return;
+  const accepting = requestSwitch.dataset.accepting === 'false';
+  savingRequestSwitch = true;
+  requestSwitch.disabled = true;
+  try {
+    const response = await fetch('/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ acceptRequests: accepting }),
+    });
+    if (!response.ok || (await response.json()).acceptRequests !== accepting) throw new Error();
+    showRequestSwitch(accepting);
+    toast(accepting ? '已恢复点歌' : '已停止点歌', 'check');
+  } catch {
+    toast('点歌状态保存失败，请重试', 'warning');
+  } finally {
+    savingRequestSwitch = false;
+    requestSwitch.disabled = false;
+  }
+});
 function render() {
   if (!view) return;
   const s = view.state, st = s.settings || {};
+  showRequestSwitch(st.acceptRequests !== false);
   const banner = $('restore-banner');
   if (view.last) { banner.hidden = false; $('r-n').textContent = view.last.sung; $('r-total').textContent = fmt.hms(view.last.totalMs); } else banner.hidden = true;
   const texts = st.statusTexts || {};

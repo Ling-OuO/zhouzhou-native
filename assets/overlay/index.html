@@ -4,6 +4,7 @@
   <!-- 舟粥电台 · 叠层 v6（随身听 × 歌单显示融合：4 形态 / 切歌特效 / 面板装饰 / 自定义色 / 氛围粒子 / 悬停控制条）  PROP-14 -->
   <meta charset="utf-8"><link rel="icon" href="data:,"><title>叠层</title>
   <link rel="stylesheet" href="./overlay.css">
+  <link rel="stylesheet" href="./feedback.css">
 </head>
 <body>
   <div id="stage">
@@ -51,6 +52,24 @@
     </div>
     <ul class="rows" id="rows" data-comp="rows"></ul>
     <div id="reveal" data-comp="reveal" hidden><div id="reveal-roll"></div><div id="reveal-text">抽到了《<span id="reveal-song"></span>》</div></div>
+    <div id="request-feedback" class="theme-sakura" role="status" aria-live="polite" aria-atomic="true" hidden>
+      <div class="feedback-card">
+        <div class="feedback-head">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path class="feedback-success" d="m5.5 12 4.3 4.3 8.7-9"/>
+            <path class="feedback-failed" d="m7.5 7.5 9 9m0-9-9 9"/>
+            <path class="feedback-pending" d="M12 5.5V12l4 2.5"/>
+          </svg>
+          <strong id="feedback-status"></strong>
+          <bdi id="feedback-nick"></bdi>
+          <b id="feedback-position"></b>
+        </div>
+        <div class="feedback-detail">
+          <bdi id="feedback-title"></bdi>
+          <span id="feedback-reason"></span>
+        </div>
+      </div>
+    </div>
   </div>
   <script type="module" src="./overlay.js"></script>
   <script type="module">if (new URLSearchParams(location.search).get('edit') === '1') import('./editor.js');</script>

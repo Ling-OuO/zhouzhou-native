@@ -289,6 +289,46 @@ impl Palette {
     }
 }
 
+fn queue_limit(panel: &Value) -> usize {
+    panel["listCount"]
+        .as_i64()
+        .filter(|count| *count != 0)
+        .unwrap_or(5)
+        .clamp(3, 5) as usize
+}
+
+fn visible_queue<'a>(panel: &Value, state: &'a Value) -> &'a [Value] {
+    if state["startedAt"].is_null() || !state["endedAt"].is_null() || panel["showList"] == false {
+        return &[];
+    }
+    state["queue"].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// The preview must advance timers.wallMs even while the song clock is idle.
+pub fn queue_scroll_active(panel: &Value, state: &Value) -> bool {
+    visible_queue(panel, state).len() > queue_limit(panel)
+}
+
+// Whole rows skipped and fractional upward displacement, synchronized with OBS.
+fn queue_offset(overflow: usize, wall_ms: i64) -> (usize, f32) {
+    if overflow == 0 {
+        return (0, 0.0);
+    }
+    const STEP: u64 = 3600;
+    const MOVE: u64 = 620;
+    let elapsed = wall_ms.max(0) as u64;
+    let step = (elapsed / STEP % (2 * overflow as u64)) as usize;
+    let t = (elapsed % STEP).saturating_sub(STEP - MOVE) as f64 / MOVE as f64;
+    let ease = (t * t * t * (t * (6.0 * t - 15.0) + 10.0)) as f32;
+    if step < overflow {
+        (step, ease)
+    } else if ease == 0.0 {
+        (2 * overflow - step, 0.0)
+    } else {
+        (2 * overflow - step - 1, 1.0 - ease)
+    }
+}
+
 struct Painter<'a> {
     scene: WalkmanScene,
     panel: &'a Value,
@@ -305,10 +345,14 @@ impl Painter<'_> {
     fn live(&self) -> bool {
         !self.state["startedAt"].is_null() && self.state["endedAt"].is_null()
     }
+    fn performing(&self) -> bool {
+        self.state["status"] == "singing"
+            || (self.state["status"] == "break" && self.state["break"]["resumeTo"] == "singing")
+    }
     fn time(&self, key: &str) -> i64 {
         self.timers[key].as_i64().unwrap_or(0)
     }
-    fn limit(&self) -> usize {
+    fn history_limit(&self) -> usize {
         self.panel["listCount"]
             .as_u64()
             .filter(|count| *count > 0)
@@ -408,10 +452,66 @@ impl Painter<'_> {
         );
     }
 
+    fn ribbon_side(&self) -> f32 {
+        if self.panel["decos"]["ribbon"] != true {
+            return 0.0;
+        }
+        // The corner has equal legs. Cover art starts closer to the top than the song title.
+        let side = if self.scene.art.is_some() { 4.3 } else { 5.35 };
+        (side * self.em).min(self.scene.panel.w * UNIT * 0.34)
+    }
+
+    fn ribbon(&self, svg: &mut String) {
+        let side = self.ribbon_side();
+        if side == 0.0 {
+            return;
+        }
+        let text = self.panel["decos"]["ribbonText"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("LIVE");
+        // The two edges intersect the panel at x+y=inner and x+y=side.
+        // Their midline meets the corner bisector at x=y=(side+inner)/4.
+        let inner = side * 0.68;
+        let center = (side + inner) / 4.0;
+        let (x, y) = self.origin;
+        let _ = write!(
+            svg,
+            r##"<g id="ribbon" transform="translate({x:.2} {y:.2})"><title>{}</title><path d="M0 {inner:.2} L{inner:.2} 0 H{side:.2} L0 {side:.2} Z" fill="{}"/><g transform="translate({center:.2} {center:.2}) rotate(-45)" fill="#fff">"##,
+            escape(text),
+            self.palette.accent,
+        );
+        svg.push_str(&label(
+            text,
+            self.song,
+            side * 0.145,
+            0.0,
+            0.0,
+            inner * std::f32::consts::SQRT_2 - side * 0.095,
+            800,
+            side * 0.009,
+            "middle",
+        ));
+        svg.push_str("</g></g>");
+    }
+
     fn status(&self, svg: &mut String) {
         let (left, top, width, _) = rect(self.origin, self.scene.status);
-        let size = self.em * 0.85;
-        let center_y = top + size * 0.6;
+        let side = self.ribbon_side();
+        let normal_size = self.em * 0.85;
+        let center_y = top + normal_size * 0.6;
+        let mut clock_x = left + 0.3 * normal_size;
+        if side > 0.0 {
+            let ribbon_right = self.origin.0 + side - (top - self.origin.1);
+            clock_x = clock_x.max(ribbon_right + 0.65 * normal_size);
+        }
+        let right = left + width - 0.3 * normal_size;
+        let size = if side > 0.0 {
+            normal_size.min((right - clock_x).max(0.0) / 10.0)
+        } else {
+            normal_size
+        };
         let clock = clock(self.time("wallMs"));
         let status = status_text(self.state);
         let queue_count = if self.live() {
@@ -422,9 +522,16 @@ impl Painter<'_> {
         .to_string();
         let count_width = measure(&queue_count, self.timer, size, 700, 0.0);
         let clock_width = measure(&clock, self.timer, size, 700, 0.0);
-        let clock_x = left + 0.3 * size;
-        let right = left + width - 0.3 * size;
         let icons_x = right - (2.0 * 1.08 + 0.7 + 0.25) * size - count_width;
+        let clock_end = clock_x + clock_width;
+        let mut status_x = (clock_end + icons_x) / 2.0;
+        let mut status_width = (icons_x - clock_end).max(0.0);
+        if side > 0.0 {
+            status_width = (status_width - 1.2 * size).max(0.0);
+            let natural = measure(status, self.song, size, 700, 0.08 * size);
+            let slack = (status_width - natural).max(0.0) / 2.0;
+            status_x = (left + width / 2.0).clamp(status_x - slack, status_x + slack);
+        }
         let sub = &self.palette.sub;
         let _ = write!(
             svg,
@@ -446,9 +553,9 @@ impl Painter<'_> {
             status,
             self.song,
             size,
-            (clock_x + clock_width + icons_x) / 2.0,
+            status_x,
             center_y,
-            (icons_x - clock_x - clock_width).max(0.0),
+            status_width,
             700,
             0.08 * size,
             "middle",
@@ -540,9 +647,7 @@ impl Painter<'_> {
         let song_ms = self.time("songMs");
         let duration = number(self.panel, "barSec", 240.0).max(1.0) * 1000.0;
         let paused = self.state["status"] == "break";
-        let playing = self.state["status"] == "singing"
-            || (paused && self.state["break"]["resumeTo"] == "singing");
-        let fill = if playing {
+        let fill = if self.performing() {
             width * (song_ms as f32 / duration).clamp(0.0, 1.0)
         } else {
             0.0
@@ -721,21 +826,26 @@ impl Painter<'_> {
     }
 
     fn rows(&self, svg: &mut String) {
-        if !self.live() || self.panel["showList"] == false {
+        let queue = visible_queue(self.panel, self.state);
+        let limit = queue_limit(self.panel);
+        let visible = queue.len().min(limit);
+        let start = self.origin.1 + self.scene.rows_origin_y * UNIT;
+        if visible == 0 || start >= STAGE_H {
             return;
         }
-        let current = &self.state["current"];
-        let upcoming = self.state["queue"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|item| current.is_null() || current["itemId"] != item["itemId"])
-            .take(self.limit());
-        let em = self.em;
+        // History can push the rows down. Fit the complete window below the panel.
+        let natural_pitch = (self.scene.row_height + self.scene.row_gap) * UNIT;
+        let fit = ((STAGE_H - start) / (natural_pitch * visible as f32)).min(1.0);
+        let em = self.em * fit;
         let width = self.scene.panel.w * UNIT;
         let left = self.origin.0;
-        let start = self.origin.1 + self.scene.rows_origin_y * UNIT;
-        let height = self.scene.row_height * UNIT;
+        let height = self.scene.row_height * UNIT * fit;
+        let pitch = natural_pitch * fit;
+        let overflow = queue.len() - visible;
+        let (skip, shift) = queue_offset(overflow, self.time("wallMs"));
+        let fixed = if overflow > 0 { 2 } else { visible };
+        let first = fixed + skip;
+        let end = visible + skip + usize::from(shift > 0.0);
         let Palette {
             paper,
             ink,
@@ -744,15 +854,27 @@ impl Painter<'_> {
             opacity,
             ..
         } = &self.palette;
-        for (index, item) in (!current.is_null())
-            .then_some(current)
-            .into_iter()
-            .chain(upcoming)
-            .enumerate()
-        {
-            let top = start + (height + self.scene.row_gap * UNIT) * index as f32;
-            if top > STAGE_H + em * 2.0 {
-                break;
+        for index in (0..fixed).chain(first..end) {
+            let item = &queue[index];
+            if index == first {
+                // Clip the moving shadows halfway through the gap below the pinned rows.
+                let y = start + fixed as f32 * pitch - (pitch - height) * 0.5;
+                let clip_height = (visible - fixed) as f32 * pitch;
+                let _ = write!(
+                    svg,
+                    r#"<defs><clipPath id="queueClip"><rect width="{STAGE_W}" y="{y:.2}" height="{clip_height:.2}"/></clipPath></defs><g clip-path="url(#queueClip)">"#
+                );
+            }
+            let slot = if index < fixed {
+                index as f32
+            } else {
+                (index - skip) as f32 - shift
+            };
+            let top = start + pitch * slot;
+            let fade = (slot + 1.0 - fixed as f32).min(visible as f32 - slot);
+            let fading = index >= fixed && fade < 1.0;
+            if fading {
+                let _ = write!(svg, r#"<g opacity="{fade:.4}">"#);
             }
             let highlighted = index == 0;
             let (bg, alpha, fg, secondary) = if highlighted {
@@ -763,7 +885,9 @@ impl Painter<'_> {
             let title = item_title(item);
             let nick = requester(item);
             let center = top + height * 0.5;
-            let num_end = left + (0.88 + 1.4 * 0.85) * em;
+            let number = (index + usize::from(!self.performing())).to_string();
+            let num_width = measure(&number, self.timer, 0.85 * em, 700, 0.0).max(1.19 * em);
+            let num_end = left + 0.88 * em + num_width;
             let title_start = num_end + 0.6 * em;
             let end = left + width - 0.88 * em;
             let nick_width = measure(nick, self.song, 0.9 * em, 700, 0.0).min(width * 0.35);
@@ -795,7 +919,7 @@ impl Painter<'_> {
                 r#"<g fill="{secondary}" opacity="{}">"#,
                 if highlighted { 0.85 } else { 1.0 }
             );
-            if highlighted {
+            if highlighted && self.performing() {
                 icon(
                     svg,
                     num_end - 0.4 * em,
@@ -805,12 +929,12 @@ impl Painter<'_> {
                 );
             } else {
                 svg.push_str(&label(
-                    &index.to_string(),
+                    &number,
                     self.timer,
                     0.85 * em,
                     num_end,
                     center,
-                    1.19 * em,
+                    num_width + 0.1,
                     700,
                     0.0,
                     "end",
@@ -830,6 +954,12 @@ impl Painter<'_> {
                 ));
             }
             svg.push_str("</g></g>");
+            if fading {
+                svg.push_str("</g>");
+            }
+        }
+        if overflow > 0 {
+            svg.push_str("</g>");
         }
     }
 
@@ -849,7 +979,7 @@ impl Painter<'_> {
             &self.palette.second,
             &self.palette.third,
         ];
-        for (index, item) in items.iter().rev().take(self.limit()).enumerate() {
+        for (index, item) in items.iter().rev().take(self.history_limit()).enumerate() {
             let number = items.len() - index;
             let nick = requester(item);
             let full_height = (2.85 + if nick.is_empty() { 0.0 } else { 0.85 }) * em;
@@ -1094,6 +1224,7 @@ fn render_svg(
         .unwrap_or_else(|| painter.time("wallMs"));
     svg.push_str(&render_ambient(layout, time));
     painter.panel_background(&mut svg);
+    painter.ribbon(&mut svg);
     painter.status(&mut svg);
     let cover = cover.filter(|uri| {
         !field(panel, "artImage", "").is_empty()
@@ -1138,32 +1269,6 @@ fn render_panel_decos(
         return String::new();
     };
     let mut out = String::with_capacity(512);
-    if decos
-        .get("ribbon")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        let text = escape(
-            decos
-                .get("ribbonText")
-                .and_then(Value::as_str)
-                .unwrap_or("LIVE"),
-        );
-        let _ = write!(
-            out,
-            r##"<g transform="translate({x:.2} {y:.2}) rotate(-45)"><rect x="{rect_x:.2}" y="0" width="{rw2:.2}" height="{rh:.2}" rx="{rr:.2}" fill="{accent}"/><text x="0" y="{ty:.2}" text-anchor="middle" font-size="{fs:.2}" font-weight="800" fill="#fff" letter-spacing="2">{text}</text></g>"##,
-            x = origin.0 + width * 0.12,
-            y = origin.1 + height * 0.08,
-            rect_x = -width * 0.30,
-            rw2 = width * 0.60,
-            rh = (height * 0.06).max(18.0),
-            rr = (height * 0.03).max(8.0),
-            ty = (height * 0.045).max(14.0),
-            fs = (height * 0.035).max(11.0),
-            accent = accent,
-            text = text,
-        );
-    }
     if decos["star"] == true {
         let em = 1.85 * UNIT * number(panel, "scale", 1.0).clamp(0.5, 2.2);
         let phase = time.rem_euclid(2500) as f32 / 1250.0;
@@ -1292,6 +1397,182 @@ fn render_decos(layout: &Value, deco_base_url: Option<&str>) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn live_queue(count: usize) -> Value {
+        let queue: Vec<_> = (0..count)
+            .map(|i| json!({"itemId":i, "title":format!("曲目{i}"), "nick":"小舟"}))
+            .collect();
+        json!({"startedAt":1000, "status":"idle", "current":queue.first(), "queue":queue})
+    }
+
+    fn row_indices(svg: &str) -> Vec<usize> {
+        svg.split(r#"id="row-"#)
+            .skip(1)
+            .map(|row| row.split_once('"').unwrap().0.parse().unwrap())
+            .collect()
+    }
+
+    fn attribute(tag: &str, name: &str) -> f32 {
+        let (_, value) = tag.split_once(&format!(" {name}=\"")).unwrap();
+        value.split_once('"').unwrap().0.parse().unwrap()
+    }
+
+    #[test]
+    fn ribbon_is_centered_and_the_clock_clears_its_outer_edge() {
+        let state = live_queue(0);
+        for (width, scale, cover) in [(68, 1.3, false), (52, 1.0, true), (38, 1.65, false)] {
+            let layout = json!({"panel":{
+                "x":0,"y":0,"w":width,"scale":scale,"showArt":cover,
+                "decos":{"ribbon":true,"ribbonText":" 舟舟 Live "}
+            }});
+            let scene = build_walkman_scene(&layout, &state);
+            let svg = render_walkman_svg(&layout, &state, &json!({"wallMs":366_770_000}));
+            let ribbon = svg.split_once(r#"id="ribbon""#).unwrap().1;
+            let (ribbon, header) = ribbon.split_once(r#"id="status""#).unwrap();
+            assert!(ribbon.contains("<title>舟舟 Live</title>"));
+            assert!(!ribbon.contains("<text"));
+            let inner: f32 = ribbon
+                .split_once("M0 ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let outer: f32 = ribbon
+                .split_once(" H")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let center = (inner + outer) / 4.0;
+            let anchor = ribbon
+                .split_once(") rotate(-45)")
+                .unwrap()
+                .0
+                .rsplit_once("translate(")
+                .unwrap()
+                .1;
+            for coord in anchor.split_whitespace() {
+                assert!((coord.parse::<f32>().unwrap() - center).abs() < 0.01);
+            }
+            assert!(header.contains("101:52:50"));
+            let clock_x: f32 = header
+                .split_once("translate(")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(clock_x + scene.status.y * UNIT > outer + 0.5 * scene.font_em * UNIT);
+        }
+    }
+
+    #[test]
+    fn short_queues_are_static_and_include_the_current_song_once() {
+        let layout = json!({"panel":{"showArt":false}});
+        for count in 0..=5 {
+            let state = live_queue(count);
+            assert!(!queue_scroll_active(&layout["panel"], &state));
+            let svg = render_walkman_svg(&layout, &state, &json!({"wallMs":3290}));
+            assert_eq!(row_indices(&svg), (0..count).collect::<Vec<_>>());
+            assert!(!svg.contains("queueClip"));
+        }
+    }
+
+    #[test]
+    fn sixth_song_slides_in_below_two_stationary_rows_and_back() {
+        let layout = json!({"panel":{"showArt":false}});
+        let mut state = live_queue(6);
+        state["queue"][5] = json!({"kind":"blindbox", "value":"惊喜 & 彩蛋", "nick":"小舟"});
+        assert!(queue_scroll_active(&layout["panel"], &state));
+        let frame = |ms| render_walkman_svg(&layout, &state, &json!({"wallMs":ms, "songMs":0}));
+        let start = frame(2980);
+        let middle = frame(3290);
+        let bottom = frame(3600);
+        assert_eq!(row_indices(&start), [0, 1, 2, 3, 4]);
+        assert_eq!(row_indices(&middle), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(row_indices(&bottom), [0, 1, 3, 4, 5]);
+        assert!(bottom.contains("盲盒 · 惊喜 &amp; 彩蛋"));
+        assert_eq!(middle.matches(r#"<g opacity="0.5000">"#).count(), 2);
+        let rows = |svg: &str| svg.split_once(r#"<g id="row-0""#).unwrap().1.to_owned();
+        assert_eq!(rows(&start), rows(&frame(7200)));
+        assert_eq!(rows(&middle), rows(&frame(6890)));
+        let row_y = |svg: &str, index| {
+            let id = format!(r#"id="row-{index}""#);
+            attribute(svg.split_once(&id).unwrap().1, "y")
+        };
+        for index in [0, 1] {
+            assert_eq!(row_y(&start, index), row_y(&middle, index));
+            assert_eq!(row_y(&start, index), row_y(&bottom, index));
+        }
+        let halfway = (row_y(&start, 3) + row_y(&bottom, 3)) * 0.5;
+        assert!((row_y(&middle, 3) - halfway).abs() < 0.02);
+        let (pinned, moving) = middle.split_once(r#"clip-path="url(#queueClip)""#).unwrap();
+        assert_eq!(row_indices(pinned), [0, 1]);
+        assert_eq!(row_indices(moving), [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn long_queue_turns_around_without_renumbering_or_rendering_offscreen_rows() {
+        let state = live_queue(1000);
+        let layout = json!({"panel":{"showArt":false,"listCount":12}});
+        let frame = |step| {
+            let svg = render_walkman_svg(&layout, &state, &json!({"wallMs":step * 3600}));
+            row_indices(&svg)
+        };
+        assert_eq!(frame(994), [0, 1, 996, 997, 998]);
+        assert_eq!(frame(995), [0, 1, 997, 998, 999]);
+        assert_eq!(frame(996), frame(994));
+        assert_eq!(frame(1990), [0, 1, 2, 3, 4]);
+        assert_eq!(queue_offset(995, -1), (0, 0.0));
+        assert_eq!(queue_offset(995, 3600 + 3290), (1, 0.5));
+    }
+
+    #[test]
+    fn queue_visibility_limits_and_history_are_independent() {
+        let mut state = live_queue(5);
+        let mut layout = json!({"panel":{"showArt":false, "listCount":1, "showHistory":true}});
+        state["sung"] = json!([{"title":"已唱甲"},{"title":"已唱乙"}]);
+        let timers = json!({"wallMs":7200});
+        assert!(queue_scroll_active(&layout["panel"], &state));
+        let svg = render_walkman_svg(&layout, &state, &timers);
+        assert_eq!(row_indices(&svg), [0, 1, 4]);
+        assert_eq!(svg.matches("url(#rowShadow)").count(), 4);
+        assert_eq!(queue_limit(&json!({"listCount":0})), 5);
+        assert_eq!(queue_limit(&json!({"listCount":4})), 4);
+        for (key, value) in [("endedAt", json!(2000)), ("startedAt", Value::Null)] {
+            let mut inactive = state.clone();
+            inactive[key] = value;
+            assert!(!queue_scroll_active(&layout["panel"], &inactive));
+            assert!(row_indices(&render_walkman_svg(&layout, &inactive, &timers)).is_empty());
+        }
+        layout["panel"]["showList"] = json!(false);
+        assert!(!queue_scroll_active(&layout["panel"], &state));
+        let hidden = render_walkman_svg(&layout, &state, &timers);
+        assert!(row_indices(&hidden).is_empty());
+        assert_eq!(hidden.matches("url(#rowShadow)").count(), 1);
+    }
+
+    #[test]
+    fn scroll_clip_fits_below_history_and_inside_the_stage_without_a_clock() {
+        let layout = json!({"panel":{"showArt":false,"showHistory":true,"y":65}});
+        let mut state = live_queue(6);
+        state["sung"] = json!([{"title":"已唱"}]);
+        let svg = render_walkman_svg(&layout, &state, &json!({}));
+        assert!(!svg.contains("NaN"));
+        assert_eq!(row_indices(&svg), [0, 1, 2, 3, 4]);
+        let clip = svg.split_once(r#"<clipPath id="queueClip">"#).unwrap().1;
+        let second = svg.split_once(r#"id="row-1""#).unwrap().1;
+        assert!(attribute(clip, "y") > attribute(second, "y") + attribute(second, "height"));
+        assert!(attribute(clip, "y") + attribute(clip, "height") <= STAGE_H);
+    }
 
     #[test]
     fn svg_is_self_contained_and_uses_scene_geometry() {

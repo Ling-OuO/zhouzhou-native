@@ -52,6 +52,10 @@ pub trait ConsoleBridge: Send + Sync + 'static {
         None
     }
 
+    fn request_notices(&self) -> Option<tokio::sync::watch::Receiver<serde_json::Value>> {
+        None
+    }
+
     fn frame_dir(&self) -> Option<std::path::PathBuf> {
         None
     }
@@ -196,6 +200,13 @@ impl ConsoleBridge for ConsoleBackend {
                 changed();
             }
         }))
+    }
+
+    fn request_notices(&self) -> Option<tokio::sync::watch::Receiver<serde_json::Value>> {
+        Some(
+            self.runtime_handle()
+                .block_on(async { self.runtime_arc().lock().await.request_notices() }),
+        )
     }
 
     fn frame_dir(&self) -> Option<std::path::PathBuf> {

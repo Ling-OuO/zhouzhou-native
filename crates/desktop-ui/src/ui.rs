@@ -301,6 +301,15 @@
         in-out property <bool> tray-pinned;
         callback hide-to-tray();
         callback quit-requested();
+        in property <string> app-version;
+        in-out property <string> update-phase: "disabled";
+        in-out property <string> update-message;
+        in-out property <string> update-version;
+        in-out property <int> update-progress;
+        callback check-update();
+        callback download-update();
+        callback install-update();
+        callback open-release();
 
         default-font-family: "Microsoft YaHei UI";
         default-font-size: 13px;
@@ -335,6 +344,20 @@
         callback clear-requested();
         callback recording-changed(bool);
         callback feedback(string,bool);
+        callback request-result(string, string, string, string, int);
+        private property <string> result-status;
+        private property <string> result-detail;
+        private property <string> result-caption;
+        private property <bool> result-shown;
+        result-timer := Timer { running: false; interval: 2800ms; triggered => { self.stop(); root.result-shown = false; } }
+        request-result(status, nick, title, reason, position) => {
+            root.result-status = status;
+            root.result-caption = status == "success" ? "点歌成功    第 " + position + " 位"
+                : status == "pending" ? reason : "点歌失败    " + reason;
+            root.result-detail = (nick == "" ? "" : nick + "  ·  ") + title;
+            root.result-shown = true;
+            if result-timer.running { result-timer.restart(); } else { result-timer.start(); }
+        }
         callback switches-requested(bool,bool);
         saver := Timer { running: false; interval: 450ms; triggered => { self.stop(); root.save-settings-requested(); } }
         function schedule-save() { if saver.running { saver.restart(); } else { saver.start(); } }
@@ -596,6 +619,8 @@
                     }
                     NavButton {
                         label: "关于与许可"; compact: root.short-rail; nested: true;
+                        hint: root.update-phase == "available" || root.update-phase == "ready" ? "新" : "";
+                        attention: true;
                         selected: root.tab == 8;
                         clicked => { root.tab = 8; }
                     }
@@ -670,13 +695,13 @@
                             horizontal-stretch: 1;
                         }
                         if !root.has-started && !root.inline-notice : Rectangle { horizontal-stretch: 1; }
-                        ToggleField {
-                            controlled: true;
-                            width: 96px;
-                            label: "接收点歌";
-                            live: true;
-                            checked: root.accepting;
-                            toggled => { root.switches-requested(!root.accepting, root.setting-review-enabled); }
+                        ActionButton {
+                            label: root.accepting ? "停止点歌" : "恢复点歌";
+                            icon: root.accepting ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+                            action-id: root.accepting ? "stop" : "resume";
+                            selected: !root.accepting;
+                            primary: !root.accepting;
+                            clicked => { root.switches-requested(!root.accepting, root.setting-review-enabled); }
                         }
                         ToggleField {
                             controlled: true;
@@ -948,7 +973,7 @@
                                             HorizontalLayout {
                                                 alignment: center;
                                                 ActionButton {
-                                                    label: !root.accepting ? "恢复接收" : !root.danmaku-connected ? "直播设置" : "点歌规则";
+                                                    label: !root.accepting ? "恢复点歌" : !root.danmaku-connected ? "直播设置" : "点歌规则";
                                                     selected: true;
                                                     clicked => {
                                                         if !root.accepting { root.switches-requested(true, root.setting-review-enabled); }
@@ -1143,6 +1168,27 @@
                                         spacing: 10px;
                                         DockPreview { vertical-stretch: 1; }
                                         ActionButton { label: "编辑叠层"; clicked => { root.tab = 7; } }
+                                    }
+                                }
+                                if !root.overlay-hidden && (root.dock-tab == 2 || (root.dock-tab == 0 && root.pending-count == 0)) : result-card := Rectangle {
+                                    x: 14px;
+                                    width: parent.width - 28px;
+                                    height: 66px;
+                                    y: parent.height - self.height - (root.result-shown ? 65px : 52px);
+                                    opacity: root.result-shown ? 1 : 0;
+                                    animate y, opacity { duration: 240ms; easing: ease-out; }
+                                    border-radius: 12px;
+                                    border-width: 1px;
+                                    border-color: self.tint.with-alpha(0.17);
+                                    background: root.result-status == "success" ? #e6faf2 : root.result-status == "pending" ? #fff5e0 : #ffedf0;
+                                    private property <color> tint: root.result-status == "success" ? #097458 : root.result-status == "pending" ? #8e5508 : #aa2944;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        padding-left: 14px;
+                                        padding-right: 14px;
+                                        spacing: 3px;
+                                        Label { text: root.result-caption; color: result-card.tint; font-weight: 700; overflow: elide; }
+                                        Hint { text: root.result-detail; color: DesignTokens.ink; wrap: no-wrap; overflow: elide; }
                                     }
                                 }
                             }
@@ -1951,9 +1997,52 @@
                                         }
                                     }
                                 }
+                                if root.tab == 8 && root.update-phase != "disabled" : Card {
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        SectionTitle { text: "版本更新"; vertical-alignment: center; }
+                                        Hint { text: "当前版本  v" + root.app-version; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        ActionButton {
+                                            label: "发行说明";
+                                            quiet: true;
+                                            clicked => { root.open-release(); }
+                                        }
+                                        ActionButton {
+                                            primary: true;
+                                            label: root.update-phase == "checking" ? "正在检查…"
+                                                : root.update-phase == "downloading" ? "下载中 " + root.update-progress + "%"
+                                                : root.update-phase == "installing" ? "正在安装…"
+                                                : root.update-phase == "available" ? "下载 v" + root.update-version
+                                                : root.update-phase == "ready" ? "重启并更新"
+                                                : root.update-phase == "error" ? "重新检查" : "检查更新";
+                                            enabled: root.update-phase != "checking" && root.update-phase != "downloading"
+                                                && root.update-phase != "installing" && !(root.update-phase == "ready" && root.is-live);
+                                            clicked => {
+                                                if root.update-phase == "available" { root.download-update(); }
+                                                else if root.update-phase == "ready" { root.install-update(); }
+                                                else { root.check-update(); }
+                                            }
+                                        }
+                                    }
+                                    if root.update-phase == "downloading" : Rectangle {
+                                        height: 5px; border-radius: 3px; background: DesignTokens.line;
+                                        Rectangle {
+                                            x: 0px; width: parent.width * clamp(root.update-progress, 0, 100) / 100;
+                                            border-radius: 3px; background: DesignTokens.accent;
+                                            animate width { duration: 180ms; easing: ease-out; }
+                                        }
+                                    }
+                                    Hint {
+                                        text: root.update-phase == "ready" && root.is-live ? "更新已备好，请在结束直播后重启安装。"
+                                            : root.update-message == "" ? "从 GitHub Releases 检查 Windows x64 稳定版" : root.update-message;
+                                        color: root.update-phase == "error" ? DesignTokens.danger : DesignTokens.sub;
+                                        wrap: word-wrap;
+                                    }
+                                }
                                 if root.tab == 8 : Card {
                                     SectionTitle { text: "关于与许可"; }
-                                    Label { text: "舟粥电台 · Windows 原生版"; }
+                                    Label { text: "舟粥电台 · Windows 原生版" + (root.update-phase == "disabled" ? "  v" + root.app-version : ""); }
                                     Hint {
                                         text: "自有代码采用 MITNC-1.0（MIT + NO CLAUDE），旧版代码保留 MIT 许可。界面使用 Slint Royalty-free 2.0。完整声明见发行包 legal 和 assets/licenses 目录。";
                                         wrap: word-wrap;

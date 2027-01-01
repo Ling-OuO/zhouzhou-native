@@ -617,6 +617,51 @@ mod tests {
         ui.set_library_count(0);
         ui.set_danmaku_event_count(4);
         capture("sidebar-counters")?;
+        ui.set_tab(8);
+        ui.set_update_phase("available".into());
+        ui.set_update_message("发现新版本".into());
+        ui.set_update_version("0.1.5".into());
+        capture("update-available")?;
+        ui.set_update_phase("disabled".into());
+        ui.set_tab(0);
+        for title in [
+            "春日来信",
+            "山海之间",
+            "森林小径",
+            "晚风",
+            "薄荷糖",
+            "纸飞机",
+            "风铃",
+        ] {
+            assert!(ui.invoke_add_song_requested(title.into()));
+        }
+        app.refresh();
+        hotkey("F1");
+        ui.set_notice("".into());
+        assert_eq!(ui.get_queue_count(), 8);
+        ui.invoke_request_result(
+            "failed".into(),
+            "小舟".into(),
+            "晚霞".into(),
+            "主播已停止点歌".into(),
+            0,
+        );
+        slint::platform::update_timers_and_animations();
+        ui.window().take_snapshot()?;
+        std::thread::sleep(std::time::Duration::from_millis(290));
+        capture("request-stopped")?;
+        ui.invoke_switches_requested(true, false);
+        app.refresh();
+        assert!(ui.get_accepting());
+        ui.set_dock_tab(2);
+        ui.invoke_request_result(
+            "success".into(),
+            "小舟".into(),
+            "风铃".into(),
+            "点歌成功".into(),
+            7,
+        );
+        capture("request-success")?;
         ui.hide()?;
         Ok(())
     }

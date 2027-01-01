@@ -154,7 +154,7 @@ body.dragging { cursor: grabbing !important; user-select: none !important; }
 #panel .eq { display: inline-flex; align-items: flex-end; gap: .13em; height: .95em; flex: none; } #panel .eq b { display: block; width: .2em; height: 100%; border-radius: .1em; background: var(--a1); transform-origin: bottom; transform: scaleY(.35); } #panel.singing .eq b { animation: eq .9s ease-in-out infinite alternate; } #panel.singing .eq b:nth-child(2) { animation-duration: .7s; animation-delay: -.3s; } #panel.singing .eq b:nth-child(3) { animation-duration: 1.1s; animation-delay: -.6s; } @keyframes eq { from { transform: scaleY(.25); } to { transform: scaleY(1); } }
 #panel.form-list .art, #panel.form-list .status, #panel.form-list .progress, #panel.form-list .controls, #panel.form-list .nav, #panel.form-list .brand, #panel.form-list .history, #panel.form-list .next { display: none; }
 #panel.form-list .meta { text-align: left; padding: 0 .5em; margin-top: 0; } #panel.form-list .title { font-size: 1.7em; } #panel.form-list .star { display: none; }
-#panel.form-list .rows { display: flex; flex-direction: column; gap: .2em; margin-top: .7em; }
+#panel.form-list .rows { --row-gap: .2em; display: flex; flex-direction: column; gap: var(--row-gap); margin-top: .7em; }
 #rows .rw { display: flex; align-items: center; gap: .6em; height: 2em; padding: 0 .65em; border-radius: .65em; font-size: .95em; font-weight: 700; color: var(--ink); background: rgba(255,255,255,.28); }
 #rows .rw .n { width: 1.4em; color: var(--sub); font-size: .85em; text-align: right; } #rows .rw .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } #rows .rw .a { color: var(--sub); font-size: .85em; white-space: nowrap; }
 #rows .rw.cur { background: var(--a1); color: #fff; } #rows .rw.cur .n, #rows .rw.cur .a { color: rgba(255,255,255,.85); }
@@ -174,7 +174,7 @@ body.dragging { cursor: grabbing !important; user-select: none !important; }
 #panel.form-tall .hdr { display: flex; padding: 0 .3em .4em; }
 #panel.form-tall .meta { text-align: left; padding: 0 .3em; margin-top: 0; } #panel.form-tall .title { font-size: 1.25em; white-space: normal; display: block; line-height: 1.3; max-height: 3.9em; overflow: hidden; } #panel.form-tall .star { display: none; }
 #panel.form-tall .progress { margin: .7em .2em .6em; } #panel.form-tall .track { height: .25em; } #panel.form-tall .knob { width: .8em; height: .8em; margin: -.4em 0 0 -.4em; }
-#panel.form-tall .rows { display: flex; flex-direction: column; gap: .25em; margin-top: .3em; } #panel.form-tall .rows .rw { height: 1.9em; padding: 0 .45em; font-size: .9em; }
+#panel.form-tall .rows { --row-gap: .25em; display: flex; flex-direction: column; gap: var(--row-gap); margin-top: .3em; } #panel.form-tall .rows .rw { height: 1.9em; padding: 0 .45em; font-size: .9em; }
 #panel.form-tall .prog { display: block; left: .9em; right: .9em; bottom: .2em; }
 /* ---- 切歌特效：闪光 + 扫光 + 标题缩放 ---- */
 #panel { position: absolute; }
@@ -190,8 +190,45 @@ body.dragging { cursor: grabbing !important; user-select: none !important; }
 #panel.form-walkman .prog { display: block; }
 /* ---- 面板装饰 ---- */
 .deco-rib, .deco-star, .deco-tkbg, .deco-ring { display: none; }
-#panel.deco1 .deco-rib { display: block; position: absolute; top: -.3em; left: -.3em; width: 5em; height: 5em; overflow: hidden; border-top-left-radius: inherit; pointer-events: none; z-index: 5; }
-#panel .deco-rib b { position: absolute; top: 1.15em; left: -1.45em; width: 7.2em; text-align: center; transform: rotate(-45deg); background: var(--a1); color: #fff; font-size: .62em; letter-spacing: .14em; padding: .2em 0; box-shadow: 0 .1em .3em rgba(0,0,0,.25); font-weight: 800; }
+/* Match the SVG corner. Its diagonal edges are x+y = .68 and 1 times the side. */
+#panel.deco1 {
+  --rib-em: 3.65;
+  --rib-side: min(calc(var(--u) * 1.85 * var(--scale, 1) * var(--rib-em)), calc(var(--u) * var(--w, 52) * .34));
+}
+#panel.deco1.form-walkman { --rib-em: 4.3; }
+#panel.deco1.form-walkman.noart { --rib-em: 5.35; }
+#panel.deco1 .deco-rib {
+  display: block;
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: var(--rib-side);
+  height: var(--rib-side);
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 5;
+}
+#panel .deco-rib b {
+  position: absolute;
+  top: 42%;
+  left: 42%;
+  transform: translate(-50%, -50%) rotate(-45deg);
+  box-sizing: border-box;
+  width: 145%;
+  padding-inline: 29.5%;
+  background: var(--a1);
+  color: #fff;
+  font: 800 calc(var(--rib-side) * .145) / calc(var(--rib-side) * .2263) var(--songFont, sans-serif);
+  letter-spacing: .06em;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#panel.deco1.form-walkman .status { padding-left: max(.3em, calc(var(--rib-side) - 2em)); }
+#panel.deco1 .status .statustext { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#panel.deco1:is(.form-list, .form-tall) .hdr { padding-left: max(.5em, calc(var(--rib-side) - 1em)); }
+#panel.deco1:is(.form-list, .form-tall) .meta { padding-left: max(.5em, calc(var(--rib-side) - 2.6em)); }
+#panel.deco1.form-band { padding-left: var(--rib-side); }
 #panel.deco2 .deco-star { display: block; position: absolute; left: 1.2em; right: auto; top: 4.2em; font-style: normal; line-height: 1; color: #ff6fa8; pointer-events: none; z-index: 5; text-shadow: 0 0 .12em #fff, 0 0 .25em #fff, 0 0 .7em var(--a1); animation: tw 1.25s ease-in-out infinite alternate; font-size: 1.75em; }
 @keyframes tw { 0% { opacity: .6; transform: scale(.86) rotate(-8deg);  } 50% { opacity: 1; transform: scale(1.28) rotate(6deg); } 100% { opacity: .82; transform: scale(1.02) rotate(12deg); } }
 #panel.deco3 .deco-tkbg { display: block; position: absolute; inset: 0; border-radius: inherit; background: rgba(var(--rgb), var(--glass, .78)); pointer-events: none; z-index: -1; -webkit-mask: radial-gradient(circle at 0 50%, transparent .5em, #000 .52em) left/51% 100% no-repeat, radial-gradient(circle at 100% 50%, transparent .5em, #000 .52em) right/51% 100% no-repeat; }
@@ -227,13 +264,36 @@ body.edit #panel .hoverbar { display: flex; opacity: .6; }
 #rows .rw .t { font-weight: 800; }
 #panel .artist { font-weight: 700; }
 /* 队列行：仅「随身听」形态放到卡片外作独立药丸；list/tall/band 仍走原来的卡片内布局 */
-#panel.form-walkman + #rows { position: absolute; z-index: 3; display: flex; flex-direction: column; gap: .5em; margin: 0; padding: 0; list-style: none; left: calc(var(--x, 5) * 1%); top: calc(var(--y, 60) * 1%); width: calc(var(--w, 52) * 1%); font-size: calc(var(--u) * 1.85 * var(--scale, 1)); color: var(--ink); }
-#panel.form-walkman + #rows { min-height: calc((var(--listRows, 5) + 1) * 2.3em + var(--listRows, 5) * .5em); }   /* 预留当前+接下来最多行数的透明空间：通过歌曲时自动贴合 bounds 不再变化，OBS 无需 SetSceneItemTransform → 不卡、不挪位 */
+#panel.form-walkman + #rows { --row-gap: .5em; position: absolute; z-index: 3; display: flex; flex-direction: column; gap: var(--row-gap); margin: 0; padding: 0; list-style: none; left: calc(var(--x, 5) * 1%); top: calc(var(--y, 60) * 1%); width: calc(var(--w, 52) * 1%); font-size: calc(var(--u) * 1.85 * var(--scale, 1)); color: var(--ink); }
+/* 包含当前曲，预留行高、双边框与行间距，队列滚动不改变 OBS 自动贴合范围。 */
+#panel.form-walkman + #rows { min-height: calc(var(--listRows, 5) * (2.46em + var(--row-gap)) - var(--row-gap)); }
+body.edit #panel.form-walkman + #rows { min-height: calc((var(--listRows, 5) + 1) * 2.3em + var(--listRows, 5) * .5em); }
 #panel.form-walkman + #rows .rw { background: rgba(var(--rgb, 250,236,241), calc(var(--glass, .78) * .9)); border: .08em solid rgba(255,255,255,.7); box-shadow: 0 .3em .9em rgba(70,50,70,.12); height: 2.3em; padding: 0 .8em; border-radius: .9em; font-size: 1em; }
 #panel.form-walkman + #rows .rw .t { font-size: 1.05em; }
 #panel.form-walkman + #rows .rw.cur { background: var(--a1); }
 #panel.form-walkman + #rows .rw .a { font-size: .9em; }
 body.edit #panel.form-walkman + #rows { outline: 2px dashed rgba(255,255,255,.35); outline-offset: 4px; }
+
+/* 前两行留在原位。轨道末尾补一个间距，让百分比位移恰好覆盖整行步距。 */
+#rows .queue-window {
+  display: block;
+  overflow: hidden;
+  list-style: none;
+  --edge-fade: linear-gradient(transparent, #000 .22em, #000 calc(100% - .22em), transparent);
+  -webkit-mask-image: var(--edge-fade);
+  mask-image: var(--edge-fade);
+}
+#rows .queue-window > ul {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  gap: var(--row-gap);
+  padding: 0 0 var(--row-gap);
+  margin: 0 0 calc(-1 * var(--row-gap));
+  list-style: none;
+}
+#rows .queue-window .rw { transition: none; }
+#rows .queue-window .rw:last-child { position: absolute; inset: 100% 0 auto; }
 
 /* ===== Canonical walkman scene =====
    Geometry is supplied by /state.render.walkman. These rules deliberately

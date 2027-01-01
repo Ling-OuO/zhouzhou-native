@@ -4,6 +4,7 @@
 mod bootstrap;
 mod host;
 mod persistence;
+mod update;
 
 #[cfg(not(windows))]
 compile_error!("zhouzhou-native only targets Windows 10/11 x86_64");
@@ -556,6 +557,8 @@ async fn run() -> Result<(), String> {
                         }
                         if cli.editor_preview {
                             app.window().set_window_title(PREVIEW_TITLE.into());
+                        } else {
+                            update::bind(app.window(), ui_handle);
                         }
                         if cli.open_editor {
                             app.window().set_tab(7);
@@ -597,6 +600,10 @@ fn lock_data_directory(directory: &Path) -> Result<SingleInstance, String> {
 }
 
 fn main() -> ExitCode {
+    if let Err(error) = update::wait_for_parent() {
+        eprintln!("更新后启动失败: {error}");
+        return ExitCode::FAILURE;
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()

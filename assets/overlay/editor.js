@@ -62,7 +62,8 @@ function applyPanel() {
   if (theme === 'custom' && p.custom) { const c = p.custom; const hex = (h) => { const m = String(h || '').replace('#', ''); const n = m.length === 3 ? m.split('').map((x) => x + x).join('') : m.padEnd(6, '0'); return [parseInt(n.slice(0, 2), 16), parseInt(n.slice(2, 4), 16), parseInt(n.slice(4, 6), 16)]; }; el.style.setProperty('--rgb', hex(c.bg || '#faf2f7').join(',')); el.style.setProperty('--ink', c.ink || '#6E5563'); el.style.setProperty('--sub', c.sub || '#A98C9A'); el.style.setProperty('--a1', c.acc || '#E8B4C4'); el.style.setProperty('--a2', c.acc2 || '#C7B5E3'); el.style.setProperty('--a3', c.acc3 || '#F2D3C2'); } else { for (const k of ['--rgb', '--ink', '--sub', '--a1', '--a2', '--a3']) el.style.removeProperty(k); }
   const FORMS = ['walkman', 'list', 'band', 'tall']; const form = FORMS.includes(p.form) ? p.form : 'walkman'; for (const k of FORMS) el.classList.toggle('form-' + k, k === form);
   const decos = p.decos || {}; el.classList.toggle('deco1', !!decos.ribbon); el.classList.toggle('deco2', !!decos.star); el.classList.toggle('deco3', !!decos.ticket); el.classList.toggle('deco4', !!decos.ring); el.classList.toggle('hoverable', p.hoverbar !== false);
-  document.getElementById('rib-text').textContent = decos.ribbonText || 'LIVE'; document.getElementById('hdr-lab').textContent = p.hdrText || 'NOW SINGING';
+  document.getElementById('rib-text').textContent = String(decos.ribbonText ?? '').trim() || 'LIVE';
+  document.getElementById('hdr-lab').textContent = p.hdrText || 'NOW SINGING';
   window.__ambient && window.__ambient(layout.ambient || {});
   document.getElementById('art').classList.toggle('wave', (p.artMode || 'disc') === 'wave');
   el.classList.toggle('noart', p.showArt === false);

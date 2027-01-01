@@ -1,6 +1,7 @@
 // 舟粥电台 · 叠层 v5「随身听」渲染 —— 参考 目玉焼き┆配信素材 utawaku_setlist 的 UX 结构（PROP-13）
 // 对应：FR-06/07/08/10/11/15/16 · ADR-005/008
 import { deriveTimers, fmt } from '/shared/reducer.mjs';
+import { bindRequestFeedback } from './feedback.js';
 let view = null, manifest = [], decoManifest = [], waveRaf = 0;
 const editPage = new URLSearchParams(location.search).get('edit') === '1';
 let svgTimer = 0, svgRevision = 0, svgPreload = null;
@@ -9,8 +10,24 @@ const setText = (id, t) => { const el = $(id); if (el && el.textContent !== t) e
 const THEMES = ['sakura', 'lavender', 'mint', 'beige'];
 const isEdit = () => editPage || document.body.classList.contains('edit');
 const fam = (name) => '"' + (name || 'Microsoft YaHei') + '", "Microsoft YaHei", sans-serif';
-function refreshCanonicalSvg() {
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const ROW_STEP = 3600;
+const ROW_MOVE = 620;
+const ROW_HOLD = ROW_STEP - ROW_MOVE;
+const rowLimit = (panel) => Math.max(3, Math.min(5, Math.trunc(Number(panel?.listCount) || 5)));
+const queueElapsed = (state) => Math.max(0, Date.now() - state.startedAt);
+
+function cancelSvgRefresh() {
   clearTimeout(svgTimer);
+  svgRevision++;
+  if (svgPreload) {
+    svgPreload.onload = svgPreload.onerror = null;
+    svgPreload.removeAttribute('src');
+    svgPreload = null;
+  }
+}
+function refreshCanonicalSvg() {
+  cancelSvgRefresh();
   if (isEdit() || !view || !document.body.classList.contains('scene-svg-walkman')) return;
   const state = view.state;
   if (state.hidden || document.hidden) return;
@@ -18,9 +35,20 @@ function refreshCanonicalSvg() {
   const live = !!state.startedAt && !state.endedAt;
   const revealing = state.reveal && Date.now() < state.reveal.at + Number(state.settings.revealSeconds ?? 3) * 1000;
   const animated = revealing || layout.ambient?.on || layout.panel?.decos?.star || (live && state.status === 'singing');
-  const fps = Math.max(15, Math.min(60, Number(layout.renderFps || 30)));
-  const interval = animated ? 1000 / fps : live ? 1000 : 0;
-  const revision = ++svgRevision;
+  const fps = Math.max(15, Math.min(60, Number(layout.renderFps) || 30));
+  let interval = animated ? 1000 / fps : live ? 1000 : 0;
+  if (live && layout.panel?.showList !== false && state.queue.length > rowLimit(layout.panel)) {
+    // 与服务端的直播墙钟对齐。停留时只需更新时钟，移动时才追加动画帧。
+    const phase = queueElapsed(state) % ROW_STEP;
+    if (reducedMotion.matches && phase >= ROW_HOLD) {
+      svgTimer = setTimeout(refreshCanonicalSvg, ROW_STEP - phase);
+      return;
+    }
+    if (!reducedMotion.matches) {
+      interval = phase < ROW_HOLD ? Math.min(interval, ROW_HOLD - phase) : 1000 / fps;
+    }
+  }
+  const revision = svgRevision;
   const start = performance.now();
   const svg = $('walkman-svg');
   const preload = new Image();
@@ -28,19 +56,20 @@ function refreshCanonicalSvg() {
   svgPreload = preload;
   preload.onload = () => {
     if (revision !== svgRevision) return;
+    svgPreload = null;
     svg.src = preload.src;
     if (!interval) return;
     svgTimer = setTimeout(refreshCanonicalSvg, Math.max(0, interval - (performance.now() - start)));
   };
   preload.onerror = () => {
-    if (revision === svgRevision) svgTimer = setTimeout(refreshCanonicalSvg, 500);
+    if (revision !== svgRevision) return;
+    svgPreload = null;
+    svgTimer = setTimeout(refreshCanonicalSvg, 500);
   };
   preload.src = '/render/walkman.svg?rev=' + revision;
 }
 function stopCanonicalSvg() {
-  clearTimeout(svgTimer);
-  svgRevision++;
-  svgPreload = null;
+  cancelSvgRefresh();
   const svg = $('walkman-svg');
   svg.onload = svg.onerror = null;
   svg.hidden = true;
@@ -124,7 +153,7 @@ function applyLayout() {
   mountRows(form);
   const decos = p.decos || {}; el.classList.toggle('deco1', !!decos.ribbon); el.classList.toggle('deco2', !!decos.star); el.classList.toggle('deco3', !!decos.ticket); el.classList.toggle('deco4', !!decos.ring);
   el.classList.toggle('hoverable', p.hoverbar !== false);
-  setText('rib-text', decos.ribbonText || 'LIVE');
+  setText('rib-text', String(decos.ribbonText ?? '').trim() || 'LIVE');
   ambient(L.ambient || {});
   $('art').classList.toggle('wave', (p.artMode || 'disc') === 'wave');
   el.classList.toggle('noart', p.showArt === false);   // 大标题版（默认）
@@ -137,7 +166,7 @@ function applyLayout() {
   for (const it of (L.deco || [])) { const img = d.querySelector('[data-img="' + it.img + '"]'); if (img) { img.style.setProperty('--x', it.x); img.style.setProperty('--y', it.y); img.style.setProperty('--size', it.size); img.style.setProperty('--rot', it.rot || 0); img.style.setProperty('--opacity', it.opacity ?? 1); } }
   const r = L.reveal || {}; const rv = $('reveal'); rv.style.setProperty('--x', r.x ?? 10); rv.style.setProperty('--y', r.y ?? 52); rv.style.setProperty('--w', r.w ?? 80); rv.style.setProperty('--font', fam(r.font)); rv.style.setProperty('--size', r.size ?? 8); rv.className = 'theme-' + theme;
 }
-let renderTimer = 0;
+let renderTimer = 0, flashTimer = 0;
 function updateView(event) {
   if (isEdit()) return;
   view = JSON.parse(event.data);
@@ -148,7 +177,9 @@ function updateView(event) {
     clearInterval(renderTimer);
     renderTimer = 0;
     clearTimeout(boundsTimer);
-    clearTimeout(renderRows.timer);
+    clearTimeout(flashTimer);
+    $('panel').classList.remove('flash');
+    stopRows();
     wave(false);
     ambient({ on: false });
     document.body.classList.add('scene-svg-walkman');
@@ -160,16 +191,17 @@ function updateView(event) {
     stopCanonicalSvg();
     reportBounds.last = null;
     render.lastTitle = render.lastItem = undefined;
-    delete $('rows').dataset.ids;
     delete $('history').dataset.sig;
   }
   applyLayout();
+  renderRows();
   reportBounds();
   render();
   if (!renderTimer) renderTimer = setInterval(render, 250);
 }
 function connect() {
   const events = new EventSource('/events');
+  bindRequestFeedback(events);
   events.addEventListener('open', () => { reportBounds.last = null; });
   events.addEventListener('state', updateView);
   events.addEventListener('error', () => {
@@ -178,7 +210,12 @@ function connect() {
 }
 if (!isEdit()) {
   connect();
-  document.addEventListener('visibilitychange', refreshCanonicalSvg);
+  const refreshMotion = () => {
+    if (document.body.classList.contains('scene-svg-walkman')) refreshCanonicalSvg();
+    else if (view) renderRows();
+  };
+  document.addEventListener('visibilitychange', refreshMotion);
+  reducedMotion.addEventListener('change', refreshMotion);
 }
 const PLAY = { play: '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>', pause: '<svg viewBox="0 0 24 24"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>' };
 function render() {
@@ -193,16 +230,21 @@ function render() {
   if (!s.startedAt) label = texts.prestream ?? '未开播'; else if (s.endedAt) label = texts.ended ?? '已结束'; else if (s.status === 'idle' && !s.queue.length) label = texts.empty ?? '当前无歌曲排队';
   setText('status-text', label); setText('qcount', (s.startedAt && !s.endedAt) ? String(s.queue.length) : '0');
   const cnt = $('cnt'); if (cnt) cnt.innerHTML = '<b>' + s.x + '</b>/' + s.N;
-  // 行（形态 list / tall）：当前高亮 + 接下来
-  const rowsEl = $('rows'); const ci0 = s.queue.findIndex((q) => cur && q.itemId === cur.itemId); const liveRows = !!s.startedAt && !s.endedAt; const upcoming = liveRows ? s.queue.filter((q) => !(cur && q.itemId === cur.itemId)).slice(0, Number(p.listCount || 5)) : [];
-  renderRows(rowsEl, liveRows ? [cur, ...upcoming].filter(Boolean) : []);
   placeRows();
   const revealing = !!s.reveal && (now - s.reveal.at) < Number(st.revealSeconds ?? 3) * 1000 && (now - s.reveal.at) >= 0;
   const title = !cur ? (texts.empty || '等待点歌') : (cur.kind === 'blindbox' && !cur.songId ? '盲盒 · ' + cur.value : (cur.title || '—'));
   const tw = $('titleWrap'); const te = $('current');
   if (te.textContent !== title) { te.textContent = title; const m = $('meta'); m.classList.remove('swap'); void m.offsetWidth; m.classList.add('swap'); }
   // 切歌闪光（条目变化时）
-  const itemId = cur ? cur.itemId : null; if (render.lastItem !== undefined && render.lastItem !== itemId) { panel.classList.remove('flash'); void panel.offsetWidth; panel.classList.add('flash'); setTimeout(() => panel.classList.remove('flash'), 1300); } render.lastItem = itemId;
+  const itemId = cur ? cur.itemId : null;
+  if (render.lastItem !== undefined && render.lastItem !== itemId) {
+    clearTimeout(flashTimer);
+    panel.classList.remove('flash');
+    void panel.offsetWidth;
+    panel.classList.add('flash');
+    flashTimer = setTimeout(() => panel.classList.remove('flash'), 1300);
+  }
+  render.lastItem = itemId;
   if (render.lastTitle !== title) { render.lastTitle = title; requestAnimationFrame(() => { const avail = tw.clientWidth; let scale = 1; if (te.scrollWidth > avail + 2 && panel.classList.contains('form-walkman')) { scale = Math.max(0.62, Math.min(1, avail / te.scrollWidth)); } te.style.setProperty('--title-scale', scale.toFixed(3)); const over = te.scrollWidth * scale > avail + 2 && !panel.classList.contains('form-tall'); tw.classList.toggle('scroll', over); if (over) { tw.style.setProperty('--mq-dist', (te.scrollWidth * scale - avail) + 'px'); tw.style.setProperty('--mq-time', Math.max(4, (te.scrollWidth * scale - avail) / 30) + 's'); } }); }
   // 进度细线：已唱 / 本场总数
   const pb2 = $('prog'); if (pb2) pb2.firstElementChild.style.width = (s.N ? Math.min(100, s.x / s.N * 100) : 0) + '%';
@@ -242,7 +284,7 @@ function tick() { if (!waveOn || document.hidden) { waveRaf = 0; return; } const
 function syncRowsTheme(p, theme, famFn) {
   const rb = $('rows'); rb.style.setProperty('--x', p.x ?? 5); rb.style.setProperty('--w', p.w ?? 52);
   rb.classList.remove('theme-sakura', 'theme-lavender', 'theme-mint', 'theme-beige', 'theme-custom'); rb.classList.add('theme-' + theme);
-  rb.style.setProperty('--glass', p.bgOpacity ?? 0.78); rb.style.setProperty('--scale', p.scale ?? 1); rb.style.setProperty('--listRows', String(Number(p.listCount || 5)));
+  rb.style.setProperty('--glass', p.bgOpacity ?? 0.78); rb.style.setProperty('--scale', p.scale ?? 1); rb.style.setProperty('--listRows', String(rowLimit(p)));
   if (theme === 'custom' && p.custom) { const c = p.custom; const hex = (h) => { const m = String(h || '').replace('#', ''); const n = m.length === 3 ? m.split('').map((x) => x + x).join('') : m.padEnd(6, '0'); return [parseInt(n.slice(0, 2), 16), parseInt(n.slice(2, 4), 16), parseInt(n.slice(4, 6), 16)]; }; rb.style.setProperty('--rgb', hex(c.bg || '#faf2f7').join(',')); rb.style.setProperty('--ink', c.ink || '#5E4653'); rb.style.setProperty('--sub', c.sub || '#8A6B7A'); rb.style.setProperty('--a1', c.acc || '#E8B4C4'); } else { for (const k of ['--rgb', '--ink', '--sub', '--a1']) rb.style.removeProperty(k); }
   rb.style.fontFamily = famFn(p.songFont); rb.hidden = p.showList === false;
 }
@@ -261,24 +303,87 @@ function placeRows() {
   rb.style.fontSize = getComputedStyle(pn).fontSize;
 }
 if (document.fonts) document.fonts.ready.then(() => setTimeout(placeRows, 50));
-// 排队行差量渲染：消失的行先播放离场动画再重建（唱完 → 滑出消失）
-function renderRows(rowsEl, items) {
-  const ids = items.map((q) => q.itemId);
-  const prevIds = rowsEl.dataset.ids ? rowsEl.dataset.ids.split('|') : [];
-  const sig = ids.join('|');
-  if (sig === rowsEl.dataset.ids && rowsEl.children.length === items.length) { /* 内容未变 */ }
-  else {
-    const leaving = prevIds.filter((id) => !ids.includes(id));
-    const mk = (q, n, isCur) => { const li = document.createElement('li'); li.dataset.id = q.itemId; li.className = 'rw' + (isCur ? ' cur' : ''); li.innerHTML = '<span class="n num">' + n + '</span><span class="t"></span><span class="a"></span>'; li.querySelector('.t').textContent = q.kind === 'blindbox' && !q.songId ? '盲盒 · ' + q.value : (q.title || q.value); li.querySelector('.a').textContent = q.nick && q.source !== 'manual' ? q.nick : ''; return li; };
-    if (leaving.length && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      for (const li of rowsEl.children) if (leaving.includes(li.dataset.id)) li.classList.add('leave');
-      clearTimeout(renderRows.timer);
-      renderRows.timer = setTimeout(() => { rowsEl.replaceChildren(...items.map((q, i) => { const li = mk(q, i === 0 ? '▶' : String(i), i === 0); if (!prevIds.includes(q.itemId)) li.classList.add('enter'); return li; })); }, 460);
-    } else {
-      rowsEl.replaceChildren(...items.map((q, i) => { const li = mk(q, i === 0 ? '▶' : String(i), i === 0); if (!prevIds.includes(q.itemId)) li.classList.add('enter'); return li; }));
-    }
+// 只保留可见行和一行过渡缓冲。状态推送更新文字，移动过程中只改轨道和边缘透明度。
+let rowTimer = 0, rowFrame = 0;
+function stopRows() {
+  clearTimeout(rowTimer);
+  cancelAnimationFrame(rowFrame);
+  rowTimer = rowFrame = 0;
+}
+function bindRow(parent, slot, item, index) {
+  let row = parent.children[slot];
+  if (!row) {
+    row = document.createElement('li');
+    row.className = index === 0 ? 'rw cur' : 'rw';
+    row.innerHTML = '<span class="n num"></span><span class="t"></span><span class="a"></span>';
+    parent.appendChild(row);
   }
-  rowsEl.dataset.ids = sig;
+  row.dataset.id = item.itemId;
+  const title = item.kind === 'blindbox' && !item.songId ? '盲盒 · ' + item.value : item.title || item.value || '—';
+  const nick = item.nick && item.source !== 'manual' ? item.nick : '';
+  const { status, break: pause } = view.state;
+  const singing = status === 'singing' || (status === 'break' && pause?.resumeTo === 'singing');
+  const rank = singing && index === 0 ? '▶' : String(singing ? index : index + 1);
+  const labels = [rank, title, nick];
+  labels.forEach((label, i) => {
+    if (row.children[i].textContent !== label) row.children[i].textContent = label;
+  });
+}
+function renderRows() {
+  stopRows();
+  const state = view.state;
+  const panel = state.settings.layout?.panel || {};
+  const rows = $('rows');
+  const live = !!state.startedAt && !state.endedAt;
+  const items = live && panel.showList !== false && panel.form !== 'band' ? state.queue : [];
+  const limit = rowLimit(panel);
+  const overflow = items.length - limit;
+  const fixed = overflow > 0 ? 2 : items.length;
+  let viewport = rows.querySelector('.queue-window');
+  if (viewport && overflow <= 0) viewport.remove();
+  while (rows.children.length > fixed && !rows.lastElementChild.classList.contains('queue-window')) {
+    rows.lastElementChild.remove();
+  }
+  for (let i = 0; i < fixed; i++) bindRow(rows, i, items[i], i);
+  if (overflow <= 0) return;
+
+  const slots = limit - fixed;
+  if (!viewport) {
+    viewport = document.createElement('li');
+    viewport.className = 'queue-window';
+    viewport.appendChild(document.createElement('ul'));
+    rows.appendChild(viewport);
+  }
+  const track = viewport.firstElementChild;
+  while (track.children.length > slots + 1) track.lastElementChild.remove();
+  // 调大显示条数后，原来的缓冲行可能已进入中间位置。
+  if (track.lastElementChild) track.lastElementChild.style.removeProperty('opacity');
+  let first = -1;
+  function advance() {
+    const elapsed = queueElapsed(state);
+    const phase = elapsed % ROW_STEP;
+    const step = Math.floor(elapsed / ROW_STEP) % (overflow * 2);
+    const forward = step < overflow;
+    const offset = forward ? step : overflow * 2 - step - 1;
+    if (first !== offset) {
+      first = offset;
+      for (let i = 0; i <= slots; i++) {
+        const index = fixed + offset + i;
+        bindRow(track, i, items[index], index);
+      }
+    }
+    const moving = !reducedMotion.matches && phase >= ROW_HOLD;
+    const t = moving ? (phase - ROW_HOLD) / ROW_MOVE : 0;
+    const ease = t * t * t * (t * (6 * t - 15) + 10);
+    const shift = forward ? ease : 1 - ease;
+    track.style.transform = `translate3d(0, ${-100 * shift / slots}%, 0)`;
+    track.firstElementChild.style.opacity = 1 - shift;
+    track.lastElementChild.style.opacity = shift;
+    if (state.hidden || document.hidden) return;
+    if (moving) rowFrame = requestAnimationFrame(advance);
+    else rowTimer = setTimeout(advance, (reducedMotion.matches ? ROW_STEP : ROW_HOLD) - phase);
+  }
+  advance();
 }
 function renderReveal(s, now) { const el = $('reveal'), r = s.reveal; const total = Number(s.settings?.revealSeconds ?? 3) * 1000; if (!r || (now - r.at) < 0 || (now - r.at) >= total) { el.hidden = true; return; } el.hidden = false; el.classList.toggle('fade-out', (now - r.at) > total - 400); const roll = $('reveal-roll'), text = $('reveal-text'); const micro = (s.settings?.revealMode ?? 'micro-roll') === 'micro-roll' && Array.isArray(r.roll) && r.roll.length > 1; if (micro && (now - r.at) < 1000) { const d = r.roll.slice(0, -1); roll.hidden = false; text.hidden = true; roll.textContent = '✦ ' + d[Math.floor((now - r.at) / 250) % d.length] + ' ✦'; } else { roll.hidden = true; text.hidden = false; setText('reveal-song', r.title); } }
 // 悬停控制条 / 控制排：点击 → 动作（编辑模式与 OBS「交互」窗口可用）

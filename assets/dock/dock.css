@@ -67,6 +67,12 @@ h3 { margin: 0 0 10px; font-size: 13px; font-weight: 700; color: var(--ink); dis
 .btn.hero kbd { color: #fff; background: rgba(255, 255, 255, .22); border-color: rgba(255, 255, 255, .4); }
 .btn.secondary { flex: 1; padding: 12px 14px; font-size: 14px; font-weight: 600; }
 .btn.tertiary { flex: 1; padding: 9px 12px; font-size: 13px; color: var(--ink2); }
+#toggle-requests { white-space: nowrap; padding-inline: 8px; }
+#toggle-requests.primary { background: var(--pink-d); color: #fff; border-color: transparent; }
+@media (max-width: 380px) {
+  .row3 .btn.tertiary { padding-inline: 6px; }
+  .row3 kbd { display: none; }
+}
 .btn.small { padding: 6px 12px; font-size: 12px; border-radius: 12px; } .btn.small.primary { background: var(--pink-d); color: #fff; border-color: transparent; }
 @media (prefers-color-scheme: dark) { html:not([data-theme="light"]) .btn.small.primary { background: var(--pink); color: #2a1c26; } }
 html[data-theme="dark"] .btn.small.primary { background: var(--pink); color: #2a1c26; }

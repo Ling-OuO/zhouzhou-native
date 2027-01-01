@@ -16,6 +16,7 @@ use zhouzhou_domain::{
 mod metadata;
 mod playback;
 mod queue_binding;
+mod request_feedback;
 pub use metadata::MetadataResolution;
 pub use queue_binding::QueueBindingResolution;
 pub mod library_tx;
@@ -392,6 +393,7 @@ pub struct CoreRuntime {
     session_id: String,
     last: Option<LastSession>,
     router: DanmakuRouter,
+    feedback_history: request_feedback::FeedbackHistory,
     random: Box<dyn RandomSource + Send>,
     last_action_at: Option<i64>,
     last_danmaku_at: HashMap<String, i64>,
@@ -412,6 +414,7 @@ pub struct CoreRuntime {
     session_entries_cache: Mutex<Option<CachedSessionEntries>>,
     library_index_cache: Mutex<Option<CachedLibraryIndex>>,
     notifications: broadcast::Sender<ServerEvent>,
+    request_notice: tokio::sync::watch::Sender<Value>,
     changed: tokio::sync::watch::Sender<()>,
     persistence: Option<Box<dyn RuntimePersistence>>,
 }
@@ -1613,6 +1616,7 @@ impl CoreRuntime {
             session_id,
             last,
             router: DanmakuRouter::new(),
+            feedback_history: Default::default(),
             random,
             last_action_at: None,
             last_danmaku_at: HashMap::new(),
@@ -1642,6 +1646,7 @@ impl CoreRuntime {
             session_entries_cache: Mutex::new(None),
             library_index_cache: Mutex::new(None),
             notifications,
+            request_notice: tokio::sync::watch::channel(Value::Null).0,
             changed: tokio::sync::watch::channel(()).0,
             persistence,
         }
@@ -3098,6 +3103,7 @@ impl CoreRuntime {
             }
         }
         self.push(now);
+        self.emit_review_feedback(&state, &stored);
         Ok(ActionResponse {
             ok: true,
             body: response_body,
@@ -3311,9 +3317,14 @@ impl CoreRuntime {
                 command.value = song_title::clip(&song.title);
                 Some(song.id.trim().to_string())
             });
+        let feedback_command = command.clone();
         let mut result = self
             .router
             .route_parsed(input, command, &self.settings, &state, now);
+        // The router checks the lock before discarding ordinary chat.
+        if result.decision == Decision::Locked && feedback_command.is_none() {
+            result.decision = Decision::Ignored;
+        }
         for event in &mut result.events {
             if !matches!(
                 event.kind.as_str(),
@@ -3363,20 +3374,26 @@ impl CoreRuntime {
         if result.decision == Decision::Duplicate {
             self.dedup_dropped += 1;
         }
-        if result.events.is_empty() {
-            return Ok(json!({"ok": true, "decision": decision}));
+        let mut response = json!({"ok": true, "decision": decision});
+        if !result.events.is_empty() {
+            let stored = self.append_pending(&result.events, now, None)?;
+            self.mark_dirty(false);
+            let accepted = self
+                .danmaku_stats
+                .get("accepted")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            self.danmaku_stats
+                .insert("accepted".to_string(), json!(accepted + 1));
+            self.push(now);
+            response["events"] = json!(stored);
         }
-        let stored = self.append_pending(&result.events, now, None)?;
-        self.mark_dirty(false);
-        let accepted = self
-            .danmaku_stats
-            .get("accepted")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        self.danmaku_stats
-            .insert("accepted".to_string(), json!(accepted + 1));
-        self.push(now);
-        Ok(json!({"ok": true, "decision": decision, "events": stored}))
+        if let Some(command) = feedback_command {
+            if let Some(notice) = self.emit_danmaku_feedback(source, input, command, &result, now) {
+                response["feedback"] = notice;
+            }
+        }
+        Ok(response)
     }
 
     pub fn should_auto_start(&self, dyhub: Option<&Value>) -> bool {

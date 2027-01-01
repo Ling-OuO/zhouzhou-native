@@ -92,8 +92,9 @@ export component Canvas inherits Rectangle {
             x: 0; y: 0; width: stage.width; height: stage.height;
             source: D.scene-image; image-fit: fill;
         }
-        if !root.use-svg : Rectangle {
+        if !root.use-svg : fallback-panel := Rectangle {
             x: panel.x; y: panel.y; width: panel.width; height: panel.height;
+            property <length> ribbon-side: D.ribbon ? min(self.width * 0.34, D.scene-font-em * stage.width / 100 * 3.65) : 0px;
             border-color: transparent;
             border-width: 1px;
             border-radius: min(self.width/6,root.unit*4);
@@ -103,9 +104,21 @@ export component Canvas inherits Rectangle {
                 border-width: 2px; border-color: root.accent; border-radius: parent.border-radius;
             }
             if D.ribbon : Rectangle {
-                x: -2px; y: 0; height: root.line; width: min(panel.width * 0.32, root.unit*14);
+                x: parent.ribbon-side * 0.42 - self.width / 2;
+                y: parent.ribbon-side * 0.42 - self.height / 2;
+                height: parent.ribbon-side * 0.2263;
+                width: parent.ribbon-side * 1.45;
+                transform-rotation: -45deg;
                 background: root.accent;
-                SampleText { text: D.ribbon-text; color: #ffffff; font-size: max(6px, root.unit*1.9); horizontal-alignment: center; }
+                SampleText {
+                    width: fallback-panel.ribbon-side * 0.86;
+                    x: (parent.width - self.width) / 2;
+                    height: parent.height;
+                    text: D.ribbon-text == "" ? "LIVE" : D.ribbon-text;
+                    color: #ffffff;
+                    font-size: max(1px, fallback-panel.ribbon-side * 0.145);
+                    horizontal-alignment: center;
+                }
             }
             if D.star : Text {
                 x: parent.width - 16px; y: 4px; text: "✦"; color: root.accent; font-size: 14px;
@@ -115,12 +128,14 @@ export component Canvas inherits Rectangle {
                 background: stage.background; border-radius: 4px;
             }
             status := HorizontalLayout {
-                x: D.scene-status.x * stage.width / 100; y: D.scene-status.y * stage.width / 100;
-                width: D.scene-status.w * stage.width / 100; height: D.scene-status.h * stage.width / 100;
+                y: D.scene-status.y * stage.width / 100;
+                x: max(D.scene-status.x * stage.width / 100, fallback-panel.ribbon-side - self.y + root.unit);
+                width: max(0px, (D.scene-status.x + D.scene-status.w) * stage.width / 100 - self.x);
+                height: D.scene-status.h * stage.width / 100;
                 spacing: D.scene-font-em * stage.width / 100 * 0.25;
-                SampleText { text: D.timer == "" ? "0:00" : D.timer; width: D.scene-font-em * stage.width / 100 * 7; color: root.ink; font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.85); }
+                SampleText { text: D.timer == "" ? "0:00" : D.timer; width: min(parent.width * 0.4, D.scene-font-em * stage.width / 100 * 7); color: root.ink; font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.85); }
                 SampleText { text: D.hidden ? "已隐藏" : !D.live ? "未开播" : D.has-current ? "正在播放" : "等待点歌"; horizontal-alignment: center; horizontal-stretch: 1; color: root.ink; font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.85); }
-                SampleText { text: "♫ " + (D.live ? D.queue-count : 0); width: D.scene-font-em * stage.width / 100 * 5; horizontal-alignment: right; color: root.ink; font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.85); }
+                SampleText { text: "♫ " + (D.live ? D.queue-count : 0); width: min(parent.width * 0.25, D.scene-font-em * stage.width / 100 * 5); horizontal-alignment: right; color: root.ink; font-size: max(6px,D.scene-font-em * stage.width / 100 * 0.85); }
             }
             if D.scene-has-art : Rectangle {
                 x: D.scene-art.x * stage.width / 100; y: D.scene-art.y * stage.width / 100;

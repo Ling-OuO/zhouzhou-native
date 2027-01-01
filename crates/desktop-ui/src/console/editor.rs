@@ -666,7 +666,13 @@ fn render_preview(
         let duration = state["settings"]["revealSeconds"].as_f64().unwrap_or(3.0) * 1000.0;
         (now.saturating_sub(start) as f64) < duration
     });
-    let key = scene_key(&layout, state_key, &timers, singing || reveal_active);
+    let moving_rows = zhouzhou_domain::walkman_svg::queue_scroll_active(&layout["panel"], state);
+    let key = scene_key(
+        &layout,
+        state_key,
+        &timers,
+        singing || reveal_active || moving_rows,
+    );
     if draft.get_scene_key() == key {
         return;
     }

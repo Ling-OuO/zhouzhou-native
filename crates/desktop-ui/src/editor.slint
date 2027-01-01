@@ -244,7 +244,8 @@ component ContentEditor inherits VerticalLayout {
             EditField { label: "计时字体"; text <=> D.timer-font; placeholder: "得意黑"; }
         }
         Hint { text: "填写已安装的字体名，也可用内置的站酷快乐体、站酷小薇体、得意黑。留空会使用微软雅黑。"; }
-        DraftRange { label: "队列显示行数"; number <=> D.list-count; maximum: 12; suffix: ""; }
+        DraftRange { label: "列表行数"; number <=> D.list-count; maximum: 12; suffix: ""; }
+        Hint { text: "队列显示 3 到 5 行，超出时固定前两首并滚动其余歌曲。已唱记录最多显示 12 行。"; }
         DraftRange { label: "每首歌时长"; number <=> D.bar-seconds; minimum: 30; maximum: 900; suffix: " s"; }
     }
     Card {

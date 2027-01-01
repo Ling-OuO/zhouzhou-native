@@ -1,0 +1,118 @@
+/* 独立于 #panel，SVG 随身听也共用这个舞台图层。 */
+#request-feedback {
+  position: absolute;
+  z-index: 7;
+  pointer-events: none;
+  user-select: none;
+  font-weight: 700;
+  line-height: 1.28;
+  color: var(--feedback-ink);
+  --result-color: #287961;
+  --result-tint: #d6f5e9;
+}
+body.edit #request-feedback,
+body.overlay-hidden #request-feedback,
+#request-feedback[hidden] { display: none !important; }
+
+#request-feedback[data-status="failed"] {
+  --result-color: #a13b55;
+  --result-tint: #ffe1e7;
+}
+#request-feedback[data-status="pending"] {
+  --result-color: #805820;
+  --result-tint: #ffedc8;
+}
+.feedback-card {
+  position: relative;
+  overflow: hidden;
+  padding: .46em .78em .54em;
+  border-radius: 1.12em;
+  border: .065em solid rgba(255,255,255,.9);
+  background: linear-gradient(120deg, rgba(255,255,255,.22), transparent 65%), var(--feedback-bg);
+  box-shadow: 0 .24em .72em rgba(55,34,57,.18), inset 0 .08em .22em rgba(255,255,255,.5);
+  animation: feedback-show 3s both;
+}
+.feedback-card::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: .14em;
+  background: linear-gradient(90deg, var(--feedback-accent), var(--a2, var(--feedback-accent)));
+  transform-origin: left;
+  animation: feedback-time 3s linear both;
+}
+.feedback-head {
+  display: flex;
+  align-items: center;
+  gap: .38em;
+  white-space: nowrap;
+}
+.feedback-head svg {
+  flex: none;
+  width: 1.38em;
+  height: 1.38em;
+  border-radius: 50%;
+  background: var(--result-tint);
+  fill: none;
+  stroke: var(--result-color);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.feedback-head path { display: none; }
+[data-status="success"] .feedback-success,
+[data-status="failed"] .feedback-failed,
+[data-status="pending"] .feedback-pending {
+  display: block;
+  stroke-dasharray: 32;
+  animation: feedback-draw .36s .12s ease-out both;
+}
+#feedback-status { font-weight: 900; }
+#feedback-position {
+  flex: none;
+  padding: .07em .6em;
+  font-variant-numeric: tabular-nums;
+  font-weight: 900;
+  border-radius: 1em;
+  background: var(--result-tint);
+  color: var(--result-color);
+}
+#feedback-nick, #feedback-title, #feedback-reason {
+  display: block;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#feedback-nick {
+  flex: 1;
+  font-size: .88em;
+  text-align: right;
+  opacity: .88;
+}
+.feedback-detail { margin-top: .13em; }
+#feedback-title { font-size: 1.08em; font-weight: 900; }
+#feedback-reason { font-size: .92em; }
+#feedback-position:empty, #feedback-title:empty, #feedback-reason:empty { display: none; }
+
+#request-feedback[data-form="band"] { transform: translateY(50%); }
+[data-form="band"] .feedback-card { padding: .15em .62em .25em; border-radius: .9em; }
+[data-form="band"] .feedback-detail { display: flex; align-items: center; gap: .45em; margin: 0; }
+[data-form="band"] #feedback-title { font-size: .98em; }
+[data-form="band"] #feedback-reason { flex-shrink: 0; max-width: 72%; }
+[data-form="band"] #feedback-title:empty + #feedback-reason { max-width: 100%; }
+
+@keyframes feedback-show {
+  0% { opacity: 0; transform: translateY(.25em) scale(.97); }
+  9%, 87% { opacity: 1; transform: none; }
+  100% { opacity: 0; transform: translateY(-.28em); }
+}
+@keyframes feedback-time { to { transform: scaleX(0); } }
+@keyframes feedback-draw { from { stroke-dashoffset: 32; } }
+@media (prefers-reduced-motion: reduce) {
+  #request-feedback .feedback-card,
+  #request-feedback .feedback-card::after,
+  #request-feedback .feedback-head path { animation: none; }
+}

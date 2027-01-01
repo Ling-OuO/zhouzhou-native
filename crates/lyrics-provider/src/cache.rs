@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 
 #[derive(Clone)]
 struct CacheEntry<T> {
@@ -88,8 +89,9 @@ impl<T: Clone> TimedCache<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::advance;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cache_expires_and_evicts_oldest_entries() {
         let cache = TimedCache::new(
             2,
@@ -98,18 +100,25 @@ mod tests {
             Duration::from_millis(10),
         );
         cache.insert("a".into(), 1, CacheKind::Hit).await;
+        advance(Duration::from_millis(1)).await;
         cache.insert("b".into(), 2, CacheKind::Hit).await;
         cache.insert("c".into(), 3, CacheKind::Hit).await;
         assert_eq!(cache.len().await, 2);
         assert!(cache.get("a").await.is_none());
+        advance(Duration::from_millis(39)).await;
         assert_eq!(cache.get("c").await, Some(3));
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        advance(Duration::from_millis(1)).await;
         assert!(cache.get("c").await.is_none());
 
         cache.insert("failure".into(), 4, CacheKind::Failure).await;
         cache.insert("miss".into(), 5, CacheKind::Negative).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        advance(Duration::from_millis(9)).await;
+        assert_eq!(cache.get("failure").await, Some(4));
+        advance(Duration::from_millis(1)).await;
         assert!(cache.get("failure").await.is_none());
+        advance(Duration::from_millis(19)).await;
         assert_eq!(cache.get("miss").await, Some(5));
+        advance(Duration::from_millis(1)).await;
+        assert!(cache.get("miss").await.is_none());
     }
 }
